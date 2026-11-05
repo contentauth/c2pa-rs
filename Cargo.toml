@@ -4,6 +4,7 @@ resolver = "3"
 members = [
     "c2pa_c_ffi",
     "c2pa_http",
+    "contentauth-signature-infrastructure",
     "export_schema",
     "macros",
     "make_test_images",
@@ -26,4 +27,3 @@ debug = 2              # symbols for debugging - switch to 1 to disable debug sy
 strip = true  # Automatically strip symbols from the binary.
 opt-level = 3
 lto = "thin"  # Link time optimization.
-

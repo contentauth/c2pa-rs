@@ -129,6 +129,8 @@ c2pa_http = { workspace = true }
 c2pa_raw_crypto = { version = "0.3.0", default-features = false, features = ["serde"] }
 coset = "0.4.2"
 cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
+contentauth-signature-infrastructure = { path = "../contentauth-signature-infrastructure", features = ["sdk-compat"] }
+contentauth-sans-io-core = "0.2.0"
 der = { version = "0.8.3", features = ["alloc", "std", "oid", "derive"] }
 extfmt = "0.2.0"
 getrandom = { version = "0.3.4", default-features = false, features = ["std"] }
