@@ -12,10 +12,8 @@
 // each license.
 
 use bcder::{decode::Constructed, encode::Values, Integer};
-use der::{
-    asn1::{Any, Int, SetOfVec},
-    Decode, DerOrd, Encode, ValueOrd,
-};
+use rasn::prelude::*;
+use rasn_cms::SignedData;
 
 use crate::{
     asn1::{
@@ -24,113 +22,6 @@ use crate::{
     },
     timestamp::acquisition::AcquisitionError,
 };
-
-/// CMS signed data retaining opaque certificates, including pre-1970 dates.
-#[derive(Clone, Debug, Eq, PartialEq, der::Sequence)]
-pub struct SignedData {
-    /// CMS syntax version.
-    pub version: cms::content_info::CmsVersion,
-
-    /// Digest algorithms declared by the envelope.
-    pub digest_algorithms: cms::signed_data::DigestAlgorithmIdentifiers,
-
-    /// Encapsulated content, without verification.
-    pub encap_content_info: EncapsulatedContentInfo,
-
-    /// Opaque certificate encodings.
-    #[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
-    pub certificates: Option<SetOfVec<Any>>,
-
-    /// Opaque revocation encodings.
-    #[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
-    pub crls: Option<SetOfVec<Any>>,
-
-    /// Unverified signer information.
-    pub signer_infos: SignerInfos,
-}
-
-/// Issuer and signed serial without the RFC 5280 certificate-serial length limit.
-#[derive(Clone, Debug, Eq, PartialEq, der::Sequence, der::ValueOrd)]
-pub struct IssuerAndSerialNumber {
-    /// Signer's issuer name.
-    pub issuer: cms::x509_cert::name::Name,
-
-    /// Signed CMS serial number.
-    pub serial_number: Int,
-}
-
-/// CMS signer identifier, without certificate selection or trust evaluation.
-#[derive(Clone, Debug, Eq, PartialEq, der::Choice)]
-pub enum SignerIdentifier {
-    /// Identify a certificate by issuer and serial.
-    IssuerAndSerialNumber(IssuerAndSerialNumber),
-
-    /// Identify a certificate by subject key identifier.
-    #[asn1(context_specific = "0", tag_mode = "IMPLICIT")]
-    SubjectKeyIdentifier(cms::x509_cert::ext::pkix::SubjectKeyIdentifier),
-}
-
-impl ValueOrd for SignerIdentifier {
-    fn value_cmp(&self, other: &Self) -> der::Result<std::cmp::Ordering> {
-        self.to_der()?.der_cmp(&other.to_der()?)
-    }
-}
-
-/// CMS signer fields retaining the upstream decoder's representation.
-#[derive(Clone, Debug, Eq, PartialEq, der::Sequence, der::ValueOrd)]
-pub struct SignerInfo {
-    /// CMS syntax version.
-    pub version: cms::content_info::CmsVersion,
-
-    /// Claimed signer identifier.
-    pub sid: SignerIdentifier,
-
-    /// Digest algorithm identifier.
-    pub digest_alg: spki::AlgorithmIdentifierOwned,
-
-    /// Unverified signed attributes.
-    #[asn1(
-        context_specific = "0",
-        tag_mode = "IMPLICIT",
-        constructed = "true",
-        optional = "true"
-    )]
-    pub signed_attrs: Option<cms::signed_data::SignedAttributes>,
-
-    /// Signature algorithm identifier.
-    pub signature_algorithm: spki::AlgorithmIdentifierOwned,
-
-    /// Signature bytes, without verification.
-    pub signature: der::asn1::OctetString,
-
-    /// Unverified unsigned attributes.
-    #[asn1(
-        context_specific = "1",
-        tag_mode = "IMPLICIT",
-        constructed = "true",
-        optional = "true"
-    )]
-    pub unsigned_attrs: Option<cms::signed_data::UnsignedAttributes>,
-}
-
-/// Ordered CMS signer set.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SignerInfos(
-    /// Unverified signers.
-    pub SetOfVec<SignerInfo>,
-);
-cms::x509_cert::impl_newtype!(SignerInfos, SetOfVec<SignerInfo>);
-
-/// CMS encapsulated content, without authenticity guarantees.
-#[derive(Clone, Debug, Eq, PartialEq, der::Sequence)]
-pub struct EncapsulatedContentInfo {
-    /// Content type identifier.
-    pub econtent_type: der::asn1::ObjectIdentifier,
-
-    /// Optional content octets.
-    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
-    pub econtent: Option<der::asn1::OctetString>,
-}
 
 pub(crate) fn check_nonce(bytes: &[u8], nonce: Option<Integer>) -> Result<(), AcquisitionError> {
     let response = TimeStampResponse(
@@ -193,7 +84,7 @@ impl TimeStampResponse {
             .write_encoded(bcder::Mode::Der, &mut bytes)
             .map_err(|_| AcquisitionError::DecodeError("time stamp invalid".to_string()))?;
 
-        SignedData::from_der(&bytes)
+        rasn::der::decode(&bytes)
             .map(Some)
             .map_err(|_| AcquisitionError::DecodeError("time stamp invalid".to_string()))
     }
@@ -203,12 +94,12 @@ impl TimeStampResponse {
     /// This does not verify its message imprint, signature, or trustworthiness.
     pub fn tst_info(&self) -> Result<Option<TstInfo>, AcquisitionError> {
         if let Some(signed_data) = self.signed_data()? {
-            if signed_data.encap_content_info.econtent_type
-                == der::asn1::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4")
+            if signed_data.encap_content_info.content_type
+                == Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_SMIME_CT_TSTINFO
             {
-                if let Some(content) = signed_data.encap_content_info.econtent {
+                if let Some(content) = signed_data.encap_content_info.content {
                     return Constructed::decode(
-                        content.as_bytes(),
+                        content.as_ref(),
                         bcder::Mode::Der,
                         TstInfo::take_from,
                     )
@@ -245,8 +136,8 @@ mod tests {
         )
     }
 
-    fn with_content(content_type: &str, content: Option<&[u8]>) -> TimeStampResponse {
-        let content_oid: bcder::Oid = content_type.parse().unwrap();
+    fn with_content(content_type: &Oid, content: Option<&[u8]>) -> TimeStampResponse {
+        let content_oid: bcder::Oid = content_type.to_string().parse().unwrap();
 
         let cms = Captured::from_values(
             Mode::Der,
@@ -263,30 +154,37 @@ mod tests {
         );
 
         let mut response = response();
+
         response.0.time_stamp_token = Some(ContentInfo {
             content_type: "1.2.840.113549.1.7.2".parse().unwrap(),
             content: cms,
         });
+
         response
     }
 
     #[test]
     fn absent_tokens_and_timestamp_content_are_not_verified_evidence() {
         let response = response();
+
         assert!(response.signed_data().unwrap().is_none());
         assert!(response.tst_info().unwrap().is_none());
 
-        let absent_info = with_content("1.2.840.113549.1.9.16.1.4", None);
+        let absent_info = with_content(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_SMIME_CT_TSTINFO, None);
+
         assert!(absent_info.signed_data().unwrap().is_some());
         assert!(absent_info.tst_info().unwrap().is_none());
 
-        let wrong_content_type = with_content("1.2.840.113549.1.7.1", Some(&[0]));
+        let wrong_content_type =
+            with_content(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS7_DATA, Some(&[0]));
+
         assert!(wrong_content_type.tst_info().unwrap().is_none());
     }
 
     #[test]
     fn wrong_token_type_and_malformed_cms_are_explicit_decode_errors() {
         let mut response = response();
+
         response.0.time_stamp_token = Some(ContentInfo {
             content_type: bcder::Oid(bytes::Bytes::from_static(&[0x2a, 3, 4])),
             content: Captured::from_values(Mode::Der, 0_u8.encode()),
@@ -313,7 +211,10 @@ mod tests {
 
     #[test]
     fn malformed_embedded_timestamp_information_is_a_decode_error() {
-        let response = with_content("1.2.840.113549.1.9.16.1.4", Some(&[0]));
+        let response = with_content(
+            Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_SMIME_CT_TSTINFO,
+            Some(&[0]),
+        );
 
         assert!(matches!(
             response.tst_info(),
@@ -326,6 +227,7 @@ mod tests {
         struct Status {
             status: rasn::types::Integer,
         }
+
         #[derive(AsnType, Encode)]
         struct Response {
             status: Status,
@@ -336,6 +238,7 @@ mod tests {
             status: Status {
                 status: status.into(),
             },
+
             token: token.map(|bytes| Any::new(bytes.to_vec())),
         })
     }
@@ -345,7 +248,9 @@ mod tests {
         for status in 0..=5 {
             let bytes = response_der(status, None)?;
             let result = signed_data_from_time_stamp_response(&bytes);
+
             assert_eq!(result.is_ok(), status <= 1);
+
             if status <= 1 {
                 assert!(result?.is_none());
             }
@@ -353,6 +258,7 @@ mod tests {
 
         assert!(signed_data_from_time_stamp_response(&[0x30, 1, 0]).is_err());
         assert!(signed_data_from_time_stamp_response(b"bad DER")?.is_none());
+
         Ok(())
     }
 
@@ -361,25 +267,34 @@ mod tests {
         let token = include_bytes!("../../tests/fixtures/time_stamp/ps256.tst");
         let sd = signed_data_from_time_stamp_response(token)?.ok_or("missing CMS")?;
         let response = response_der(0, Some(token))?;
+
         assert_eq!(
             signed_data_from_time_stamp_response(&response)?,
             Some(sd.clone())
         );
+
         assert_eq!(
             super::super::verification::token_from_response(&response)?,
             token.as_slice()
         );
+
         assert!(tst_info_from_signed_data(&sd)?.is_some());
 
         let mut missing = sd.clone();
         missing.encap_content_info.content = None;
+
         assert!(tst_info_from_signed_data(&missing)?.is_none());
+
         let mut unrelated = sd.clone();
+
         unrelated.encap_content_info.content_type =
             ObjectIdentifier::new(vec![1, 2, 3]).ok_or("invalid test OID")?;
+
         assert!(tst_info_from_signed_data(&unrelated)?.is_none());
+
         let mut malformed = sd;
         malformed.encap_content_info.content = Some(vec![0].into());
+
         assert!(tst_info_from_signed_data(&malformed).is_err());
 
         for oid in [vec![1, 2, 3], vec![1, 2, 840, 113549, 1, 7, 2]] {
@@ -387,6 +302,7 @@ mod tests {
                 content_type: ObjectIdentifier::new(oid).ok_or("invalid test OID")?,
                 content: Any::new(vec![0x30, 0]),
             };
+
             assert!(signed_data_from_time_stamp_response(&rasn::der::encode(&invalid)?).is_err());
         }
 
@@ -451,12 +367,13 @@ pub(crate) fn signed_data_and_bytes_from_time_stamp_response(
     }
 
     let mut sd_bytes = Vec::new();
+
     token
         .content
         .write_encoded(bcder::Mode::Der, &mut sd_bytes)
         .map_err(|_err| VerificationErrorKind::DecodeError("time stamp invalid".to_string()))?;
 
-    // decode ContentInfo DER as SignedData
+    // Decode ContentInfo DER as SignedData.
     match rasn::der::decode(&sd_bytes) {
         Ok(signed_data) => Ok(Some((signed_data, sd_bytes))),
         Err(_) => Err(VerificationErrorKind::DecodeError(
