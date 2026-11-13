@@ -4,7 +4,7 @@ resolver = "3"
 members = [
     "c2pa_c_ffi",
     "c2pa_http",
-    "contentauth-signature-infrastructure",
+    "contentauth-pki",
     "export_schema",
     "macros",
     "make_test_images",
