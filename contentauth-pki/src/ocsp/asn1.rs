@@ -166,6 +166,31 @@ pub(crate) struct CertId {
     pub(crate) serial_number: Int,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub(crate) struct OcspRequest {
+    pub(crate) tbs_request: TbsRequest,
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+    pub(crate) optional_signature: Option<Any>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub(crate) struct TbsRequest {
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+    pub(crate) version: Option<Int>,
+    #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
+    pub(crate) requestor_name: Option<Any>,
+    pub(crate) request_list: Vec<Request>,
+    #[asn1(context_specific = "2", tag_mode = "EXPLICIT", optional = "true")]
+    pub(crate) request_extensions: Option<Vec<Extension>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub(crate) struct Request {
+    pub(crate) req_cert: CertId,
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+    pub(crate) single_request_extensions: Option<Vec<Extension>>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, der::Choice)]
 pub(crate) enum CertStatus {
     #[asn1(context_specific = "0", tag_mode = "IMPLICIT")]
