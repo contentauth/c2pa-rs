@@ -11482,6 +11482,33 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_with_archive_refreshes_stale_ingredient_results() -> Result<()> {
+        let context = test_context().into_shared();
+        assert!(context.settings().verify.verify_after_sign);
+        let signer = test_signer(SigningAlg::Ps256);
+        for nested in [false, true] {
+            let archive = stale_ingredient_archive(nested)?;
+            let mut builder =
+                Builder::from_shared_context(&context).with_archive(Cursor::new(archive))?;
+            builder.set_intent(BuilderIntent::Edit);
+            assert!(builder.definition.ingredients[0]
+                .validation_status()
+                .expect("refreshed errors")
+                .iter()
+                .any(|status| status.code() == crate::validation_status::CLAIM_MALFORMED));
+
+            let mut output = Cursor::new(Vec::new());
+            builder.sign(
+                signer.as_ref(),
+                "image/jpeg",
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut output,
+            )?;
+        }
+        Ok(())
+    }
+
     #[c2pa_test_async]
     async fn test_archive_revalidates_stale_ingredient_results_async() -> Result<()> {
         let archive = stale_ingredient_archive(true)?;
