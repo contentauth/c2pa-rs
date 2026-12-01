@@ -108,8 +108,8 @@ pub mod store_test {
 
         // add a binary thumbnail assertion  ('deadbeefadbeadbe')
         let some_binary_data: Vec<u8> = vec![
-            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d, 0x0b,
-            0x0e,
+            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d,
+            0x0b, 0x0e,
         ];
 
         let actions = Actions::new().add_action(Action::new("c2pa.created"));
@@ -136,7 +136,8 @@ pub mod store_test {
     fn test_jumbf_generation() {
         let context = Context::new();
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         // Create claims store.
         let mut store = Store::from_context(&context);
@@ -166,7 +167,8 @@ pub mod store_test {
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // should not have any
         assert!(!report.has_any_error());
@@ -201,7 +203,8 @@ pub mod store_test {
     fn test_claim_v2_generation() {
         let context = Context::new();
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         // Create claims store.
         let mut store = Store::from_context(&context);
@@ -231,7 +234,8 @@ pub mod store_test {
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // should not have any
         assert!(!report.has_any_error());
@@ -267,7 +271,8 @@ pub mod store_test {
         let mut context = Context::new();
         context.settings_mut().verify.verify_after_sign = false;
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         // Create claims store.
         let mut store = Store::from_context(&context);
@@ -319,7 +324,8 @@ pub mod store_test {
         // Simulate an older SDK that did not reject these icons after signing.
         context.settings_mut().verify.verify_after_sign = false;
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
         let mut store = Store::from_context(&context);
 
         let mut claim = Claim::new("legacy", Some("legacy"), 2);
@@ -362,9 +368,9 @@ pub mod store_test {
         assert!(
             failures.iter().any(|status| {
                 status.code() == validation_status::HASHED_URI_MISSING
-                    && status
-                        .url()
-                        .is_some_and(|url| url.ends_with(&format!("c2pa.assertions/{actions_label}")))
+                    && status.url().is_some_and(|url| {
+                        url.ends_with(&format!("c2pa.assertions/{actions_label}"))
+                    })
             }),
             "{failures:?}"
         );
@@ -483,7 +489,8 @@ pub mod store_test {
         }
 
         // test adding to actual image
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         let mut store = Store::from_context(&context);
 
@@ -517,7 +524,8 @@ pub mod store_test {
         let context = Context::new();
 
         // test adding to actual image
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         let mut store = Store::from_context(&context);
 
@@ -593,7 +601,8 @@ pub mod store_test {
 
         let signer = async_test_signer(SigningAlg::Ps256);
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         // Create claims store.
         let mut store = Store::from_context(&context);
@@ -747,12 +756,13 @@ pub mod store_test {
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // can  we get by the ingredient data back
         let _some_binary_data: Vec<u8> = vec![
-            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d, 0x0b,
-            0x0e,
+            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d,
+            0x0b, 0x0e,
         ];
 
         // dump store and compare to original
@@ -855,12 +865,13 @@ pub mod store_test {
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // can  we get by the ingredient data back
         let _some_binary_data: Vec<u8> = vec![
-            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d, 0x0b,
-            0x0e,
+            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d,
+            0x0b, 0x0e,
         ];
 
         // dump store and compare to original
@@ -1125,13 +1136,14 @@ pub mod store_test {
 
         // can  we get by the ingredient data back
         let _some_binary_data: Vec<u8> = vec![
-            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d, 0x0b,
-            0x0e,
+            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d,
+            0x0b, 0x0e,
         ];
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // dump store and compare to original
         for claim in new_store.claims() {
@@ -1227,13 +1239,14 @@ pub mod store_test {
 
         // can  we get by the ingredient data back
         let _some_binary_data: Vec<u8> = vec![
-            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d, 0x0b,
-            0x0e,
+            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d,
+            0x0b, 0x0e,
         ];
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // dump store and compare to original
         for claim in new_store.claims() {
@@ -1329,13 +1342,14 @@ pub mod store_test {
 
         // can  we get by the ingredient data back
         let _some_binary_data: Vec<u8> = vec![
-            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d, 0x0b,
-            0x0e,
+            0x0d, 0x0e, 0x0a, 0x0d, 0x0b, 0x0e, 0x0e, 0x0f, 0x0a, 0x0d, 0x0b, 0x0e, 0x0a, 0x0d,
+            0x0b, 0x0e,
         ];
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // dump store and compare to original
         for claim in new_store.claims() {
@@ -1396,7 +1410,8 @@ pub mod store_test {
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // dump store and compare to original
         for claim in new_store.claims() {
@@ -1448,7 +1463,8 @@ pub mod store_test {
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // dump store and compare to original
         for claim in new_store.claims() {
@@ -1500,7 +1516,8 @@ pub mod store_test {
 
         // read from new stream
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         // dump store and compare to original
         for claim in new_store.claims() {
@@ -1544,7 +1561,8 @@ pub mod store_test {
     #[test]
     fn test_unsupported_type_without_external_manifest() {
         let context = Context::new();
-        let (format, mut input_stream, _output_stream) = create_test_streams("unsupported_type.txt");
+        let (format, mut input_stream, _output_stream) =
+            create_test_streams("unsupported_type.txt");
         let mut report = StatusTracker::default();
         let result = Store::from_stream(format, &mut input_stream, &mut report, &context);
         // `unsupported_type.txt` is `.txt`/`text/plain`: unsupported by default, but a real
@@ -1895,7 +1913,8 @@ pub mod store_test {
 
         let context = crate::context::Context::new();
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         let signer = test_signer(SigningAlg::Ps256);
 
@@ -1942,7 +1961,8 @@ pub mod store_test {
 
         let context = crate::context::Context::new();
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         let signer = test_signer(SigningAlg::Ps256);
 
@@ -2013,7 +2033,8 @@ pub mod store_test {
 
         let context = crate::context::Context::new();
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
         let signer = test_signer(SigningAlg::Ps256);
 
         // get default store with default claim
@@ -2079,7 +2100,8 @@ pub mod store_test {
 
         // read back in store with update manifest
         output_stream2.rewind().unwrap();
-        let um_store = Store::from_stream(format, &mut output_stream2, &mut report, &context).unwrap();
+        let um_store =
+            Store::from_stream(format, &mut output_stream2, &mut report, &context).unwrap();
 
         let um = um_store.provenance_claim().unwrap();
 
@@ -2096,7 +2118,8 @@ pub mod store_test {
 
         let context = crate::context::Context::new();
 
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
         let signer = test_signer(SigningAlg::Ps256);
 
         // get default store with default claim
@@ -2156,8 +2179,8 @@ pub mod store_test {
     #[test]
     fn test_update_manifest_v2() {
         use crate::{
-            hashed_uri::HashedUri, jumbf::labels::to_signature_uri, utils::test::create_test_store_v1,
-            ClaimGeneratorInfo, ValidationResults,
+            hashed_uri::HashedUri, jumbf::labels::to_signature_uri,
+            utils::test::create_test_store_v1, ClaimGeneratorInfo, ValidationResults,
         };
 
         let context = crate::context::Context::new();
@@ -2165,7 +2188,8 @@ pub mod store_test {
         let signer = test_signer(SigningAlg::Ps256);
 
         // Create test streams from fixture
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         // get default store with default claim
         let mut store = create_test_store_v1().unwrap();
@@ -2302,7 +2326,8 @@ pub mod store_test {
         let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
 
         // read in the store
-        let mut store = Store::from_stream(format, &mut input_stream, &mut report, &context).unwrap();
+        let mut store =
+            Store::from_stream(format, &mut input_stream, &mut report, &context).unwrap();
         let pc = store.provenance_claim().unwrap();
 
         // create a new update manifest
@@ -2442,12 +2467,14 @@ pub mod store_test {
             )
             .unwrap();
 
-        let mut collapsed_report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+        let mut collapsed_report =
+            StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
 
         // read back in store with update manifest
         output_stream2.rewind().unwrap();
         let collapsed_store =
-            Store::from_stream(format, &mut output_stream2, &mut collapsed_report, &context).unwrap();
+            Store::from_stream(format, &mut output_stream2, &mut collapsed_report, &context)
+                .unwrap();
 
         let cm = collapsed_store.provenance_claim().unwrap();
         assert!(!cm.update_manifest());
@@ -2479,13 +2506,16 @@ pub mod store_test {
         use crate::{
             crypto::{
                 cose::CertificateTrustPolicy,
-                time_stamp::verify::message_imprint_regression::{build_token, OID_SHA1, OID_SHA256},
+                time_stamp::verify::message_imprint_regression::{
+                    build_token, OID_SHA1, OID_SHA256,
+                },
             },
             utils::test::create_test_store_v1,
         };
 
         let context = Context::new();
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
         let signer = test_signer(SigningAlg::Ps256);
 
         let mut store = create_test_store_v1().unwrap();
@@ -2763,8 +2793,8 @@ pub mod store_test {
     #[test]
     fn test_ingredient_conflict_with_current_manifest() {
         use crate::{
-            hashed_uri::HashedUri, jumbf::labels::to_signature_uri, utils::test::create_test_store_v1,
-            ClaimGeneratorInfo, ValidationResults,
+            hashed_uri::HashedUri, jumbf::labels::to_signature_uri,
+            utils::test::create_test_store_v1, ClaimGeneratorInfo, ValidationResults,
         };
 
         let context = crate::context::Context::new();
@@ -2772,7 +2802,8 @@ pub mod store_test {
         let signer = test_signer(SigningAlg::Ps256);
 
         // Create test streams from fixture
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         // get default store with default claim
         let mut store = create_test_store_v1().unwrap();
@@ -2809,9 +2840,12 @@ pub mod store_test {
         // created redacted uri
         let redacted_uri = to_assertion_uri(pc.label(), labels::SCHEMA_ORG_INTERNAL);
 
-        let (manifest_bytes, _) =
-            Store::load_jumbf_from_stream(format, &mut Cursor::new(ingredient_vec.clone()), &context)
-                .unwrap();
+        let (manifest_bytes, _) = Store::load_jumbf_from_stream(
+            format,
+            &mut Cursor::new(ingredient_vec.clone()),
+            &context,
+        )
+        .unwrap();
         let mut redacted_store = Store::load_ingredient_to_claim(
             &mut claim,
             &manifest_bytes,
@@ -2898,7 +2932,8 @@ pub mod store_test {
         // load original ingredient without redaction
         let mut original_log = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
         let (original_manifest_bytes, _) =
-            Store::load_jumbf_from_stream(format, &mut Cursor::new(ingredient_vec), &context).unwrap();
+            Store::load_jumbf_from_stream(format, &mut Cursor::new(ingredient_vec), &context)
+                .unwrap();
         let original_store =
             Store::from_jumbf_with_context(&original_manifest_bytes, &mut original_log, &context)
                 .unwrap();
@@ -2995,7 +3030,8 @@ pub mod store_test {
         let signed_ingredient = |variant: &str| -> Vec<u8> {
             let mut store = Store::from_context(&Context::new());
             let mut claim =
-                Claim::new_with_user_guid("ingredient label conflict test", shared_label, 2).unwrap();
+                Claim::new_with_user_guid("ingredient label conflict test", shared_label, 2)
+                    .unwrap();
             claim.add_claim_generator_info(ClaimGeneratorInfo::new("conflict_test"));
             claim
                 .add_databox("text/plain", variant.as_bytes().to_vec(), None)
@@ -3051,8 +3087,8 @@ pub mod store_test {
     #[test]
     fn test_ingredient_conflict_with_incoming_manifest() {
         use crate::{
-            hashed_uri::HashedUri, jumbf::labels::to_signature_uri, utils::test::create_test_store_v1,
-            ClaimGeneratorInfo, ValidationResults,
+            hashed_uri::HashedUri, jumbf::labels::to_signature_uri,
+            utils::test::create_test_store_v1, ClaimGeneratorInfo, ValidationResults,
         };
 
         let context = Context::new();
@@ -3060,7 +3096,8 @@ pub mod store_test {
         let signer = test_signer(SigningAlg::Ps256);
 
         // Create test streams from fixture
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         // get default store with default claim
         let mut store = create_test_store_v1().unwrap();
@@ -3098,9 +3135,12 @@ pub mod store_test {
         // created redacted uri
         let redacted_uri = to_assertion_uri(pc.label(), labels::SCHEMA_ORG_INTERNAL);
 
-        let (manifest_bytes, _) =
-            Store::load_jumbf_from_stream(format, &mut Cursor::new(ingredient_vec.clone()), &context)
-                .unwrap();
+        let (manifest_bytes, _) = Store::load_jumbf_from_stream(
+            format,
+            &mut Cursor::new(ingredient_vec.clone()),
+            &context,
+        )
+        .unwrap();
 
         let mut redacted_store = Store::load_ingredient_to_claim(
             &mut claim,
@@ -3187,7 +3227,8 @@ pub mod store_test {
 
         // load original ingredient without redaction
         let (original_manifest_bytes, _) =
-            Store::load_jumbf_from_stream(format, &mut Cursor::new(ingredient_vec), &context).unwrap();
+            Store::load_jumbf_from_stream(format, &mut Cursor::new(ingredient_vec), &context)
+                .unwrap();
         Store::load_ingredient_to_claim(&mut new_claim, &original_manifest_bytes, None, &context)
             .unwrap();
 
@@ -3216,8 +3257,8 @@ pub mod store_test {
     #[cfg(feature = "file_io")]
     fn test_ingredient_conflicting_redactions_to_same_manifest() {
         use crate::{
-            hashed_uri::HashedUri, jumbf::labels::to_signature_uri, utils::test::create_test_store_v1,
-            ClaimGeneratorInfo, ValidationResults,
+            hashed_uri::HashedUri, jumbf::labels::to_signature_uri,
+            utils::test::create_test_store_v1, ClaimGeneratorInfo, ValidationResults,
         };
 
         let context = Context::new();
@@ -3225,7 +3266,8 @@ pub mod store_test {
         let signer = test_signer(SigningAlg::Ps256);
 
         // Create test streams from fixture
-        let (format, mut input_stream, mut output_stream) = create_test_streams("earth_apollo17.jpg");
+        let (format, mut input_stream, mut output_stream) =
+            create_test_streams("earth_apollo17.jpg");
 
         // get default store with default claim
         let mut store = create_test_store_v1().unwrap();
@@ -3328,7 +3370,8 @@ pub mod store_test {
 
         // read back in store with update manifest
         op_output.rewind().unwrap();
-        let um_store = Store::from_stream(format, &mut op_output, &mut um_report, &context).unwrap();
+        let um_store =
+            Store::from_stream(format, &mut op_output, &mut um_report, &context).unwrap();
 
         let um = um_store.provenance_claim().unwrap();
 
@@ -3512,7 +3555,8 @@ pub mod store_test {
         // A small non-zero CBOR map ({"x": 1}); the exact contents don't matter, only that
         // they are not all-zero.
         let forged = Assertion::from_data_cbor(ASSERTION_LABEL, &[0xa1, 0x61, 0x78, 0x01]);
-        let forged_hash = Claim::calc_assertion_box_hash(ASSERTION_LABEL, &forged, None, &alg).unwrap();
+        let forged_hash =
+            Claim::calc_assertion_box_hash(ASSERTION_LABEL, &forged, None, &alg).unwrap();
         let forged_ca = ClaimAssertion::new(
             forged,
             0,
@@ -3591,7 +3635,8 @@ pub mod store_test {
                 .expect("parent claim present")
                 .alg()
                 .to_owned();
-            let hash = Claim::calc_assertion_box_hash(ASSERTION_LABEL, &assertion, None, &alg).unwrap();
+            let hash =
+                Claim::calc_assertion_box_hash(ASSERTION_LABEL, &assertion, None, &alg).unwrap();
             let claim_assertion =
                 ClaimAssertion::new(assertion, 0, &hash, &alg, None, ClaimAssertionType::Created);
             store
@@ -3706,8 +3751,8 @@ pub mod store_test {
         let (format, mut input_stream, _output_stream) = create_test_streams("CA.jpg");
 
         let mut report = StatusTracker::default();
-        let store =
-            Store::from_stream(format, &mut input_stream, &mut report, &context).expect("from_stream");
+        let store = Store::from_stream(format, &mut input_stream, &mut report, &context)
+            .expect("from_stream");
 
         assert!(!report.has_any_error());
         println!("store = {store}");
@@ -3743,7 +3788,8 @@ pub mod store_test {
     fn test_legacy_ingredient_hash() {
         let context = Context::new();
         // test 1.0 ingredient hash
-        let (format, input_stream, _output_stream) = create_test_streams("legacy_ingredient_hash.jpg");
+        let (format, input_stream, _output_stream) =
+            create_test_streams("legacy_ingredient_hash.jpg");
         let mut report = StatusTracker::default();
         let store =
             Store::from_stream(format, input_stream, &mut report, &context).expect("from_stream");
@@ -3781,9 +3827,14 @@ pub mod store_test {
         let segment_stream = std::io::BufReader::new(segment_stream);
 
         let mut report = StatusTracker::default();
-        let store =
-            Store::load_fragment_from_stream("mp4", init_stream, segment_stream, &mut report, &context)
-                .expect("load_from_asset");
+        let store = Store::load_fragment_from_stream(
+            "mp4",
+            init_stream,
+            segment_stream,
+            &mut report,
+            &context,
+        )
+        .expect("load_from_asset");
         println!("store = {store}");
     }
 
@@ -3818,7 +3869,8 @@ pub mod store_test {
 
         // can we read back in
         output_stream.set_position(0);
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         assert!(!report.has_any_error());
 
@@ -3856,7 +3908,8 @@ pub mod store_test {
 
         // can we read back in
         output_stream.set_position(0);
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         assert!(!report.has_any_error());
 
@@ -3894,7 +3947,8 @@ pub mod store_test {
 
         // can we read back in
         output_stream.set_position(0);
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         assert!(!report.has_any_error());
 
@@ -3937,7 +3991,8 @@ pub mod store_test {
 
         // can we read back in
         output_stream.set_position(0);
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         assert!(!report.has_any_error());
 
@@ -3979,7 +4034,8 @@ pub mod store_test {
 
         // can we read back in
         output_stream.set_position(0);
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         assert!(!report.has_any_error());
 
@@ -4020,7 +4076,8 @@ pub mod store_test {
 
         // can we read back in
         output_stream.set_position(0);
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         assert!(!report.has_any_error());
 
@@ -4258,7 +4315,8 @@ pub mod store_test {
         assert_eq!(ext_ref, url_string);
 
         // make sure it validates using the manifest data and stream
-        let mut validation_log = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+        let mut validation_log =
+            StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
         output_stream.rewind().unwrap();
         Store::from_manifest_data_and_stream(
             &saved_manifest,
@@ -4350,7 +4408,8 @@ pub mod store_test {
 
         // read from new file
         output_stream.rewind().unwrap();
-        let new_store = Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
+        let new_store =
+            Store::from_stream(format, &mut output_stream, &mut report, &context).unwrap();
 
         assert!(!report.has_any_error());
 
@@ -4457,9 +4516,10 @@ pub mod store_test {
         out_stream.rewind().unwrap();
 
         let mut report = StatusTracker::default();
-        let _new_store = Store::from_stream_async("image/jpeg", &mut out_stream, &mut report, &context)
-            .await
-            .unwrap();
+        let _new_store =
+            Store::from_stream_async("image/jpeg", &mut out_stream, &mut report, &context)
+                .await
+                .unwrap();
 
         assert!(!report.has_any_error());
     }
@@ -4808,7 +4868,9 @@ pub mod store_test {
             }
 
             // Returns our dynamic assertion here.
-            fn dynamic_assertions(&self) -> Vec<Box<dyn crate::dynamic_assertion::DynamicAssertion>> {
+            fn dynamic_assertions(
+                &self,
+            ) -> Vec<Box<dyn crate::dynamic_assertion::DynamicAssertion>> {
                 vec![Box::new(TestDynamicAssertion {})]
             }
         }
@@ -4932,7 +4994,9 @@ pub mod store_test {
             }
 
             // Two dynamic assertions with the SAME label and DIFFERENT sizes.
-            fn dynamic_assertions(&self) -> Vec<Box<dyn crate::dynamic_assertion::DynamicAssertion>> {
+            fn dynamic_assertions(
+                &self,
+            ) -> Vec<Box<dyn crate::dynamic_assertion::DynamicAssertion>> {
                 vec![
                     Box::new(TestDynamicAssertion {
                         tag: "first".to_string(),
@@ -5261,9 +5325,12 @@ pub mod store_test {
         let (manifest_bytes, _remote_url) =
             Store::load_jumbf_from_stream(format, &mut stream, &context).unwrap();
 
-        let store =
-            Store::from_jumbf_with_context(&manifest_bytes, &mut StatusTracker::default(), &context)
-                .unwrap();
+        let store = Store::from_jumbf_with_context(
+            &manifest_bytes,
+            &mut StatusTracker::default(),
+            &context,
+        )
+        .unwrap();
 
         let jumbf = store
             .to_jumbf_internal(0)
@@ -5647,7 +5714,8 @@ pub mod store_test {
         let store = Store::new();
         let claim = Claim::new("depth_test", Some("contentauth"), 2);
         let mut svi = StoreValidationInfo::default();
-        let mut validation_log = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+        let mut validation_log =
+            StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
 
         // Pre-fill claim_label_path to exactly MAX_INGREDIENT_DEPTH entries so the
         // depth guard fires immediately without needing a real ingredient chain.
@@ -5678,7 +5746,8 @@ pub mod store_test {
         let store = Store::new();
         let claim = Claim::new("depth_test", Some("contentauth"), 2);
         let svi = StoreValidationInfo::default();
-        let mut validation_log = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+        let mut validation_log =
+            StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
         let context = Context::new();
 
         let result = Store::ingredient_checks(
@@ -5702,8 +5771,8 @@ pub mod store_test {
     #[test]
     fn test_redacted_ingredient_assertion_removes_claim() {
         use crate::{
-            hashed_uri::HashedUri, jumbf::labels::to_signature_uri, utils::test::create_test_store_v1,
-            ClaimGeneratorInfo, ValidationResults,
+            hashed_uri::HashedUri, jumbf::labels::to_signature_uri,
+            utils::test::create_test_store_v1, ClaimGeneratorInfo, ValidationResults,
         };
 
         let context = Context::new();
@@ -5740,7 +5809,8 @@ pub mod store_test {
         m2_claim.add_claim_generator_info(ClaimGeneratorInfo::new("test"));
 
         let (m1_jumbf, _) =
-            Store::load_jumbf_from_stream(format, &mut Cursor::new(m1_vec.clone()), &context).unwrap();
+            Store::load_jumbf_from_stream(format, &mut Cursor::new(m1_vec.clone()), &context)
+                .unwrap();
         let mut m2_store =
             Store::load_ingredient_to_claim(&mut m2_claim, &m1_jumbf, None, &context).unwrap();
 
@@ -6020,7 +6090,8 @@ pub mod store_test {
         let signer = test_signer(SigningAlg::Ps256);
         let mut input = Cursor::new(COLLECTION_ZIP.to_vec());
         let mut output = Cursor::new(Vec::new());
-        let result = store.save_to_stream("zip", &mut input, &mut output, signer.as_ref(), &context);
+        let result =
+            store.save_to_stream("zip", &mut input, &mut output, signer.as_ref(), &context);
 
         assert!(
             matches!(&result, Err(Error::BadParam(msg)) if msg.contains("update manifests are not supported")),
@@ -6156,7 +6227,8 @@ pub mod store_test {
                 .with_resolver(resolver.clone())
                 .with_resolver_async(resolver);
             let result = if use_async {
-                Store::fetch_remote_manifest_async("https://example.com/manifest.c2pa", &context).await
+                Store::fetch_remote_manifest_async("https://example.com/manifest.c2pa", &context)
+                    .await
             } else {
                 Store::fetch_remote_manifest("https://example.com/manifest.c2pa", &context)
             };
@@ -6254,7 +6326,10 @@ pub mod store_test {
                         bytes_read: bytes_read.clone(),
                     });
                     let context = Context::new()
-                        .with_settings_value("verify.max_manifest_response_size", TEST_RESPONSE_SIZE)
+                        .with_settings_value(
+                            "verify.max_manifest_response_size",
+                            TEST_RESPONSE_SIZE,
+                        )
                         .unwrap()
                         .with_resolver(resolver.clone())
                         .with_resolver_async(resolver);
@@ -6291,7 +6366,8 @@ pub mod store_test {
         #[cfg(not(target_arch = "wasm32"))]
         #[tokio::test]
         async fn test_remote_manifest_size_limit_holds_on_the_request_scheduler() {
-            let scheduler = crate::http::RequestScheduler::new(std::num::NonZeroUsize::MIN).unwrap();
+            let scheduler =
+                crate::http::RequestScheduler::new(std::num::NonZeroUsize::MIN).unwrap();
             for (header, expected_read) in [
                 (None, TEST_RESPONSE_SIZE + 1),
                 (Some("1"), TEST_RESPONSE_SIZE + 1),
@@ -6332,7 +6408,8 @@ pub mod store_test {
         async fn test_remote_manifest_exact_limit_accepted() {
             for use_async in [false, true] {
                 for header in [None, Some("16")] {
-                    let (result, bytes_read) = fetch(header, TEST_RESPONSE_SIZE, None, use_async).await;
+                    let (result, bytes_read) =
+                        fetch(header, TEST_RESPONSE_SIZE, None, use_async).await;
                     let body = result.unwrap();
                     assert_eq!(body.len() as u64, TEST_RESPONSE_SIZE);
                     assert!(body.iter().all(|byte| *byte == b'x'));
@@ -6466,7 +6543,8 @@ pub mod store_test {
                 fn http_resolve(
                     &self,
                     _request: http::Request<Vec<u8>>,
-                ) -> std::result::Result<http::Response<Box<dyn Read>>, HttpResolverError> {
+                ) -> std::result::Result<http::Response<Box<dyn Read>>, HttpResolverError>
+                {
                     Err(HttpResolverError::Cancelled)
                 }
             }
@@ -6477,7 +6555,8 @@ pub mod store_test {
                 async fn http_resolve_async(
                     &self,
                     request: http::Request<Vec<u8>>,
-                ) -> std::result::Result<http::Response<Box<dyn Read>>, HttpResolverError> {
+                ) -> std::result::Result<http::Response<Box<dyn Read>>, HttpResolverError>
+                {
                     self.http_resolve(request)
                 }
             }
@@ -6487,8 +6566,11 @@ pub mod store_test {
                 .with_resolver_async(Cancelled);
             for use_async in [false, true] {
                 let result = if use_async {
-                    Store::fetch_remote_manifest_async("https://example.com/manifest.c2pa", &context)
-                        .await
+                    Store::fetch_remote_manifest_async(
+                        "https://example.com/manifest.c2pa",
+                        &context,
+                    )
+                    .await
                 } else {
                     Store::fetch_remote_manifest("https://example.com/manifest.c2pa", &context)
                 };
@@ -6549,9 +6631,11 @@ pub mod store_test {
     #[test]
     fn test_remote_manifest_direct_metadata_url_blocked() {
         let context = Context::new();
-        let result = Store::fetch_remote_manifest("http://169.254.169.254/latest/meta-data/", &context);
+        let result =
+            Store::fetch_remote_manifest("http://169.254.169.254/latest/meta-data/", &context);
 
-        let err = result.expect_err("a direct request to a cloud-metadata address must be rejected");
+        let err =
+            result.expect_err("a direct request to a cloud-metadata address must be rejected");
         let msg = err.to_string();
         assert!(
             msg.contains("link-local") || msg.contains("cloud-metadata"),
@@ -6641,7 +6725,8 @@ pub mod store_test {
         m2_claim.add_claim_generator_info(ClaimGeneratorInfo::new("test"));
 
         let (m1_jumbf, _) =
-            Store::load_jumbf_from_stream(format, &mut Cursor::new(m1_vec.clone()), &context).unwrap();
+            Store::load_jumbf_from_stream(format, &mut Cursor::new(m1_vec.clone()), &context)
+                .unwrap();
         let mut m2_store =
             Store::load_ingredient_to_claim(&mut m2_claim, &m1_jumbf, None, &context).unwrap();
 
@@ -6846,7 +6931,8 @@ pub mod store_test {
                 Store::load_jumbf_from_stream(format, &mut Cursor::new(prev_vec), &build_context)
                     .unwrap();
             let mut store =
-                Store::load_ingredient_to_claim(&mut claim, &prev_jumbf, None, &build_context).unwrap();
+                Store::load_ingredient_to_claim(&mut claim, &prev_jumbf, None, &build_context)
+                    .unwrap();
 
             for _ in 0..2 {
                 let parent_uri = HashedUri::new(
@@ -6861,7 +6947,10 @@ pub mod store_test {
                 );
                 let validation = ValidationResults::from_store(&prev_store, &prev_report);
                 let ingredient = Ingredient::new_v3(Relationship::InputTo)
-                    .set_active_manifests_and_signature_from_hashed_uri(Some(parent_uri), Some(sig_uri))
+                    .set_active_manifests_and_signature_from_hashed_uri(
+                        Some(parent_uri),
+                        Some(sig_uri),
+                    )
                     .set_validation_results(Some(validation));
                 claim.add_assertion(&ingredient).unwrap();
             }
@@ -6907,7 +6996,8 @@ pub mod store_test {
             .logged_items()
             .iter()
             .filter(|i| {
-                i.validation_status.as_deref() == Some(validation_status::INGREDIENT_MANIFEST_VALIDATED)
+                i.validation_status.as_deref()
+                    == Some(validation_status::INGREDIENT_MANIFEST_VALIDATED)
             })
             .count();
 
@@ -7157,4 +7247,3 @@ pub mod store_test {
         assert!(!log.has_any_error());
     }
 }
-

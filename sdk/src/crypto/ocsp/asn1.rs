@@ -20,29 +20,42 @@
 //! the upstream typed certificate/time models cannot represent pre-epoch dates.
 //! CertId and its enclosing requests retain signed, unrestricted-length serials;
 //! the upstream RFC 5280 certificate profile instead constrains serial numbers.
+//! Production response decoding lives in contentauth-pki. Response models here
+//! are test-only builders, keeping SDK acceptance fixtures independent.
 
-pub(crate) use cms::x509_cert::ext::{pkix::crl::CrlReason, Extension};
+#[cfg(test)]
+pub(crate) use cms::x509_cert::ext::pkix::crl::CrlReason;
+pub(crate) use cms::x509_cert::ext::Extension;
 use der::{
-    asn1::{Any, AnyRef, BitString, Int, OctetString},
-    Decode, DecodeValue, EncodeValue, FixedTag, Header, Length, Reader, Sequence, SliceReader, Tag,
-    Writer,
+    asn1::{Any, Int, OctetString},
+    Sequence,
+};
+#[cfg(test)]
+use der::{
+    asn1::{AnyRef, BitString},
+    Decode, DecodeValue, EncodeValue, FixedTag, Header, Length, Reader, SliceReader, Tag, Writer,
 };
 use spki::AlgorithmIdentifierOwned;
+#[cfg(test)]
 use time::{macros::format_description, OffsetDateTime, PrimitiveDateTime};
+#[cfg(test)]
 pub(crate) use x509_ocsp::{OcspResponse as Response, OcspResponseStatus, ResponderId};
 
 // Keep original time values for response-signature verification. Unlike der's
 // GeneralizedTime, OCSP timestamps can represent dates before the Unix epoch.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OcspGeneralizedTime {
     value: Vec<u8>,
     pub(crate) datetime: OffsetDateTime,
 }
 
+#[cfg(test)]
 impl FixedTag for OcspGeneralizedTime {
     const TAG: Tag = Tag::GeneralizedTime;
 }
 
+#[cfg(test)]
 impl<'a> DecodeValue<'a> for OcspGeneralizedTime {
     type Error = der::Error;
 
@@ -93,6 +106,7 @@ impl<'a> DecodeValue<'a> for OcspGeneralizedTime {
     }
 }
 
+#[cfg(test)]
 impl EncodeValue for OcspGeneralizedTime {
     fn value_len(&self) -> der::Result<Length> {
         self.value.len().try_into()
@@ -105,6 +119,7 @@ impl EncodeValue for OcspGeneralizedTime {
 
 // Certificate validity is deliberately decoded by x509-parser, not the
 // epoch-limited typed certificate decoder.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct BasicOcspResponse {
     pub(crate) tbs_response_data: ResponseData,
@@ -114,6 +129,7 @@ pub(crate) struct BasicOcspResponse {
     pub(crate) certs: Option<Vec<Any>>,
 }
 
+#[cfg(test)]
 impl BasicOcspResponse {
     pub(crate) fn decode_with_signed_data(encoded: &[u8]) -> der::Result<(Self, &[u8])> {
         // As with the OCSP envelope, retain acceptance of trailing bytes after
@@ -127,6 +143,7 @@ impl BasicOcspResponse {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct ResponseData {
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
@@ -138,6 +155,7 @@ pub(crate) struct ResponseData {
     pub(crate) response_extensions: Option<Vec<Extension>>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct SingleResponse {
     pub(crate) cert_id: CertId,
@@ -182,6 +200,7 @@ pub(crate) struct Request {
     pub(crate) single_request_extensions: Option<Vec<Extension>>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, der::Choice)]
 pub(crate) enum CertStatus {
     #[asn1(context_specific = "0", tag_mode = "IMPLICIT")]
@@ -192,6 +211,7 @@ pub(crate) enum CertStatus {
     Unknown(()),
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct RevokedInfo {
     pub(crate) revocation_time: OcspGeneralizedTime,
