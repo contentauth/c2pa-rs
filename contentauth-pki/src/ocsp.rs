@@ -122,9 +122,8 @@ impl<'a> ParsedOcspResponse<'a> {
             return Err(ParseError::MalformedResponse);
         }
 
-        let signature_algorithm =
-            bcder::Oid::from_str(&basic.signature_algorithm.oid.to_string())
-                .map_err(|_| ParseError::UnsupportedAlgorithm)?;
+        let signature_algorithm = bcder::Oid::from_str(&basic.signature_algorithm.oid.to_string())
+            .map_err(|_| ParseError::UnsupportedAlgorithm)?;
 
         let hash_algorithm = hash_alg_for_sig_alg(&basic.signature_algorithm.oid)
             .ok_or(ParseError::UnsupportedAlgorithm)?;
@@ -169,7 +168,10 @@ impl<'a> ParsedOcspResponse<'a> {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|cert| cert.to_der().map_err(|_| VerificationError::InvalidCertificate))
+            .map(|cert| {
+                cert.to_der()
+                    .map_err(|_| VerificationError::InvalidCertificate)
+            })
             .collect::<Result<Vec<_>, _>>()?;
 
         if certificates.iter().any(|der| {
@@ -191,13 +193,13 @@ impl<'a> ParsedOcspResponse<'a> {
 
             responder_id_matches(responder_id, &cert)
                 && validate_ocsp_sig(
-                            &self.signature_algorithm,
-                            &self.hash_algorithm,
-                            &signature,
-                            &self.signed_data,
-                            cert.public_key().raw,
-                        )
-                        .is_ok()
+                    &self.signature_algorithm,
+                    &self.hash_algorithm,
+                    &signature,
+                    &self.signed_data,
+                    cert.public_key().raw,
+                )
+                .is_ok()
         });
 
         if let Some(index) = responder_index {
@@ -261,9 +263,9 @@ pub struct SignatureVerifiedOcspResponse<'a> {
 }
 
 impl<'a> SignatureVerifiedOcspResponse<'a> {
-    /// Original response whose decoded TBS signature was authenticated.
+    /// Original response whose received TBS signature was authenticated.
     ///
-    /// The verifier preserves the existing received TBS signature input; it
+    /// The verifier preserves the received TBS signature input; it
     /// does not promise canonical encoding of the original envelope.
     pub fn response_der(&self) -> &'a [u8] {
         self.parsed.der
@@ -352,7 +354,8 @@ impl SingleResponse<'_> {
     pub fn certificate_serial_number(&self) -> String {
         x509_parser::num_bigint::BigInt::from_signed_bytes_be(
             self.response.cert_id.serial_number.as_bytes(),
-        ).to_string()
+        )
+        .to_string()
     }
 
     /// Claimed start time; fractional status times retain SDK rejection.
@@ -428,7 +431,8 @@ fn responder_id_matches(id: &ResponderId, cert: &X509Certificate<'_>) -> bool {
             matches!((actual, expected), (Ok(actual), Ok(expected)) if actual == expected)
         }),
         ResponderId::ByKey(hash) => {
-            hash.as_bytes() == sha1::Sha1::digest(&cert.public_key().subject_public_key.data).as_slice()
+            hash.as_bytes()
+                == sha1::Sha1::digest(&cert.public_key().subject_public_key.data).as_slice()
         }
     }
 }
@@ -462,8 +466,7 @@ fn cert_id_matches_signer(cert_id: &CertId, signing_cert_chain: &[Vec<u8>]) -> b
     // issuerNameHash and issuerKeyHash are computed over the issuer using the
     // hash algorithm named in the response's certId (this matches how the OCSP
     // request is constructed in `ocsp/fetch.rs`).
-    let Ok(issuer_name_raw) = crate::asn1::canonical_name_der(issuer.subject().as_raw())
-    else {
+    let Ok(issuer_name_raw) = crate::asn1::canonical_name_der(issuer.subject().as_raw()) else {
         return false;
     };
     let issuer_key_raw = &issuer.public_key().subject_public_key.data;
@@ -565,7 +568,7 @@ mod tests {
 
         // A parsed Good claim cannot manufacture signature-verified evidence.
         let mut damaged = ParsedOcspResponse::from_der(GOOD)?;
-        damaged.basic.signature = rasn::types::BitString::from_vec(vec![0; 64]);
+        damaged.basic.signature = der::asn1::BitString::from_bytes(&[0; 64])?;
         assert!(matches!(
             damaged.verify_signature(&signing_chain),
             Err(VerificationError::UnauthenticatedResponse)
@@ -591,37 +594,28 @@ mod tests {
         }
 
         let mut wrong_serial = original.clone();
-        wrong_serial.serial_number = 0.into();
+        wrong_serial.serial_number = der::asn1::Int::new(&[0])?;
         let mut wrong_name = original.clone();
-        wrong_name.issuer_name_hash = vec![0; 20].into();
+        wrong_name.issuer_name_hash = der::asn1::OctetString::new(vec![0; 20])?;
         let mut wrong_key = original.clone();
-        wrong_key.issuer_key_hash = vec![0; 20].into();
+        wrong_key.issuer_key_hash = der::asn1::OctetString::new(vec![0; 20])?;
         let mut unsupported = original.clone();
-        unsupported.hash_algorithm.algorithm =
-            rasn::types::ObjectIdentifier::new_unchecked(vec![1, 2, 3, 4].into());
+        unsupported.hash_algorithm.oid = ObjectIdentifier::new("1.2.3.4")?;
 
         for invalid in [wrong_serial, wrong_name, wrong_key, unsupported] {
             assert!(!cert_id_matches_signer(&invalid, &chain));
         }
 
-        let issuer: Certificate = rasn::der::decode(&chain[1])?;
+        let (_, issuer) = X509Certificate::from_der(&chain[1])?;
         let mut sha256 = original;
-        sha256.hash_algorithm.algorithm = rasn::types::ObjectIdentifier::new_unchecked(
-            vec![2, 16, 840, 1, 101, 3, 4, 2, 1].into(),
-        );
-        sha256.issuer_name_hash =
-            sha2::Sha256::digest(rasn::der::encode(&issuer.tbs_certificate.subject)?)
-                .to_vec()
-                .into();
-        sha256.issuer_key_hash = sha2::Sha256::digest(
-            issuer
-                .tbs_certificate
-                .subject_public_key_info
-                .subject_public_key
-                .as_raw_slice(),
-        )
-        .to_vec()
-        .into();
+        sha256.hash_algorithm.oid = ObjectIdentifier::new("2.16.840.1.101.3.4.2.1")?;
+        sha256.issuer_name_hash = der::asn1::OctetString::new(
+            sha2::Sha256::digest(crate::asn1::canonical_name_der(issuer.subject().as_raw())?)
+                .to_vec(),
+        )?;
+        sha256.issuer_key_hash = der::asn1::OctetString::new(
+            sha2::Sha256::digest(&issuer.public_key().subject_public_key.data).to_vec(),
+        )?;
         assert!(cert_id_matches_signer(&sha256, &chain));
 
         Ok(())
@@ -634,40 +628,42 @@ mod tests {
             Err(ParseError::MalformedResponse)
         ));
 
-        let mut malformed: rasn_ocsp::OcspResponse = rasn::der::decode(GOOD)?;
+        let mut malformed = asn1::Response::from_der(GOOD)?;
         malformed
-            .bytes
+            .response_bytes
             .as_mut()
             .ok_or("missing basic response")?
-            .response = vec![0xde, 0xad].into();
+            .response = der::asn1::OctetString::new(vec![0xde, 0xad])?;
 
         assert!(matches!(
-            ParsedOcspResponse::from_der(&rasn::der::encode(&malformed)?),
+            ParsedOcspResponse::from_der(&malformed.to_der()?),
             Err(ParseError::MalformedResponse)
         ));
 
-        let mut response: rasn_ocsp::OcspResponse = rasn::der::decode(GOOD)?;
-        response.status = OcspResponseStatus::Unauthorized;
+        let mut response = asn1::Response::from_der(GOOD)?;
+        response.response_status = OcspResponseStatus::Unauthorized;
         assert!(matches!(
-            ParsedOcspResponse::from_der(&rasn::der::encode(&response)?),
+            ParsedOcspResponse::from_der(&response.to_der()?),
             Err(ParseError::UnsuccessfulResponse)
         ));
-        response.status = OcspResponseStatus::Successful;
-        response.bytes = None;
+        response.response_status = OcspResponseStatus::Successful;
+        response.response_bytes = None;
         assert!(matches!(
-            ParsedOcspResponse::from_der(&rasn::der::encode(&response)?),
+            ParsedOcspResponse::from_der(&response.to_der()?),
             Err(ParseError::MissingResponse)
         ));
 
-        let mut response: rasn_ocsp::OcspResponse = rasn::der::decode(GOOD)?;
-        let bytes = response.bytes.as_mut().ok_or("missing basic response")?;
-        let mut basic: BasicOcspResponse = rasn::der::decode(&bytes.response)?;
-        basic.signature_algorithm.algorithm =
-            rasn::types::ObjectIdentifier::new_unchecked(vec![1, 2, 3, 4].into());
-        bytes.response = rasn::der::encode(&basic)?.into();
+        let mut response = asn1::Response::from_der(GOOD)?;
+        let bytes = response
+            .response_bytes
+            .as_mut()
+            .ok_or("missing basic response")?;
+        let mut basic: BasicOcspResponse = BasicOcspResponse::from_der(bytes.response.as_bytes())?;
+        basic.signature_algorithm.oid = ObjectIdentifier::new("1.2.3.4")?;
+        bytes.response = der::asn1::OctetString::new(basic.to_der()?)?;
 
         assert!(matches!(
-            ParsedOcspResponse::from_der(&rasn::der::encode(&response)?),
+            ParsedOcspResponse::from_der(&response.to_der()?),
             Err(ParseError::UnsupportedAlgorithm)
         ));
 
@@ -688,12 +684,15 @@ mod tests {
 
     #[test]
     fn missing_and_malformed_issuer_inputs_do_not_authenticate_claims() -> TestResult {
-        let mut envelope: rasn_ocsp::OcspResponse = rasn::der::decode(GOOD)?;
-        let bytes = envelope.bytes.as_mut().ok_or("missing basic response")?;
-        let mut basic: BasicOcspResponse = rasn::der::decode(&bytes.response)?;
+        let mut envelope = asn1::Response::from_der(GOOD)?;
+        let bytes = envelope
+            .response_bytes
+            .as_mut()
+            .ok_or("missing basic response")?;
+        let mut basic: BasicOcspResponse = BasicOcspResponse::from_der(bytes.response.as_bytes())?;
         basic.certs = None;
-        bytes.response = rasn::der::encode(&basic)?.into();
-        let der = rasn::der::encode(&envelope)?;
+        bytes.response = der::asn1::OctetString::new(basic.to_der()?)?;
+        let der = envelope.to_der()?;
         let chain = chain()?;
 
         for missing_issuer in [vec![], chain[..1].to_vec()] {
@@ -715,17 +714,44 @@ mod tests {
     }
 
     #[test]
+    fn malformed_embedded_certificate_is_distinct_from_invalid_supplied_issuer() -> TestResult {
+        let mut envelope = asn1::Response::from_der(GOOD)?;
+        let bytes = envelope
+            .response_bytes
+            .as_mut()
+            .ok_or("missing basic response")?;
+        let mut basic = BasicOcspResponse::from_der(bytes.response.as_bytes())?;
+        basic
+            .certs
+            .as_mut()
+            .ok_or("missing embedded certificate")?
+            .push(der::asn1::Any::null());
+        bytes.response = der::asn1::OctetString::new(basic.to_der()?)?;
+        let der = envelope.to_der()?;
+
+        assert!(matches!(
+            ParsedOcspResponse::from_der(&der)?.verify_signature(&chain()?),
+            Err(VerificationError::InvalidEmbeddedCertificate)
+        ));
+
+        Ok(())
+    }
+
+    #[test]
     fn status_time_errors_are_lazy_and_do_not_become_good_claims() -> TestResult {
         let mut parsed = ParsedOcspResponse::from_der(GOOD)?;
-        let fractional = DateTime::parse_from_rfc3339("2025-03-08T00:00:00.500Z")?;
-        parsed.basic.tbs_response_data.responses[0].this_update = fractional;
+        let fractional = asn1::OcspGeneralizedTime::from_der(
+            &der::asn1::Any::new(der::Tag::GeneralizedTime, b"20250308000000.500Z".to_vec())?
+                .to_der()?,
+        )?;
+        parsed.basic.tbs_response_data.responses[0].this_update = fractional.clone();
 
         let claim = parsed.claimed_responses().next().ok_or("missing claim")?;
         assert_eq!(claim.this_update(), Err(InvalidStatusTime));
         assert_eq!(claim.status()?, ClaimedStatus::Good);
 
         parsed.basic.tbs_response_data.responses[0].cert_status =
-            CertStatus::Revoked(rasn_ocsp::RevokedInfo {
+            CertStatus::Revoked(asn1::RevokedInfo {
                 revocation_time: fractional,
                 revocation_reason: None,
             });
@@ -753,13 +779,7 @@ mod tests {
             ("1.2.840.113549.1.1.13", "2.16.840.1.101.3.4.2.3"),
             ("1.3.101.112", "2.16.840.1.101.3.4.2.3"),
         ] {
-            let oid = rasn::types::ObjectIdentifier::new_unchecked(
-                signature
-                    .split('.')
-                    .map(str::parse)
-                    .collect::<Result<Vec<u32>, _>>()?
-                    .into(),
-            );
+            let oid = ObjectIdentifier::new(signature)?;
             assert_eq!(
                 hash_alg_for_sig_alg(&oid)
                     .ok_or("missing algorithm")?
