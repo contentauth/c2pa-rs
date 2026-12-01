@@ -31,7 +31,7 @@ use crate::{
             TimeStampError,
         },
     },
-    http::{HttpResolverError, RequestTimeout},
+    http::{HttpResolverError, MaxResponseBodySize, RequestTimeout},
     status_tracker::StatusTracker,
 };
 
@@ -174,6 +174,12 @@ fn time_stamp_request_http(
         let id = operation.id;
         let AcquisitionRequest::HttpPost(request) = &operation.kind;
         let mut request = request.clone();
+
+        // Let acquisition distinguish an exact-limit body from one-byte overflow,
+        // while bounding buffering in the host's optional request scheduler.
+        request
+            .extensions_mut()
+            .insert(MaxResponseBodySize(MAX_RESPONSE_BYTES as u64 + 1));
 
         request
             .extensions_mut()
@@ -363,6 +369,50 @@ mod tests {
 
     fn headers() -> Option<Vec<(String, String)>> {
         Some(vec![("x-test".into(), "characterization".into())])
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[c2pa_macros::c2pa_test_async]
+    async fn scheduler_bounds_timestamp_response_and_retains_typed_errors() {
+        for length in [
+            MAX_RESPONSE_BYTES,
+            MAX_RESPONSE_BYTES + 1,
+            MAX_RESPONSE_BYTES + 2,
+        ] {
+            let resolver = FixtureResolver::new(vec![0; length]);
+            let scheduler =
+                crate::http::RequestScheduler::new(std::num::NonZeroUsize::MIN).unwrap();
+            let context = Context::new()
+                .with_resolver(resolver)
+                .with_request_scheduler(scheduler);
+
+            let sync_result =
+                time_stamp_request_http("https://tsa.example/", headers(), &request(), &context);
+            let async_result = time_stamp_request_http_async(
+                "https://tsa.example/",
+                headers(),
+                &request(),
+                &context,
+            )
+            .await;
+
+            for result in [sync_result, async_result] {
+                match length {
+                    MAX_RESPONSE_BYTES => {
+                        assert!(matches!(result, Err(TimeStampError::DecodeError(_))))
+                    }
+                    length if length == MAX_RESPONSE_BYTES + 1 => {
+                        assert!(matches!(result, Err(TimeStampError::ResponseTooLarge)));
+                    }
+                    _ => assert!(matches!(
+                        result,
+                        Err(TimeStampError::HttpResolverError(
+                            HttpResolverError::ResponseTooLarge
+                        ))
+                    )),
+                }
+            }
+        }
     }
 
     #[c2pa_macros::c2pa_test_async]
@@ -662,24 +712,27 @@ mod tests {
 
     #[c2pa_macros::c2pa_test_async]
     async fn exact_response_limit_preserves_the_complete_der() {
-        #[derive(rasn::AsnType, rasn::Encode)]
+        use der::Encode;
+
+        #[derive(der::Sequence)]
         struct Status {
-            status: rasn::types::Integer,
-            text: Vec<rasn::types::Utf8String>,
+            status: u8,
+            text: Vec<String>,
         }
 
-        #[derive(rasn::AsnType, rasn::Encode)]
+        #[derive(der::Sequence)]
         struct Response {
             status: Status,
         }
 
         let encode = |length| {
-            rasn::der::encode(&Response {
+            Response {
                 status: Status {
-                    status: 2.into(),
+                    status: 2,
                     text: vec!["x".repeat(length)],
                 },
-            })
+            }
+            .to_der()
             .unwrap()
         };
 

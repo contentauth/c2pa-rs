@@ -12,8 +12,10 @@
 // each license.
 
 use bcder::{decode::Constructed, encode::Values, Integer};
-use rasn::prelude::*;
-use rasn_cms::SignedData;
+use der::{
+    asn1::{Any, Int, SetOfVec},
+    Decode, DerOrd, Encode, ValueOrd,
+};
 
 use crate::{
     asn1::{
@@ -22,6 +24,113 @@ use crate::{
     },
     timestamp::acquisition::AcquisitionError,
 };
+
+/// CMS signed data retaining opaque certificates, including pre-1970 dates.
+#[derive(Clone, Debug, Eq, PartialEq, der::Sequence)]
+pub struct SignedData {
+    /// CMS syntax version.
+    pub version: cms::content_info::CmsVersion,
+
+    /// Digest algorithms declared by the envelope.
+    pub digest_algorithms: cms::signed_data::DigestAlgorithmIdentifiers,
+
+    /// Encapsulated content, without verification.
+    pub encap_content_info: EncapsulatedContentInfo,
+
+    /// Opaque certificate encodings.
+    #[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
+    pub certificates: Option<SetOfVec<Any>>,
+
+    /// Opaque revocation encodings.
+    #[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
+    pub crls: Option<SetOfVec<Any>>,
+
+    /// Unverified signer information.
+    pub signer_infos: SignerInfos,
+}
+
+/// Issuer and signed serial without the RFC 5280 certificate-serial length limit.
+#[derive(Clone, Debug, Eq, PartialEq, der::Sequence, der::ValueOrd)]
+pub struct IssuerAndSerialNumber {
+    /// Signer's issuer name.
+    pub issuer: cms::x509_cert::name::Name,
+
+    /// Signed CMS serial number.
+    pub serial_number: Int,
+}
+
+/// CMS signer identifier, without certificate selection or trust evaluation.
+#[derive(Clone, Debug, Eq, PartialEq, der::Choice)]
+pub enum SignerIdentifier {
+    /// Identify a certificate by issuer and serial.
+    IssuerAndSerialNumber(IssuerAndSerialNumber),
+
+    /// Identify a certificate by subject key identifier.
+    #[asn1(context_specific = "0", tag_mode = "IMPLICIT")]
+    SubjectKeyIdentifier(cms::x509_cert::ext::pkix::SubjectKeyIdentifier),
+}
+
+impl ValueOrd for SignerIdentifier {
+    fn value_cmp(&self, other: &Self) -> der::Result<std::cmp::Ordering> {
+        self.to_der()?.der_cmp(&other.to_der()?)
+    }
+}
+
+/// CMS signer fields retaining the upstream decoder's representation.
+#[derive(Clone, Debug, Eq, PartialEq, der::Sequence, der::ValueOrd)]
+pub struct SignerInfo {
+    /// CMS syntax version.
+    pub version: cms::content_info::CmsVersion,
+
+    /// Claimed signer identifier.
+    pub sid: SignerIdentifier,
+
+    /// Digest algorithm identifier.
+    pub digest_alg: spki::AlgorithmIdentifierOwned,
+
+    /// Unverified signed attributes.
+    #[asn1(
+        context_specific = "0",
+        tag_mode = "IMPLICIT",
+        constructed = "true",
+        optional = "true"
+    )]
+    pub signed_attrs: Option<cms::signed_data::SignedAttributes>,
+
+    /// Signature algorithm identifier.
+    pub signature_algorithm: spki::AlgorithmIdentifierOwned,
+
+    /// Signature bytes, without verification.
+    pub signature: der::asn1::OctetString,
+
+    /// Unverified unsigned attributes.
+    #[asn1(
+        context_specific = "1",
+        tag_mode = "IMPLICIT",
+        constructed = "true",
+        optional = "true"
+    )]
+    pub unsigned_attrs: Option<cms::signed_data::UnsignedAttributes>,
+}
+
+/// Ordered CMS signer set.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignerInfos(
+    /// Unverified signers.
+    pub SetOfVec<SignerInfo>,
+);
+cms::x509_cert::impl_newtype!(SignerInfos, SetOfVec<SignerInfo>);
+
+/// CMS encapsulated content, without authenticity guarantees.
+#[derive(Clone, Debug, Eq, PartialEq, der::Sequence)]
+pub struct EncapsulatedContentInfo {
+    /// Content type identifier.
+    pub econtent_type: der::asn1::ObjectIdentifier,
+
+    /// Optional content octets.
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+    pub econtent: Option<der::asn1::OctetString>,
+}
 
 pub(crate) fn check_nonce(bytes: &[u8], nonce: Option<Integer>) -> Result<(), AcquisitionError> {
     let response = TimeStampResponse(
@@ -84,7 +193,7 @@ impl TimeStampResponse {
             .write_encoded(bcder::Mode::Der, &mut bytes)
             .map_err(|_| AcquisitionError::DecodeError("time stamp invalid".to_string()))?;
 
-        rasn::der::decode(&bytes)
+        SignedData::from_der(&bytes)
             .map(Some)
             .map_err(|_| AcquisitionError::DecodeError("time stamp invalid".to_string()))
     }
@@ -94,12 +203,12 @@ impl TimeStampResponse {
     /// This does not verify its message imprint, signature, or trustworthiness.
     pub fn tst_info(&self) -> Result<Option<TstInfo>, AcquisitionError> {
         if let Some(signed_data) = self.signed_data()? {
-            if signed_data.encap_content_info.content_type
-                == Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_SMIME_CT_TSTINFO
+            if signed_data.encap_content_info.econtent_type
+                == der::asn1::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4")
             {
-                if let Some(content) = signed_data.encap_content_info.content {
+                if let Some(content) = signed_data.encap_content_info.econtent {
                     return Constructed::decode(
-                        content.as_ref(),
+                        content.as_bytes(),
                         bcder::Mode::Der,
                         TstInfo::take_from,
                     )
@@ -136,8 +245,8 @@ mod tests {
         )
     }
 
-    fn with_content(content_type: &Oid, content: Option<&[u8]>) -> TimeStampResponse {
-        let content_oid: bcder::Oid = content_type.to_string().parse().unwrap();
+    fn with_content(content_type: &str, content: Option<&[u8]>) -> TimeStampResponse {
+        let content_oid: bcder::Oid = content_type.parse().unwrap();
 
         let cms = Captured::from_values(
             Mode::Der,
@@ -167,12 +276,11 @@ mod tests {
         assert!(response.signed_data().unwrap().is_none());
         assert!(response.tst_info().unwrap().is_none());
 
-        let absent_info = with_content(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_SMIME_CT_TSTINFO, None);
+        let absent_info = with_content("1.2.840.113549.1.9.16.1.4", None);
         assert!(absent_info.signed_data().unwrap().is_some());
         assert!(absent_info.tst_info().unwrap().is_none());
 
-        let wrong_content_type =
-            with_content(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS7_DATA, Some(&[0]));
+        let wrong_content_type = with_content("1.2.840.113549.1.7.1", Some(&[0]));
         assert!(wrong_content_type.tst_info().unwrap().is_none());
     }
 
@@ -205,10 +313,7 @@ mod tests {
 
     #[test]
     fn malformed_embedded_timestamp_information_is_a_decode_error() {
-        let response = with_content(
-            Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_SMIME_CT_TSTINFO,
-            Some(&[0]),
-        );
+        let response = with_content("1.2.840.113549.1.9.16.1.4", Some(&[0]));
 
         assert!(matches!(
             response.tst_info(),

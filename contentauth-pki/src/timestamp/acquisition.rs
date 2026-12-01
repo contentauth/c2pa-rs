@@ -317,8 +317,11 @@ mod tests {
 
     use bcder::{decode::Constructed, encode::Values, Integer as BcderInteger};
     use contentauth_sans_io_core::{ProtocolError, Step, Workflow};
+    use der::{
+        asn1::{Any, GeneralizedTime, ObjectIdentifier, OctetString, SetOfVec},
+        Decode, Encode,
+    };
     use http::{header, Response};
-    use rasn::prelude::*;
     use sha2::{Digest, Sha256};
 
     use super::{
@@ -327,101 +330,104 @@ mod tests {
     };
     use crate::asn1::rfc3161::TimeStampReq;
 
-    #[derive(AsnType, Encode)]
+    #[derive(der::Sequence)]
     struct Status {
-        status: Integer,
-        text: Option<Vec<Utf8String>>,
+        status: u8,
+        text: Option<Vec<String>>,
     }
 
-    #[derive(AsnType, Encode)]
+    #[derive(der::Sequence)]
     struct TimestampResponse {
         status: Status,
         token: Option<Any>,
     }
 
-    #[derive(AsnType, Encode)]
+    #[derive(der::Sequence)]
     struct ContentInfo {
         content_type: ObjectIdentifier,
-        #[rasn(tag(explicit(0)))]
+        #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
         content: Any,
     }
 
-    #[derive(AsnType, Encode)]
+    #[derive(der::Sequence)]
     struct SignedData {
-        version: Integer,
-        digests: SetOf<Any>,
-        content: rasn_cms::EncapsulatedContentInfo,
-        signers: SetOf<Any>,
+        version: u8,
+        digests: SetOfVec<Any>,
+        content: crate::timestamp::response::EncapsulatedContentInfo,
+        signers: SetOfVec<Any>,
     }
 
-    #[derive(AsnType, Encode)]
+    #[derive(der::Sequence)]
     struct MessageImprint {
-        algorithm: rasn_cms::AlgorithmIdentifier,
+        algorithm: spki::AlgorithmIdentifierOwned,
         digest: OctetString,
     }
 
-    #[derive(AsnType, Encode)]
+    #[derive(der::Sequence)]
     struct TimestampInfo {
-        version: Integer,
+        version: u8,
         policy: ObjectIdentifier,
         imprint: MessageImprint,
-        serial: Integer,
+        serial: u8,
         generated: GeneralizedTime,
-        nonce: Option<Integer>,
+        nonce: Option<u64>,
     }
 
     fn response_der(status: u8, nonce: Option<u64>, token: bool, text: Option<String>) -> Vec<u8> {
         let token = token.then(|| {
             let info = TimestampInfo {
-                version: 1.into(),
-                policy: ObjectIdentifier::new(vec![1, 2, 3]).unwrap(),
+                version: 1,
+                policy: ObjectIdentifier::new_unwrap("1.2.3"),
 
                 imprint: MessageImprint {
-                    algorithm: rasn_cms::AlgorithmIdentifier {
-                        algorithm: ObjectIdentifier::new(vec![2, 16, 840, 1, 101, 3, 4, 2, 1])
-                            .unwrap(),
+                    algorithm: spki::AlgorithmIdentifierOwned {
+                        oid: ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1"),
                         parameters: None,
                     },
 
-                    digest: Sha256::digest(b"message").to_vec().into(),
+                    digest: OctetString::new(Sha256::digest(b"message").to_vec()).unwrap(),
                 },
 
-                serial: 1.into(),
-                generated: chrono::DateTime::from_timestamp(1_700_000_000, 0)
-                    .unwrap()
-                    .into(),
-                nonce: nonce.map(Into::into),
+                serial: 1,
+                generated: GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(
+                    1_700_000_000,
+                ))
+                .unwrap(),
+                nonce,
             };
 
             let data = SignedData {
-                version: 3.into(),
-                digests: SetOf::default(),
+                version: 3,
+                digests: SetOfVec::default(),
 
-                content: rasn_cms::EncapsulatedContentInfo {
-                    content_type: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_SMIME_CT_TSTINFO.to_owned(),
-                    content: Some(rasn::der::encode(&info).unwrap().into()),
+                content: crate::timestamp::response::EncapsulatedContentInfo {
+                    econtent_type: ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4"),
+                    econtent: Some(OctetString::new(info.to_der().unwrap()).unwrap()),
                 },
 
-                signers: SetOf::default(),
+                signers: SetOfVec::default(),
             };
 
-            Any::new(
-                rasn::der::encode(&ContentInfo {
-                    content_type: ObjectIdentifier::new(vec![1, 2, 840, 113549, 1, 7, 2]).unwrap(),
-                    content: Any::new(rasn::der::encode(&data).unwrap()),
-                })
+            Any::from_der(
+                &ContentInfo {
+                    content_type: ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2"),
+                    content: Any::from_der(&data.to_der().unwrap()).unwrap(),
+                }
+                .to_der()
                 .unwrap(),
             )
+            .unwrap()
         });
 
-        rasn::der::encode(&TimestampResponse {
+        TimestampResponse {
             status: Status {
-                status: status.into(),
+                status,
                 text: text.map(|text| vec![text]),
             },
 
             token,
-        })
+        }
+        .to_der()
         .unwrap()
     }
 

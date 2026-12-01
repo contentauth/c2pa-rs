@@ -1167,10 +1167,9 @@ mod rsa_pss_ski_regression;
 mod tests {
     use std::str::FromStr;
 
-    use bcder::{decode::Constructed, Mode};
+    use cms::x509_cert::time::Time;
 
     use super::{integer_to_i64, tst_accuracy_seconds, Accuracy, DigestAlgorithm, *};
-    use crate::crypto::asn1::rfc5652::Time;
 
     fn oid(s: &str) -> bcder::Oid {
         bcder::Oid::from_str(s).expect("valid OID")
@@ -1251,9 +1250,8 @@ mod tests {
             b"\x17\x0d200101000000Z".as_slice(),
             b"\x18\x0f20200101000000Z".as_slice(),
         ] {
-            let value =
-                Constructed::decode(encoded, Mode::Der, Time::take_from).expect("valid ASN.1 date");
-            let actual: time::OffsetDateTime = value.into();
+            let value = Time::from_der(encoded).expect("valid ASN.1 date");
+            let actual: time::OffsetDateTime = value.to_system_time().into();
             assert_eq!(actual, expected);
         }
     }

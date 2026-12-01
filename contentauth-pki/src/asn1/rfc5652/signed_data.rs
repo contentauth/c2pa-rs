@@ -79,9 +79,9 @@ impl UtcTime {
         })
     }
 
-    /// Convert to `chrono::DateTime`.
-    pub(crate) fn to_datetime(&self) -> chrono::DateTime<chrono::Utc> {
-        // Convert der's time to SystemTime, then to chrono.
+    /// Convert to `time::OffsetDateTime`.
+    pub(crate) fn to_datetime(&self) -> time::OffsetDateTime {
+        // Convert der's time to SystemTime, then to OffsetDateTime.
         let system_time = self.der_time.to_system_time();
         system_time.into()
     }
@@ -1090,7 +1090,7 @@ impl Time {
 }
 
 #[cfg(test)]
-impl From<Time> for chrono::DateTime<chrono::Utc> {
+impl From<Time> for time::OffsetDateTime {
     fn from(t: Time) -> Self {
         match t {
             Time::UtcTime(utc) => utc.to_datetime(),
@@ -1128,8 +1128,8 @@ mod tests {
         ] {
             let der = tlv(tag, time);
             let decoded = Constructed::decode(der.as_slice(), Mode::Der, Time::take_from).unwrap();
-            let dt: chrono::DateTime<chrono::Utc> = decoded.into();
-            assert_eq!(dt.timestamp(), expected);
+            let dt: time::OffsetDateTime = decoded.into();
+            assert_eq!(dt.unix_timestamp(), expected);
         }
 
         for (tag, time) in [
@@ -1139,6 +1139,57 @@ mod tests {
         ] {
             let der = tlv(tag, time);
             assert!(Constructed::decode(der.as_slice(), Mode::Der, Time::take_from).is_err());
+        }
+    }
+
+    #[test]
+    fn cms_time_preserves_utc_century_and_generalized_time_transition() {
+        for (tag, value, expected) in [
+            (
+                0x17,
+                "700101000000Z",
+                time::macros::datetime!(1970-01-01 00:00:00 UTC),
+            ),
+            (
+                0x17,
+                "991231235959Z",
+                time::macros::datetime!(1999-12-31 23:59:59 UTC),
+            ),
+            (
+                0x17,
+                "000101000000Z",
+                time::macros::datetime!(2000-01-01 00:00:00 UTC),
+            ),
+            (
+                0x17,
+                "491231235959Z",
+                time::macros::datetime!(2049-12-31 23:59:59 UTC),
+            ),
+            (
+                0x18,
+                "20500101000000Z",
+                time::macros::datetime!(2050-01-01 00:00:00 UTC),
+            ),
+        ] {
+            let der = tlv(tag, value.as_bytes());
+            let decoded = Constructed::decode(der.as_slice(), Mode::Der, Time::take_from).unwrap();
+
+            match &decoded {
+                Time::UtcTime(utc) => {
+                    assert_eq!(tag, 0x17);
+
+                    let mut encoded = Vec::new();
+                    utc.write_encoded(Mode::Der, &mut encoded).unwrap();
+                    assert_eq!(encoded, der);
+                }
+                Time::GeneralizedTime(time) => {
+                    assert_eq!(tag, 0x18);
+                    assert_eq!(time.as_der_bytes(), der);
+                }
+            }
+
+            let actual: time::OffsetDateTime = decoded.into();
+            assert_eq!(actual, expected, "{value}");
         }
     }
 
@@ -1286,7 +1337,7 @@ mod tests {
     #[test]
     fn unsupported_legacy_certificate_choices_fail_without_panicking() {
         // These legacy CMS choices have explicit unimplemented parsers;
-        // the RFC 3161 engine uses rasn_cms instead.
+        // the RFC 3161 engine uses RustCrypto CMS with opaque certificates instead.
         for tag in [0xa0, 0xa1, 0xa2, 0xa3] {
             let der = tlv(tag, &[0x30, 0]);
 

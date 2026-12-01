@@ -48,6 +48,9 @@ retry/backoff behavior, including the browser exception. Every attempt receives
 the configured timeout. Async acquisition does not introduce new retries.
 Resolver errors and read errors remain typed SDK errors, not strings sent
 through the generic workflow transport-error path.
+The SDK also supplies the host request scheduler with a limit of 1,000,001 bytes,
+so scheduler buffering is bounded while acquisition can detect one-byte overflow.
+Any stricter host-selected scheduler limit still takes precedence.
 
 Provider and signer customization APIs are unchanged. In particular, the
 historical behavior that suppresses a provider request-body failure as `None`
@@ -79,6 +82,13 @@ documented codec visibility and feature-gating refinements were reused from
 `4edfb5be5f5fd23994497a6d701c964511790938`; acquisition and SDK adapters
 were reconstructed against current main. Codec test certificates travel with
 this crate and do not depend on the SDK fixture directory.
+
+The current-main refresh preserves the upstream RustCrypto CMS migration and
+`time::OffsetDateTime` date APIs; it does not restore `rasn`, `chrono`, or the
+removed temporary Chrono advisory acceptance. Timestamp acquisition and SDK
+verification share the upstream-compatible opaque-certificate CMS models through
+the provisional bridge, preserving pre-1970 certificate dates, signed serials,
+and exact signature-input bytes without adding a parallel production codec.
 
 `asn1` and `timestamp::response` are private. Timestamp response interpretation
 lives alongside acquisition, rather than in the shared ASN.1 codec layer.

@@ -17,9 +17,19 @@
 //! profile-validity, or trust guarantees. This bridge is not a stable public API.
 
 pub use crate::{
-    asn1::{AlgorithmIdentifier, GeneralizedTime},
-    timestamp::response::TimeStampResponse,
+    asn1::{reconstruct_der_bytes, AlgorithmIdentifier, GeneralizedTime},
+    timestamp::response::{
+        EncapsulatedContentInfo, IssuerAndSerialNumber, SignedData, SignerIdentifier, SignerInfo,
+        SignerInfos, TimeStampResponse,
+    },
 };
+
+/// Canonicalize an issuer name using the upstream CMS name representation.
+pub fn canonical_name_der(encoded: &[u8]) -> Result<Vec<u8>, der::Error> {
+    use der::{Decode, Encode};
+
+    cms::x509_cert::name::Name::from_der(encoded)?.to_der()
+}
 
 /// Timestamp structures still consumed by SDK verification and COSE packaging.
 pub mod rfc3161 {
