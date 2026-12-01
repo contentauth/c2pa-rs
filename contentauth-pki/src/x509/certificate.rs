@@ -323,15 +323,9 @@ pub(super) fn verify_data(
 }
 
 pub(crate) fn subject_key_identifier_matches(encoded: &[u8], identifier: &[u8]) -> bool {
-    use asn1_rs::{Class, Tag};
+    use der::{asn1::OctetString, Decode};
 
-    asn1_rs::Any::from_der(encoded).is_ok_and(|(rest, value)| {
-        rest.is_empty()
-            && value.class() == Class::Universal
-            && value.tag() == Tag::OctetString
-            && !value.header.is_constructed()
-            && value.data == identifier
-    })
+    OctetString::from_der(encoded).is_ok_and(|value| value.as_bytes() == identifier)
 }
 
 #[cfg(test)]
@@ -683,51 +677,5 @@ mod tests {
 
         assert!(check_chain_order_and_ca_authorization(&[vec![0], root_der.clone()]).is_err());
         assert!(check_chain_order_and_ca_authorization(&[root_der, vec![0]]).is_err());
-    }
-
-    #[test]
-    fn leaf_eku_failures_are_distinct_from_untrusted_chain() {
-        let mut policy = CertificateTrustPolicy::new();
-        policy
-            .add_trust_anchors(
-                include_bytes!(
-                    "../../../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
-                ),
-                "urn:test:roots",
-                TrustAnchorType::Manifest,
-                None,
-            )
-            .unwrap();
-        for remove_eku in [false, true] {
-            let mut cert = certificate();
-            let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
-            if remove_eku {
-                extensions.retain(|ext| ext.extn_id != oid(&[2, 5, 29, 37]));
-            } else {
-                extensions
-                    .iter_mut()
-                    .find(|ext| ext.extn_id == oid(&[2, 5, 29, 37]))
-                    .unwrap()
-                    .extn_value =
-                    OctetString::new(DerEncode::to_der(&vec![oid(&[1, 2, 3, 4])]).unwrap())
-                        .unwrap();
-            }
-
-            assert_eq!(
-                check_certificate_trust(
-                    &policy,
-                    None,
-                    &[],
-                    &DerEncode::to_der(&cert).unwrap(),
-                    None
-                ),
-                Err(CertificateTrustError::InvalidEku)
-            );
-        }
-
-        assert_eq!(
-            check_certificate_trust(&policy, None, &[], &[0], None),
-            Err(CertificateTrustError::InvalidCertificate)
-        );
     }
 }

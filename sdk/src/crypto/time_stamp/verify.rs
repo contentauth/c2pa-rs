@@ -747,7 +747,10 @@ pub(crate) mod message_imprint_regression {
     };
     use x509_cert::{der::Decode as DerDecode, time::Time, Certificate};
 
-    use super::{generalized_time_to_datetime, tsa_signer_cert_der_from_token, verify_time_stamp};
+    use super::{
+        generalized_time_to_datetime, tsa_signer_cert_der_from_token_with_sdk_errors,
+        verify_time_stamp,
+    };
     use crate::{
         crypto::{
             cose::{CertificateTrustPolicy, TrustAnchorType},
@@ -1071,7 +1074,7 @@ pub(crate) mod message_imprint_regression {
                     },
                 );
 
-                let cert_der = super::tsa_signer_cert_der_from_token(&token)
+                let cert_der = super::tsa_signer_cert_der_from_token_with_sdk_errors(&token)
                     .unwrap()
                     .unwrap();
                 let cert = Certificate::from_der(&cert_der).unwrap();
@@ -1121,7 +1124,7 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-            let certificate = super::tsa_signer_cert_der_from_token(&token)
+            let certificate = super::tsa_signer_cert_der_from_token_with_sdk_errors(&token)
                 .unwrap()
                 .unwrap();
             let (_, parsed) = x509_parser::parse_x509_certificate(&certificate).unwrap();
@@ -2249,9 +2252,11 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-            assert!(super::tsa_signer_cert_der_from_token(&token)
-                .unwrap()
-                .is_some());
+            assert!(
+                super::tsa_signer_cert_der_from_token_with_sdk_errors(&token)
+                    .unwrap()
+                    .is_some()
+            );
             assert!(verify_time_stamp(
                 &token,
                 DATA,
@@ -2276,9 +2281,11 @@ pub(crate) mod message_imprint_regression {
                 };
                 id.serial_number = der::asn1::Int::new(opposite).unwrap();
                 sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
-                assert!(super::tsa_signer_cert_der_from_token(&encode_token(&sd))
-                    .unwrap()
-                    .is_none());
+                assert!(
+                    super::tsa_signer_cert_der_from_token_with_sdk_errors(&encode_token(&sd))
+                        .unwrap()
+                        .is_none()
+                );
             }
         }
     }
