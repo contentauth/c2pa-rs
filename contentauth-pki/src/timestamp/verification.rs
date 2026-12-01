@@ -1766,20 +1766,27 @@ fn signed_attributes_digested_content(
 // to the DER re-encoding of each decoded SignerInfo's attributes.
 fn received_signer_infos(sd_bytes: &[u8]) -> Option<Vec<AnyRef<'_>>> {
     let sd = AnyRef::from_der(sd_bytes).ok()?;
+
     if sd.tag() != Tag::Sequence {
         return None;
     }
+
     let signer_infos = timestamp_asn1_children(sd.value())?.pop()?;
+
     if signer_infos.tag() != Tag::Set {
         return None;
     }
+
     let entries = timestamp_asn1_children(signer_infos.value())?;
+
     for entry in &entries {
         if entry.tag() != Tag::Sequence {
             return None;
         }
+
         raw_signature(entry)?;
     }
+
     Some(entries)
 }
 
@@ -1794,6 +1801,7 @@ fn raw_signature<'a>(signer_info: &AnyRef<'a>) -> Option<&'a [u8]> {
 // entries and, when available, the raw entries, without relying on SET OF decoding.
 fn has_duplicate_signatures(sd: &SignedData, raw_signer_infos: Option<&[AnyRef<'_>]>) -> bool {
     let mut decoded = std::collections::HashSet::new();
+
     if !sd
         .signer_infos
         .0
@@ -1804,6 +1812,7 @@ fn has_duplicate_signatures(sd: &SignedData, raw_signer_infos: Option<&[AnyRef<'
     }
 
     let mut raw = std::collections::HashSet::new();
+
     raw_signer_infos.is_some_and(|entries| {
         !entries
             .iter()
@@ -1814,9 +1823,11 @@ fn has_duplicate_signatures(sd: &SignedData, raw_signer_infos: Option<&[AnyRef<'
 fn timestamp_asn1_children(data: &[u8]) -> Option<Vec<AnyRef<'_>>> {
     let mut reader = SliceReader::new(data).ok()?;
     let mut items = Vec::new();
+
     while !reader.is_finished() {
         items.push(AnyRef::decode(&mut reader).ok()?);
     }
+
     Some(items)
 }
 
@@ -1834,17 +1845,22 @@ fn received_signed_attributes(
     let signature = signer_info.signature.as_bytes();
     let expected = signer_info.signed_attrs.as_ref()?;
     let mut found: Option<&[u8]> = None;
+
     for si in signer_infos {
         let fields = timestamp_asn1_children(si.value())?;
+
         let matches = fields
             .iter()
             .any(|f| f.tag() == Tag::OctetString && f.value() == signature);
+
         if !matches {
             continue;
         }
+
         if found.is_some() {
             return None;
         }
+
         // signedAttrs is a constructed [0]. A subjectKeyIdentifier sid is a
         // primitive [0] and must not be mistaken for the attributes.
         let attrs = fields.iter().find(|f| {
@@ -1854,15 +1870,19 @@ fn received_signed_attributes(
                     number: TagNumber(0),
                 }
         })?;
+
         found = Some(attrs.value());
     }
+
     let attrs_body = found?;
     let out = crate::asn1::reconstruct_der_bytes(0x31, attrs_body).ok()?;
 
     let decoded = cms::signed_data::SignedAttributes::from_der(&out).ok()?;
+
     if &decoded != expected {
         return None;
     }
+
     Some(out)
 }
 
@@ -1881,6 +1901,7 @@ fn signer_certificate_matches(choice: &Any, sid: &SignerIdentifier) -> bool {
     let Some(bytes) = certificate_der(choice) else {
         return false;
     };
+
     let Ok((_, cert)) = x509_parser::parse_x509_certificate(&bytes) else {
         return false;
     };
@@ -1934,6 +1955,7 @@ struct PssParameters {
 fn pss_parameters(parameters: &Any) -> Result<PssParameters, VerificationErrorKind> {
     let invalid =
         || VerificationErrorKind::DecodeError("invalid timestamp RSA-PSS parameters".into());
+
     if parameters.tag() != Tag::Sequence {
         return Err(invalid());
     }
@@ -1945,6 +1967,7 @@ fn pss_parameters(parameters: &Any) -> Result<PssParameters, VerificationErrorKi
         salt_length: 20,
         trailer: 1,
     };
+
     let fields = timestamp_asn1_children(parameters.value()).ok_or_else(invalid)?;
     let mut previous = None;
 
@@ -1989,9 +2012,11 @@ fn pss_parameters(parameters: &Any) -> Result<PssParameters, VerificationErrorKi
                 let hash = mgf.parameters.ok_or_else(invalid)?;
                 result.mgf_hash = pss_hash_algorithm(&hash.to_der().map_err(|_| invalid())?)?;
             }
+
             2 => {
                 result.salt_length = pss_unsigned_integer(field.value())?;
             }
+
             3 => result.trailer = pss_unsigned_integer(field.value())?,
             _ => return Err(invalid()),
         }
@@ -2041,7 +2066,9 @@ fn timestamp_signature_algorithm(
             .ok_or_else(|| {
                 VerificationErrorKind::DecodeError("missing timestamp RSA-PSS parameters".into())
             })?;
+
         let pss = pss_parameters(parameters)?;
+
         let salt_length = match pss.hash.as_str() {
             SHA256_DIGEST => 32,
             SHA384_DIGEST => 48,
