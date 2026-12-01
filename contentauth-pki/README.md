@@ -171,6 +171,20 @@ future categories without treating them as authenticated evidence or acceptance.
 The SDK retains unknown verification errors as failures with their diagnostics;
 its mappings for known categories remain unchanged.
 
+OCSP uses RustCrypto DER models and `time::OffsetDateTime`, retaining signed,
+unrestricted-length serial numbers and pre-epoch dates. Signatures cover the
+received response-data bytes, not a reconstruction; trailing bytes after a
+complete envelope or basic response remain compatible. Fractional status times
+fail lazily when the matching claim is inspected, retaining SDK filtering order.
+Embedded certificates remain opaque until verification with `x509-parser`.
+`InvalidEmbeddedCertificate` lets the SDK ignore a malformed embedded certificate
+with its existing informational diagnostic, distinct from a malformed supplied
+issuer's `InvalidCertificate` failure.
+
+Production response codecs are private to this crate. The SDK retains its request
+codec and test-only response builders/calendar regressions, without adding public
+low-level types or a response-codec compatibility bridge.
+
 ```rust
 use contentauth_pki::ocsp::ParsedOcspResponse;
 
@@ -412,8 +426,8 @@ as an SDK internal error with its diagnostic, not treated as success.
 
 ## Subsequent bounded layers
 
-1. Extract OCSP parsing and verification using the shared certificate foundation,
-   then host-driven acquisition. Preserve issuer-signed responses, authoritative
+1. Add host-driven OCSP acquisition atop the extracted parsing and verification.
+   Preserve issuer-signed responses, authoritative
    status reporting, and bounded reads. #3026 verification-resource budgets remain
    unresolved; this layer neither invents budgets nor claims they are solved.
 2. Move COSE verification/signing orchestration atop those primitives while the

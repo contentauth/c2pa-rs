@@ -17,14 +17,11 @@ use contentauth_pki::ocsp::{ClaimedStatus, ParsedOcspResponse, VerificationError
 use thiserror::Error;
 
 use crate::{
-    crypto::internal,
-    log_item,
-    status_tracker::StatusTracker,
-    validation_results::validation_codes,
+    crypto::internal, log_item, status_tracker::StatusTracker, validation_results::validation_codes,
 };
 
 /// RFC 5280 CRL reason code for removing a certificate from the CRL.
-const REMOVE_FROM_CRL_REASON: u8 = rasn_pkix::CrlReason::RemoveFromCRL as u8;
+const REMOVE_FROM_CRL_REASON: u8 = cms::x509_cert::ext::pkix::crl::CrlReason::RemoveFromCRL as u8;
 
 /// OcspResponse - struct to contain the OCSPResponse DER and the time
 /// for the next OCSP check
@@ -809,14 +806,11 @@ mod tests {
     fn embedded_issuer_signature_does_not_authenticate_an_unissued_leaf() {
         let responder = crate::crypto::ocsp::test_responder::IssuerResponder::new();
         let mut basic = responder.basic_response(false);
-        basic.certs = Some(vec![rasn::der::decode(&responder.chain[1]).unwrap()]);
+        basic.certs = Some(vec![Any::from_der(&responder.chain[1]).unwrap()]);
         let der = responder.sign(basic);
-        let mut leaf: rasn_pkix::Certificate = rasn::der::decode(&responder.chain[0]).unwrap();
-        leaf.signature_value = rasn::types::BitString::from_vec(vec![0; 64]);
-        let chain = vec![
-            rasn::der::encode(&leaf).unwrap(),
-            responder.chain[1].clone(),
-        ];
+        let mut leaf = Certificate::from_der(&responder.chain[0]).unwrap();
+        leaf.signature = x509_cert::der::asn1::BitString::from_bytes(&[0; 64]).unwrap();
+        let chain = vec![leaf.to_der().unwrap(), responder.chain[1].clone()];
 
         assert!(matches!(
             contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
@@ -1250,20 +1244,33 @@ mod tests {
         assert!(log.logged_items().is_empty());
     }
 
+    pub(crate) fn cert_id_matches_signer(cert_id: &super::asn1::CertId, chain: &[Vec<u8>]) -> bool {
+        let responder = IssuerResponder::new();
+        let mut basic = responder.basic_response(false);
+        basic.tbs_response_data.responses[0].cert_id = cert_id.clone();
+        let der = responder.delegated_response(basic);
+        let verified = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
+            .unwrap()
+            .verify_signature(&responder.chain)
+            .unwrap();
+
+        verified.responses_for_certificate(chain).count() == 1
+    }
+
     #[test]
     fn cert_id_requires_serial_both_issuer_hashes_and_supported_algorithm() {
         let chain = signing_cert_chain();
         let original = basic_response().tbs_response_data.responses[0]
             .cert_id
             .clone();
-        assert!(super::cert_id_matches_signer(&original, &chain));
+        assert!(cert_id_matches_signer(&original, &chain));
         for invalid_chain in [
             vec![],
             chain[..1].to_vec(),
             vec![vec![0], chain[1].clone()],
             vec![chain[0].clone(), vec![0]],
         ] {
-            assert!(!super::cert_id_matches_signer(&original, &invalid_chain));
+            assert!(!cert_id_matches_signer(&original, &invalid_chain));
         }
 
         let mut wrong_serial = original.clone();
@@ -1275,7 +1282,7 @@ mod tests {
         let mut unsupported = original.clone();
         unsupported.hash_algorithm.oid = ObjectIdentifier::new_unwrap("1.2.3.4");
         for invalid in [wrong_serial, wrong_name, wrong_key, unsupported] {
-            assert!(!super::cert_id_matches_signer(&invalid, &chain));
+            assert!(!cert_id_matches_signer(&invalid, &chain));
         }
 
         let (_, issuer) = X509Certificate::from_der(&chain[1]).unwrap();
@@ -1287,38 +1294,34 @@ mod tests {
             &issuer.public_key().subject_public_key.data,
         ))
         .unwrap();
-        assert!(super::cert_id_matches_signer(&sha256, &chain));
+        assert!(cert_id_matches_signer(&sha256, &chain));
     }
 
     #[test]
     fn signature_algorithm_hash_mapping_and_unsupported_validator() {
-        for (signature, digest) in [
-            ("1.2.840.10045.4.3.2", "2.16.840.1.101.3.4.2.1"),
-            ("1.2.840.10045.4.3.3", "2.16.840.1.101.3.4.2.2"),
-            ("1.2.840.10045.4.3.4", "2.16.840.1.101.3.4.2.3"),
-            ("1.2.840.113549.1.1.11", "2.16.840.1.101.3.4.2.1"),
-            ("1.2.840.113549.1.1.12", "2.16.840.1.101.3.4.2.2"),
-            ("1.2.840.113549.1.1.13", "2.16.840.1.101.3.4.2.3"),
-            ("1.3.101.112", "2.16.840.1.101.3.4.2.3"),
+        for signature in [
+            "1.2.840.10045.4.3.2",
+            "1.2.840.10045.4.3.3",
+            "1.2.840.10045.4.3.4",
+            "1.2.840.113549.1.1.11",
+            "1.2.840.113549.1.1.12",
+            "1.2.840.113549.1.1.13",
+            "1.3.101.112",
         ] {
-            let oid = der::asn1::ObjectIdentifier::new(signature).unwrap();
-            assert_eq!(
-                super::hash_alg_for_sig_alg(&oid).unwrap().to_string(),
-                digest
+            let mut basic = basic_response();
+            basic.signature_algorithm.oid = ObjectIdentifier::new(signature).unwrap();
+            assert!(
+                contentauth_pki::ocsp::ParsedOcspResponse::from_der(&encode_response(&basic))
+                    .is_ok()
             );
         }
 
-        let unsupported = "1.2.3.4".parse::<bcder::Oid>().unwrap();
-        assert_eq!(
-            super::validate_ocsp_sig(
-                &unsupported,
-                &unsupported,
-                &bcder::OctetString::new(bytes::Bytes::new()),
-                b"data",
-                b"key",
-            ),
-            Err(c2pa_raw_crypto::RawSignatureValidationError::UnsupportedAlgorithm)
-        );
+        let mut basic = basic_response();
+        basic.signature_algorithm.oid = ObjectIdentifier::new_unwrap("1.2.3.4");
+        assert!(matches!(
+            contentauth_pki::ocsp::ParsedOcspResponse::from_der(&encode_response(&basic)),
+            Err(contentauth_pki::ocsp::ParseError::UnsupportedAlgorithm)
+        ));
     }
 
     // Re-sign mutated response data so the tests exercise status interpretation,

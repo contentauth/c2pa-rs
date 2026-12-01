@@ -419,7 +419,7 @@ mod tests {
 
         let encoded = base64::decode(&received.request_str).unwrap();
         let request = <OcspRequest as der::Decode>::from_der(&encoded).unwrap();
-        assert!(super::super::cert_id_matches_signer(
+        assert!(crate::crypto::ocsp::tests::cert_id_matches_signer(
             &request.tbs_request.request_list[0].req_cert,
             &[certs[0].clone(), received_issuer],
         ));
