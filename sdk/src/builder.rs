@@ -1354,6 +1354,19 @@ impl Builder {
     /// * Returns an [`Error`] if the archive cannot be read.
     fn old_from_archive(stream: impl Read + Seek + Send) -> Result<Self> {
         let mut zip = ZipArchive::new(stream).map_err(|e| Error::OtherError(Box::new(e)))?;
+
+        // entries aren't stored compressed, so avoid decompressing anything that can exhaust memory
+        for index in 0..zip.len() {
+            let file = zip
+                .by_index_raw(index)
+                .map_err(|err| Error::OtherError(Box::new(err)))?;
+            if file.compression() != zip::CompressionMethod::Stored {
+                return Err(Error::BadParam(
+                    "builder archive entries must be stored, not compressed".to_string(),
+                ));
+            }
+        }
+
         // First read the manifest.json file.
         let mut manifest_file = zip
             .by_name("manifest.json")
@@ -3589,6 +3602,9 @@ impl Builder {
     }
 
     /// Add an ingredient to the manifest from a Reader.
+    ///
+    /// Findings the Reader's validation made about the ingredient, but that the ingredient's
+    /// stored validation results lack, are added to its validation results.
     /// # Arguments
     /// * `reader` - The Reader to get the ingredient from.
     /// # Returns
@@ -3613,6 +3629,10 @@ impl Builder {
     /// Resource entries from the archive manifest (claim-level and per-ingredient) are merged into
     /// this builder when their ids are not already present, so thumbnails and similar assertions
     /// can resolve when signing.
+    ///
+    /// The archive is validated with this builder's context as it is read. Findings that the
+    /// current validator reports for the ingredient, but that the archived validation results
+    /// lack, are added to the ingredient's validation results.
     ///
     /// For other `application/c2pa` stores, use [`Self::add_ingredient_from_reader`] or
     /// [`Self::add_ingredient_from_stream`].
@@ -4153,6 +4173,27 @@ mod tests {
             assertion["data"].clone(),
             detailed["manifests"][active]["assertion_store"][label].clone(),
         )
+    }
+
+    #[test]
+    fn test_old_archive_rejects_compressed_entries() {
+        let mut archive = Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut archive);
+        writer
+            .start_file(
+                "manifest.json",
+                zip::write::SimpleFileOptions::DEFAULT
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        io::Write::write_all(&mut writer, b"{}").unwrap();
+        writer.finish().unwrap();
+        archive.rewind().unwrap();
+
+        assert!(matches!(
+            Builder::old_from_archive(archive),
+            Err(Error::BadParam(_))
+        ));
     }
 
     #[test]
@@ -11122,7 +11163,10 @@ mod tests {
 
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer
-            .start_file("manifest.json", SimpleFileOptions::default())
+            .start_file(
+                "manifest.json",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
             .unwrap();
         writer
             .write_all(
@@ -11299,6 +11343,228 @@ mod tests {
             values.contains(&1) && values.contains(&2),
             "expected both v=1 and v=2 to survive archive round-trip, got {values:?}",
         );
+        Ok(())
+    }
+
+    fn stale_ingredient_archive(nested: bool) -> Result<Vec<u8>> {
+        fn clear_failures(ingredient: &Ingredient) -> Result<Ingredient> {
+            let mut results = serde_json::to_value(ingredient.validation_results())?;
+            results["activeManifest"]["failure"] = json!([]);
+            results["ingredientDeltas"] = json!([]);
+            let mut stale = Ingredient::from_json(
+                &json!({
+                    "title": "Stale ingredient",
+                    "format": "image/jpeg",
+                    "label": "stale",
+                    "instance_id": ingredient.instance_id(),
+                    "active_manifest": ingredient.active_manifest(),
+                    "validation_results": results,
+                })
+                .to_string(),
+            )?;
+            stale.set_manifest_data(
+                ingredient
+                    .manifest_data()
+                    .expect("manifest bytes")
+                    .into_owned(),
+            )?;
+            Ok(stale)
+        }
+
+        let mut context = test_context();
+        context.settings_mut().builder.generate_c2pa_archive = Some(true);
+        context.settings_mut().verify.verify_after_sign = false;
+        let context = context.into_shared();
+        let signer = test_signer(SigningAlg::Ps256);
+        let mut source_builder =
+            Builder::from_shared_context(&context).with_definition(simple_manifest_json())?;
+        source_builder.add_assertion(
+            "c2pa.soft-binding",
+            &json!({
+                "alg": "com.example.watermark.1",
+                "blocks": [{"scope": {}, "value": 42}],
+            }),
+        )?;
+        assert!(matches!(
+            soft_binding_block_value(
+                &source_builder
+                    .definition
+                    .assertions
+                    .iter()
+                    .find(|assertion| assertion.label == "c2pa.soft-binding")
+                    .expect("soft binding assertion")
+                    .data
+            ),
+            c2pa_cbor::Value::Integer(_)
+        ));
+        let claim = source_builder.to_claim()?;
+        assert!(
+            crate::assertions::SoftBinding::from_assertion(
+                claim.soft_binding_assertions()[0].assertion()
+            )
+            .is_err(),
+            "fixture must fail soft-binding decoding"
+        );
+        let mut source = Cursor::new(Vec::new());
+        source_builder.sign(
+            signer.as_ref(),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+            &mut source,
+        )?;
+
+        let mut archive_builder = Builder::from_shared_context(&context);
+        let ingredient = archive_builder.add_ingredient_from_stream(
+            r#"{"label":"stale"}"#,
+            "image/jpeg",
+            &mut source,
+        )?;
+        assert!(ingredient
+            .validation_status()
+            .expect("malformed soft binding")
+            .iter()
+            .any(|status| status.code() == crate::validation_status::CLAIM_MALFORMED));
+        let stale = clear_failures(ingredient)?;
+        archive_builder.definition.ingredients[0] = stale;
+
+        if nested {
+            let mut intermediate = Cursor::new(Vec::new());
+            archive_builder.sign(
+                signer.as_ref(),
+                "image/jpeg",
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut intermediate,
+            )?;
+            archive_builder = Builder::from_shared_context(&context);
+            let ingredient = archive_builder.add_ingredient_from_stream(
+                r#"{"label":"stale"}"#,
+                "image/jpeg",
+                &mut intermediate,
+            )?;
+            let stale = clear_failures(ingredient)?;
+            archive_builder.definition.ingredients[0] = stale;
+        }
+
+        let mut archive = Cursor::new(Vec::new());
+        archive_builder.write_ingredient_archive("stale", &mut archive)?;
+        Ok(archive.into_inner())
+    }
+
+    #[test]
+    fn test_archive_revalidates_stale_ingredient_results() -> Result<()> {
+        use crate::validation_status::{ASSERTION_DATAHASH_MATCH, CLAIM_MALFORMED};
+
+        let context = test_context().into_shared();
+        assert!(context.settings().verify.verify_after_sign);
+        let signer = test_signer(SigningAlg::Ps256);
+        for nested in [false, true] {
+            let archive = stale_ingredient_archive(nested)?;
+            for format in [None, Some("c2pa"), Some("application/c2pa")] {
+                let mut builder = Builder::from_shared_context(&context);
+                let mut stream = Cursor::new(&archive);
+                let ingredient = match format {
+                    None => builder.add_ingredient_from_archive(&mut stream)?,
+                    Some(format) => {
+                        builder.add_ingredient_from_stream("{}", format, &mut stream)?
+                    }
+                };
+                let results = ingredient.validation_results().expect("refreshed results");
+                let active = results.active_manifest().expect("active results");
+                assert!(active
+                    .success()
+                    .iter()
+                    .any(|status| status.code() == ASSERTION_DATAHASH_MATCH));
+                if nested {
+                    assert!(results
+                        .ingredient_deltas()
+                        .expect("nested validation deltas")
+                        .iter()
+                        .any(|delta| delta
+                            .validation_deltas()
+                            .failure()
+                            .iter()
+                            .any(|status| status.code() == CLAIM_MALFORMED)));
+                } else {
+                    assert!(active
+                        .failure()
+                        .iter()
+                        .any(|status| status.code() == CLAIM_MALFORMED));
+                }
+                assert!(ingredient
+                    .validation_status()
+                    .expect("legacy errors refreshed")
+                    .iter()
+                    .any(|status| status.code() == CLAIM_MALFORMED));
+
+                let mut output = Cursor::new(Vec::new());
+                builder.sign(
+                    signer.as_ref(),
+                    "image/jpeg",
+                    &mut Cursor::new(TEST_IMAGE_CLEAN),
+                    &mut output,
+                )?;
+                output.rewind()?;
+                let reader =
+                    Reader::from_shared_context(&context).with_stream("image/jpeg", &mut output)?;
+                assert_eq!(
+                    reader
+                        .validation_results()
+                        .expect("signed validation results")
+                        .validation_errors(),
+                    None,
+                    "ingredient failures should be attested, nested={nested}, format={format:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_archive_refreshes_stale_ingredient_results() -> Result<()> {
+        let context = test_context().into_shared();
+        assert!(context.settings().verify.verify_after_sign);
+        let signer = test_signer(SigningAlg::Ps256);
+        for nested in [false, true] {
+            let archive = stale_ingredient_archive(nested)?;
+            let mut builder =
+                Builder::from_shared_context(&context).with_archive(Cursor::new(archive))?;
+            builder.set_intent(BuilderIntent::Edit);
+            assert!(builder.definition.ingredients[0]
+                .validation_status()
+                .expect("refreshed errors")
+                .iter()
+                .any(|status| status.code() == crate::validation_status::CLAIM_MALFORMED));
+
+            let mut output = Cursor::new(Vec::new());
+            builder.sign(
+                signer.as_ref(),
+                "image/jpeg",
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut output,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[c2pa_test_async]
+    async fn test_archive_revalidates_stale_ingredient_results_async() -> Result<()> {
+        let archive = stale_ingredient_archive(true)?;
+        let context = test_context().into_shared();
+        let mut builder = Builder::from_shared_context(&context);
+        let ingredient = builder
+            .add_ingredient_from_archive_async(&mut Cursor::new(archive))
+            .await?;
+        assert!(ingredient
+            .validation_results()
+            .expect("refreshed results")
+            .ingredient_deltas()
+            .expect("nested deltas")
+            .iter()
+            .any(|delta| delta
+                .validation_deltas()
+                .failure()
+                .iter()
+                .any(|status| status.code() == crate::validation_status::CLAIM_MALFORMED)));
         Ok(())
     }
 
