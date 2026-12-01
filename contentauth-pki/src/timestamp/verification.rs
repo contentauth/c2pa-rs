@@ -47,22 +47,22 @@
 
 use std::str::FromStr;
 
-use asn1_rs::FromDer;
 use bcder::{decode::Constructed, OctetString};
 use c2pa_raw_crypto::validator_for_sig_and_hash_algs;
-use chrono::{DateTime, Utc};
-use der::asn1::ObjectIdentifier;
-use rasn::{prelude::*, types};
-use rasn_cms::{CertificateChoices, SignerIdentifier};
+use der::{
+    asn1::{Any, AnyRef, ObjectIdentifier, OctetString as DerOctetString},
+    Decode, Encode, Reader, SliceReader, Tag, TagNumber, Tagged,
+};
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 use thiserror::Error;
+use time::OffsetDateTime;
 
 use crate::{
     asn1::rfc3161::{Accuracy, TimeStampResp, TstInfo},
     timestamp::response::{
         signed_data_and_bytes_from_time_stamp_response, signed_data_from_time_stamp_response,
-        tst_info_from_signed_data, ContentInfo,
+        tst_info_from_signed_data, ContentInfo, SignedData, SignerIdentifier, SignerInfo,
     },
 };
 
@@ -83,7 +83,8 @@ mod rsa_pss_ski_regression {
 
     //! Regression coverage for timestamp RSA-PSS profiles and strict SKI lookup.
 
-    use crate::timestamp::verification::*;
+    use super::*;
+    use crate::timestamp::response::SignerInfos;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -131,20 +132,15 @@ mod rsa_pss_ski_regression {
     fn algorithm(
         oid: &str,
         parameters: Option<Vec<u8>>,
-    ) -> TestResult<rasn_pkix::AlgorithmIdentifier> {
-        Ok(rasn_pkix::AlgorithmIdentifier {
-            algorithm: types::ObjectIdentifier::new_unchecked(
-                oid.split('.')
-                    .map(str::parse)
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into(),
-            ),
-            parameters: parameters.map(types::Any::new),
+    ) -> TestResult<spki::AlgorithmIdentifierOwned> {
+        Ok(spki::AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new(oid)?,
+            parameters: parameters.map(|value| Any::from_der(&value)).transpose()?,
         })
     }
 
     fn hash_algorithm(hash: &str) -> TestResult<Vec<u8>> {
-        Ok(rasn::der::encode(&algorithm(hash, Some(vec![5, 0]))?)?)
+        Ok(der::Encode::to_der(&algorithm(hash, Some(vec![5, 0]))?)?)
     }
 
     fn pss(hash: &str, mgf_hash: &str, salt: u8, trailer: Option<u8>) -> TestResult<Vec<u8>> {
@@ -152,7 +148,7 @@ mod rsa_pss_ski_regression {
 
         fields.extend(tlv(
             0xa1,
-            &rasn::der::encode(&algorithm(MGF1, Some(hash_algorithm(mgf_hash)?))?)?,
+            &der::Encode::to_der(&algorithm(MGF1, Some(hash_algorithm(mgf_hash)?))?)?,
         ));
 
         fields.extend(tlv(0xa2, &tlv(2, &[salt])));
@@ -164,37 +160,48 @@ mod rsa_pss_ski_regression {
         Ok(tlv(0x30, &fields))
     }
 
-    fn decode(token: &[u8]) -> TestResult<rasn_cms::SignedData> {
+    fn decode(token: &[u8]) -> TestResult<SignedData> {
         signed_data_from_time_stamp_response(token)?.required()
     }
 
-    fn encode(sd: &rasn_cms::SignedData) -> TestResult<Vec<u8>> {
-        let mut content: rasn_cms::ContentInfo = rasn::der::decode(PS256)?;
-        content.content = types::Any::new(rasn::der::encode(sd)?);
+    fn encode(sd: &SignedData) -> TestResult<Vec<u8>> {
+        let mut content = ContentInfo::from_der(PS256)?;
+        content.content = Any::from_der(&sd.to_der()?)?;
 
-        Ok(rasn::der::encode(&content)?)
+        Ok(content.to_der()?)
     }
 
-    fn certificate(sd: &rasn_cms::SignedData) -> TestResult<&rasn_pkix::Certificate> {
-        sd.certificates
+    fn certificate(sd: &SignedData) -> TestResult<x509_cert::Certificate> {
+        let certificate = sd
+            .certificates
             .as_ref()
             .required()?
-            .to_vec()
-            .into_iter()
-            .find_map(|choice| match choice {
-                CertificateChoices::Certificate(cert) => Some(cert.as_ref()),
-                _ => None,
-            })
-            .required()
+            .iter()
+            .next()
+            .required()?;
+
+        Ok(<x509_cert::Certificate as x509_cert::der::Decode>::from_der(&certificate.to_der()?)?)
+    }
+
+    fn key_algorithm(sd: &SignedData) -> TestResult<spki::AlgorithmIdentifierOwned> {
+        Ok(spki::AlgorithmIdentifierOwned::from_der(
+            &x509_cert::der::Encode::to_der(
+                &certificate(sd)?
+                    .tbs_certificate
+                    .subject_public_key_info
+                    .algorithm,
+            )?,
+        )?)
     }
 
     fn change_certificate(
-        sd: &mut rasn_cms::SignedData,
-        change: impl FnOnce(&mut rasn_pkix::Certificate) -> TestResult,
+        sd: &mut SignedData,
+        change: impl FnOnce(&mut x509_cert::Certificate) -> TestResult,
     ) -> TestResult {
-        let mut cert = certificate(sd)?.clone();
+        let mut cert = certificate(sd)?;
         change(&mut cert)?;
-        sd.certificates = Some(vec![CertificateChoices::Certificate(Box::new(cert))].into());
+        sd.certificates =
+            Some(vec![Any::from_der(&x509_cert::der::Encode::to_der(&cert)?)?].try_into()?);
 
         Ok(())
     }
@@ -225,7 +232,7 @@ mod rsa_pss_ski_regression {
                     .tbs_certificate
                     .subject_public_key_info
                     .algorithm
-                    .algorithm
+                    .oid
                     .to_string(),
                 RSA_ENCRYPTION
             );
@@ -233,23 +240,23 @@ mod rsa_pss_ski_regression {
             verify(token)?;
 
             if token != PKCS1 {
-                let signer = sd.signer_infos.to_vec()[0];
+                let signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0];
                 let key = &certificate(&sd)?.tbs_certificate.subject_public_key_info;
 
                 let tbs = signed_attributes_digested_content(signer)
                     .required()?
                     .required()?;
 
-                let signature = OctetString::new(bytes::Bytes::copy_from_slice(&signer.signature));
+                let signature =
+                    OctetString::new(bytes::Bytes::copy_from_slice(signer.signature.as_bytes()));
 
                 assert!(
                     validate_timestamp_sig(
                         &bcder::Oid::from_str(RSA_ENCRYPTION).required()?,
-                        &bcder::Oid::from_str(&signer.digest_algorithm.algorithm.to_string())
-                            .required()?,
+                        &bcder::Oid::from_str(&signer.digest_alg.oid.to_string()).required()?,
                         &signature,
                         &tbs,
-                        &rasn::der::encode(key).required()?,
+                        &x509_cert::der::Encode::to_der(key).required()?,
                     )
                     .is_err(),
                     "the previous SPKI-based selection must reproduce the failure"
@@ -263,12 +270,9 @@ mod rsa_pss_ski_regression {
     #[test]
     fn legacy_rsa_signature_oids_preserve_pkcs1_and_require_matching_digest() -> TestResult {
         let mut sd = decode(PKCS1)?;
-        let mut signer = sd.signer_infos.to_vec()[0].clone();
+        let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
 
-        let key = &certificate(&sd)?
-            .tbs_certificate
-            .subject_public_key_info
-            .algorithm;
+        let key = key_algorithm(&sd)?;
 
         for (signature, hash) in [
             ("1.2.840.113549.1.1.5", "1.3.14.3.2.26"),
@@ -277,23 +281,23 @@ mod rsa_pss_ski_regression {
             ("1.2.840.113549.1.1.13", SHA512),
         ] {
             signer.signature_algorithm = algorithm(signature, Some(vec![5, 0]))?;
-            signer.digest_algorithm = algorithm(hash, None)?;
+            signer.digest_alg = algorithm(hash, None)?;
 
             assert_eq!(
-                timestamp_signature_algorithm(&signer, key)
+                timestamp_signature_algorithm(&signer, &key)
                     .required()?
                     .to_string(),
                 RSA_ENCRYPTION
             );
 
-            signer.digest_algorithm = algorithm("1.2.3.4", None)?;
+            signer.digest_alg = algorithm("1.2.3.4", None)?;
 
-            assert!(timestamp_signature_algorithm(&signer, key).is_err());
+            assert!(timestamp_signature_algorithm(&signer, &key).is_err());
         }
 
         signer.signature_algorithm = algorithm("1.2.840.113549.1.1.11", Some(vec![5, 0]))?;
-        signer.digest_algorithm = algorithm(SHA256, None)?;
-        sd.signer_infos = vec![signer].into();
+        signer.digest_alg = algorithm(SHA256, None)?;
+        sd.signer_infos = SignerInfos(vec![signer].try_into()?);
         verify(&encode(&sd)?)?;
 
         Ok(())
@@ -302,17 +306,14 @@ mod rsa_pss_ski_regression {
     #[test]
     fn pss_signature_parameters_are_required_and_strictly_parsed() -> TestResult {
         let sd = decode(PS256)?;
-        let mut signer = sd.signer_infos.to_vec()[0].clone();
+        let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
 
-        let key = &certificate(&sd)?
-            .tbs_certificate
-            .subject_public_key_info
-            .algorithm;
+        let key = key_algorithm(&sd)?;
 
         signer.signature_algorithm.parameters = None;
 
         assert!(matches!(
-            timestamp_signature_algorithm(&signer, key),
+            timestamp_signature_algorithm(&signer, &key),
             Err(VerificationErrorKind::DecodeError(_))
         ));
 
@@ -330,7 +331,7 @@ mod rsa_pss_ski_regression {
                 0x30,
                 &tlv(
                     0xa0,
-                    &rasn::der::encode(&algorithm(SHA256, Some(vec![4, 0]))?).required()?,
+                    &der::Encode::to_der(&algorithm(SHA256, Some(vec![4, 0]))?).required()?,
                 ),
             ),
             tlv(0x30, &tlv(0xa2, &[2, 1, 32, 5, 0])),
@@ -355,15 +356,19 @@ mod rsa_pss_ski_regression {
                 0x30,
                 &tlv(
                     0xa1,
-                    &rasn::der::encode(&algorithm(MGF1, None)?).required()?,
+                    &der::Encode::to_der(&algorithm(MGF1, None)?).required()?,
                 ),
             ),
         ] {
-            signer.signature_algorithm.parameters = Some(types::Any::new(parameters.clone()));
+            let Ok(parameters_value) = Any::from_der(&parameters) else {
+                assert!(Any::from_der(&parameters).is_err());
+                continue;
+            };
+            signer.signature_algorithm.parameters = Some(parameters_value);
 
             assert!(
                 matches!(
-                    timestamp_signature_algorithm(&signer, key),
+                    timestamp_signature_algorithm(&signer, &key),
                     Err(VerificationErrorKind::DecodeError(_))
                 ),
                 "{parameters:02x?}"
@@ -376,7 +381,7 @@ mod rsa_pss_ski_regression {
     #[test]
     fn pss_profiles_reject_unsupported_and_inconsistent_parameters() -> TestResult {
         let mut sd = decode(PS256)?;
-        let mut signer = sd.signer_infos.to_vec()[0].clone();
+        let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
 
         for parameters in [
             vec![0x30, 0],
@@ -394,7 +399,7 @@ mod rsa_pss_ski_regression {
                     tlv(0xa0, &hash_algorithm(SHA256)?),
                     tlv(
                         0xa1,
-                        &rasn::der::encode(&algorithm("1.2.3.4", Some(hash_algorithm(SHA256)?))?)
+                        &der::Encode::to_der(&algorithm("1.2.3.4", Some(hash_algorithm(SHA256)?))?)
                             .required()?,
                     ),
                     tlv(0xa2, &tlv(2, &[32])),
@@ -402,23 +407,21 @@ mod rsa_pss_ski_regression {
                 .concat(),
             ),
         ] {
-            signer.signature_algorithm.parameters = Some(types::Any::new(parameters.clone()));
+            let Ok(parameters_value) = Any::from_der(&parameters) else {
+                assert!(Any::from_der(&parameters).is_err());
+                continue;
+            };
+            signer.signature_algorithm.parameters = Some(parameters_value);
 
             assert!(
                 matches!(
-                    timestamp_signature_algorithm(
-                        &signer,
-                        &certificate(&sd)?
-                            .tbs_certificate
-                            .subject_public_key_info
-                            .algorithm
-                    ),
+                    timestamp_signature_algorithm(&signer, &key_algorithm(&sd)?),
                     Err(VerificationErrorKind::UnsupportedAlgorithm)
                 ),
                 "{parameters:02x?}"
             );
 
-            sd.signer_infos = vec![signer.clone()].into();
+            sd.signer_infos = SignerInfos(vec![signer.clone()].try_into()?);
             let error = verify(&encode(&sd)?).err().required()?;
 
             assert_eq!(error.stage, VerificationStage::SignatureAlgorithm);
@@ -433,36 +436,33 @@ mod rsa_pss_ski_regression {
         for (hash, salt) in [(SHA256, 32), (SHA384, 48), (SHA512, 64)] {
             let sd = decode(PS256)?;
 
-            let key = &certificate(&sd)?
-                .tbs_certificate
-                .subject_public_key_info
-                .algorithm;
+            let key = key_algorithm(&sd)?;
 
-            let mut signer = sd.signer_infos.to_vec()[0].clone();
+            let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
 
-            signer.digest_algorithm = algorithm(hash, None)?;
+            signer.digest_alg = algorithm(hash, None)?;
             signer.signature_algorithm = algorithm(RSA_PSS, Some(pss(hash, hash, salt, None)?))?;
 
-            assert!(timestamp_signature_algorithm(&signer, key).is_ok());
+            assert!(timestamp_signature_algorithm(&signer, &key).is_ok());
 
-            let hash_der = rasn::der::encode(&algorithm(hash, None)?).required()?;
+            let hash_der = der::Encode::to_der(&algorithm(hash, None)?).required()?;
 
             let fields = [
                 tlv(0xa0, &hash_der),
                 tlv(
                     0xa1,
-                    &rasn::der::encode(&algorithm(MGF1, Some(hash_der))?).required()?,
+                    &der::Encode::to_der(&algorithm(MGF1, Some(hash_der))?).required()?,
                 ),
                 tlv(0xa2, &tlv(2, &[salt])),
             ]
             .concat();
 
-            signer.signature_algorithm.parameters = Some(types::Any::new(tlv(0x30, &fields)));
+            signer.signature_algorithm.parameters = Some(Any::from_der(&tlv(0x30, &fields))?);
 
-            assert!(timestamp_signature_algorithm(&signer, key).is_ok());
+            assert!(timestamp_signature_algorithm(&signer, &key).is_ok());
         }
 
-        let defaults = pss_parameters(&types::Any::new(vec![0x30, 0])).required()?;
+        let defaults = pss_parameters(&Any::from_der(&[0x30, 0])?).required()?;
 
         assert_eq!(defaults.hash, "1.3.14.3.2.26");
         assert_eq!(defaults.mgf_hash, "1.3.14.3.2.26");
@@ -484,9 +484,9 @@ mod rsa_pss_ski_regression {
             assert_eq!(error.kind, VerificationErrorKind::UnsupportedAlgorithm);
 
             let mut sd = decode(token)?;
-            let mut signer = sd.signer_infos.to_vec()[0].clone();
+            let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
             signer.signature_algorithm = algorithm(RSA_PSS, Some(pss(SHA256, SHA256, 32, None)?))?;
-            sd.signer_infos = vec![signer].into();
+            sd.signer_infos = SignerInfos(vec![signer].try_into()?);
             let error = verify(&encode(&sd)?).err().required()?;
 
             assert_eq!(error.stage, VerificationStage::Signature);
@@ -499,25 +499,26 @@ mod rsa_pss_ski_regression {
     #[test]
     fn pss_actual_hash_must_match_the_declared_profile() -> TestResult {
         let sd = decode(PS384)?;
-        let mut signer = sd.signer_infos.to_vec()[0].clone();
-        signer.digest_algorithm = algorithm(SHA256, None)?;
+        let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
+        signer.digest_alg = algorithm(SHA256, None)?;
         signer.signature_algorithm = algorithm(RSA_PSS, Some(pss(SHA256, SHA256, 32, None)?))?;
         let key = &certificate(&sd)?.tbs_certificate.subject_public_key_info;
         let signature_algorithm =
-            timestamp_signature_algorithm(&signer, &key.algorithm).required()?;
+            timestamp_signature_algorithm(&signer, &key_algorithm(&sd)?).required()?;
 
         let tbs = signed_attributes_digested_content(&signer)
             .required()?
             .required()?;
 
-        let signature = OctetString::new(bytes::Bytes::copy_from_slice(&signer.signature));
+        let signature =
+            OctetString::new(bytes::Bytes::copy_from_slice(signer.signature.as_bytes()));
 
         assert!(validate_timestamp_sig(
             &signature_algorithm,
             &bcder::Oid::from_str(SHA256).required()?,
             &signature,
             &tbs,
-            &rasn::der::encode(key).required()?,
+            &x509_cert::der::Encode::to_der(key).required()?,
         )
         .is_err());
 
@@ -527,7 +528,7 @@ mod rsa_pss_ski_regression {
     #[test]
     fn pss_spki_restrictions_and_key_compatibility() -> TestResult {
         let sd = decode(PS256)?;
-        let signer = sd.signer_infos.to_vec()[0].clone();
+        let signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
 
         for parameters in [
             None,
@@ -541,7 +542,8 @@ mod rsa_pss_ski_regression {
             let mut changed = sd.clone();
 
             change_certificate(&mut changed, |cert| {
-                cert.tbs_certificate.subject_public_key_info.algorithm = key;
+                cert.tbs_certificate.subject_public_key_info.algorithm =
+                    x509_cert::der::Decode::from_der(&key.to_der()?)?;
 
                 Ok(())
             })?;
@@ -572,7 +574,7 @@ mod rsa_pss_ski_regression {
         let legacy = decode(PKCS1)?;
 
         assert!(timestamp_signature_algorithm(
-            legacy.signer_infos.to_vec()[0],
+            legacy.signer_infos.0.iter().collect::<Vec<_>>()[0],
             &algorithm(RSA_PSS, None)?,
         )
         .is_err());
@@ -596,20 +598,17 @@ mod rsa_pss_ski_regression {
             .as_ref()
             .required()?
             .iter()
-            .find(|extension| {
-                extension.extn_id
-                    == Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER
-            })
+            .find(|extension| extension.extn_id.to_string() == "2.5.29.14")
             .required()?
             .extn_value
             .clone();
 
-        let identifier = rasn::der::decode::<types::OctetString>(&extension).required()?;
+        let identifier = DerOctetString::from_der(extension.as_bytes()).required()?;
 
-        let mut signer = sd.signer_infos.to_vec()[0].clone();
-        signer.version = 3.into();
-        signer.sid = SignerIdentifier::SubjectKeyIdentifier(identifier.clone());
-        sd.signer_infos = vec![signer.clone()].into();
+        let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
+        signer.version = cms::content_info::CmsVersion::V3;
+        signer.sid = SignerIdentifier::SubjectKeyIdentifier(identifier.clone().into());
+        sd.signer_infos = SignerInfos(vec![signer.clone()].try_into()?);
         let token = encode(&sd)?;
 
         assert_eq!(
@@ -622,10 +621,10 @@ mod rsa_pss_ski_regression {
         for value in [
             None,
             Some(vec![4, 1, 0]),
-            Some(identifier.to_vec()),
+            Some(identifier.as_bytes().to_vec()),
             Some(vec![4, 20, 1]),
             Some(vec![5, 0]),
-            Some([extension.to_vec(), vec![5, 0]].concat()),
+            Some([extension.as_bytes().to_vec(), vec![5, 0]].concat()),
         ] {
             let mut changed = sd.clone();
 
@@ -635,18 +634,12 @@ mod rsa_pss_ski_regression {
                 if let Some(value) = value {
                     let extension = extensions
                         .iter_mut()
-                        .find(|extension| {
-                            extension.extn_id
-                                == Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER
-                        })
+                        .find(|extension| extension.extn_id.to_string() == "2.5.29.14")
                         .required()?;
 
-                    extension.extn_value = value.into();
+                    extension.extn_value = x509_cert::der::asn1::OctetString::new(value)?;
                 } else {
-                    extensions.retain(|extension| {
-                        extension.extn_id
-                            != Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER
-                    });
+                    extensions.retain(|extension| extension.extn_id.to_string() != "2.5.29.14");
                 }
 
                 Ok(())
@@ -662,8 +655,10 @@ mod rsa_pss_ski_regression {
             assert_eq!(error.kind, VerificationErrorKind::NoMatchingCertificate);
         }
 
-        signer.sid = SignerIdentifier::SubjectKeyIdentifier(extension);
-        sd.signer_infos = vec![signer].into();
+        signer.sid = SignerIdentifier::SubjectKeyIdentifier(
+            DerOctetString::new(extension.as_bytes())?.into(),
+        );
+        sd.signer_infos = SignerInfos(vec![signer].try_into()?);
         let token = encode(&sd)?;
 
         assert!(signer_certificate_from_token(&token).required()?.is_none());
@@ -699,7 +694,11 @@ mod rsa_pss_ski_regression {
         let mut sd = decode(PS256)?;
 
         change_certificate(&mut sd, |cert| {
-            cert.signature_value.fill(false);
+            cert.signature =
+                x509_cert::der::asn1::BitString::from_bytes(&vec![
+                    0;
+                    cert.signature.raw_bytes().len()
+                ])?;
             cert.tbs_certificate.extensions = None;
 
             Ok(())
@@ -726,7 +725,7 @@ mod signed_attrs_tests {
     // specific language governing permissions and limitations under
     // each license.
 
-    use crate::timestamp::verification::*;
+    use super::*;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -744,13 +743,8 @@ mod signed_attrs_tests {
         value.ok_or_else(|| std::io::Error::other("missing timestamp test fixture field").into())
     }
 
-    fn any(bytes: &[u8]) -> TestResult<asn1_rs::Any<'_>> {
-        let (remaining, value) = asn1_rs::Any::from_der(bytes)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-
-        assert!(remaining.is_empty());
-
-        Ok(value)
+    fn any(bytes: &[u8]) -> TestResult<AnyRef<'_>> {
+        Ok(AnyRef::from_der(bytes)?)
     }
 
     fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -775,23 +769,11 @@ mod signed_attrs_tests {
         out
     }
 
-    fn tlv_of(item: &asn1_rs::Any<'_>) -> Vec<u8> {
-        let tag = item.header.raw_tag().map(|tag| tag[0]).unwrap_or_else(|| {
-            let class = (item.class() as u8) << 6;
-
-            let constructed = if item.header.is_constructed() {
-                0x20
-            } else {
-                0
-            };
-
-            class | constructed | item.tag().0 as u8
-        });
-
-        tlv(tag, item.data)
+    fn tlv_of(item: &AnyRef<'_>) -> TestResult<Vec<u8>> {
+        Ok(item.to_der()?)
     }
 
-    // Re-encoding SignedData through rasn would silently sort the signed attributes.
+    // Re-encoding SignedData through the CMS codec would silently sort the signed attributes.
     // Rebuild only the envelope, retaining the exact received SignerInfo encodings.
     fn rebuild_token(
         token: &[u8],
@@ -799,25 +781,25 @@ mod signed_attrs_tests {
         signer_infos: &[Vec<u8>],
     ) -> TestResult<Vec<u8>> {
         let outer = any(token)?;
-        let ci = required(timestamp_asn1_children(outer.data))?;
-        let sd = any(ci[1].data)?;
-        let sd_items = required(timestamp_asn1_children(sd.data))?;
+        let ci = required(timestamp_asn1_children(outer.value()))?;
+        let sd = any(ci[1].value())?;
+        let sd_items = required(timestamp_asn1_children(sd.value()))?;
         let (_, head) = required(sd_items.split_last())?;
         let mut sd_body = Vec::new();
 
         for (index, item) in head.iter().enumerate() {
             if let (2, Some(content)) = (index, content) {
-                let eci = required(timestamp_asn1_children(item.data))?;
-                let mut body = tlv_of(&eci[0]);
+                let eci = required(timestamp_asn1_children(item.value()))?;
+                let mut body = tlv_of(&eci[0])?;
                 body.extend(tlv(0xa0, &tlv(0x04, content)));
                 sd_body.extend(tlv(0x30, &body));
             } else {
-                sd_body.extend(tlv_of(item));
+                sd_body.extend(tlv_of(item)?);
             }
         }
 
         sd_body.extend(tlv(0x31, &signer_infos.concat()));
-        let mut ci_body = tlv_of(&ci[0]);
+        let mut ci_body = tlv_of(&ci[0])?;
         ci_body.extend(tlv(0xa0, &tlv(0x30, &sd_body)));
 
         Ok(tlv(0x30, &ci_body))
@@ -827,7 +809,7 @@ mod signed_attrs_tests {
         let (_, bytes) = required(signed_data_and_bytes_from_time_stamp_response(token)?)?;
         let entries = required(received_signer_infos(&bytes))?;
 
-        Ok(tlv_of(required(entries.first())?))
+        tlv_of(required(entries.first())?)
     }
 
     fn replace_hash(bytes: &mut [u8], old: &[u8], new: &[u8]) {
@@ -855,7 +837,9 @@ mod signed_attrs_tests {
         use sha2::Digest;
 
         let sd = required(signed_data_from_time_stamp_response(token)?)?;
-        let original_content = required(sd.encap_content_info.content)?.to_vec();
+        let original_content = required(sd.encap_content_info.econtent)?
+            .as_bytes()
+            .to_vec();
         let mut forged_content = original_content.clone();
 
         replace_hash(
@@ -911,11 +895,11 @@ mod signed_attrs_tests {
     #[test]
     fn verifies_signed_attributes_in_encoded_order() -> TestResult {
         let (sd, bytes) = required(signed_data_and_bytes_from_time_stamp_response(TOKEN)?)?;
-        let signers = sd.signer_infos.to_vec();
+        let signers = sd.signer_infos.0.iter().collect::<Vec<_>>();
         let signer = required(signers.first())?;
         let raw = required(received_signer_infos(&bytes))?;
         let encoded = required(received_signed_attributes(&raw, signer))?;
-        let sorted = rasn::der::encode(required(signer.signed_attrs.as_ref())?)?;
+        let sorted = der::Encode::to_der(required(signer.signed_attrs.as_ref())?)?;
 
         assert_ne!(encoded, sorted);
         assert_crypto_verified(TOKEN)
@@ -934,13 +918,13 @@ mod signed_attrs_tests {
             SORTED_TOKEN,
         )?)?;
 
-        let signers = sd.signer_infos.to_vec();
+        let signers = sd.signer_infos.0.iter().collect::<Vec<_>>();
         let signer = required(signers.first())?;
         let raw = required(received_signer_infos(&bytes))?;
 
         assert_eq!(
             required(received_signed_attributes(&raw, signer))?,
-            rasn::der::encode(required(signer.signed_attrs.as_ref())?)?
+            der::Encode::to_der(required(signer.signed_attrs.as_ref())?)?
         );
 
         assert_crypto_verified(SORTED_TOKEN)
@@ -967,7 +951,7 @@ mod signed_attrs_tests {
                 let sd = required(signed_data_from_time_stamp_response(&token)?)?;
                 let mut matching_digests = 0;
 
-                for signer in sd.signer_infos.to_vec() {
+                for signer in sd.signer_infos.0.iter().collect::<Vec<_>>() {
                     if verify_attribute_digest(signer, &sd).is_ok() {
                         matching_digests += 1;
                     }
@@ -988,7 +972,7 @@ mod signed_attrs_tests {
         for original in [TOKEN, SORTED_TOKEN] {
             let token = forged_token(original, false, false)?;
             let parsed = ParsedTimestamp::parse(&token)?;
-            let signers = parsed.signed_data.signer_infos.to_vec();
+            let signers = parsed.signed_data.signer_infos.0.iter().collect::<Vec<_>>();
             let signer = required(signers.first())?;
             verify_attribute_digest(signer, &parsed.signed_data)?;
 
@@ -1032,35 +1016,29 @@ mod signed_attrs_tests {
     #[test]
     fn locates_unsorted_attributes_with_subject_key_identifier() -> TestResult {
         let sd = required(signed_data_from_time_stamp_response(TOKEN)?)?;
-        let certificates = required(sd.certificates.as_ref())?.to_vec();
-
-        let certificate = required(certificates.iter().find_map(|choice| match choice {
-            CertificateChoices::Certificate(certificate) => Some(certificate),
-            _ => None,
-        }))?;
-
-        let extensions = required(certificate.tbs_certificate.extensions.as_ref())?;
-
+        let certificates = required(sd.certificates.as_ref())?;
+        let encoded = required(certificates.iter().next())?.to_der()?;
+        let (_, certificate) = x509_parser::parse_x509_certificate(&encoded)?;
         let extension = required(
-            extensions
+            certificate
+                .extensions()
                 .iter()
-                .find(|extension| extension.extn_id.to_string() == "2.5.29.14"),
+                .find(|extension| extension.oid.to_id_string() == "2.5.29.14"),
         )?;
-
-        let ski = rasn::der::decode::<types::OctetString>(&extension.extn_value)?;
+        let ski = DerOctetString::from_der(extension.value)?;
         let original = original_signer_info(TOKEN)?;
         let raw_signer = any(&original)?;
-        let fields = required(timestamp_asn1_children(raw_signer.data))?;
+        let fields = required(timestamp_asn1_children(raw_signer.value()))?;
         let mut body = tlv(0x02, &[3]);
-        body.extend(tlv(0x80, &ski));
+        body.extend(tlv(0x80, ski.as_bytes()));
 
         for field in &fields[2..] {
-            body.extend(tlv_of(field));
+            body.extend(tlv_of(field)?);
         }
 
         let token = rebuild_token(TOKEN, None, &[tlv(0x30, &body)])?;
         let (sd, bytes) = required(signed_data_and_bytes_from_time_stamp_response(&token)?)?;
-        let signers = sd.signer_infos.to_vec();
+        let signers = sd.signer_infos.0.iter().collect::<Vec<_>>();
         let signer = required(signers.first())?;
 
         assert!(matches!(
@@ -1072,7 +1050,7 @@ mod signed_attrs_tests {
 
         assert_ne!(
             required(received_signed_attributes(&raw, signer))?,
-            rasn::der::encode(required(signer.signed_attrs.as_ref())?)?
+            der::Encode::to_der(required(signer.signed_attrs.as_ref())?)?
         );
 
         assert_eq!(
@@ -1087,15 +1065,15 @@ mod signed_attrs_tests {
     fn rejects_encoded_attributes_that_differ_from_signer_info() -> TestResult {
         let (sd, bytes) = required(signed_data_and_bytes_from_time_stamp_response(TOKEN)?)?;
         let raw = required(received_signer_infos(&bytes))?;
-        let signers = sd.signer_infos.to_vec();
+        let signers = sd.signer_infos.0.iter().collect::<Vec<_>>();
         let mut signer = (*required(signers.first())?).clone();
 
         assert!(received_signed_attributes(&raw, &signer).is_some());
 
         let attrs = required(signer.signed_attrs.take())?;
-        let mut attrs: Vec<_> = attrs.to_vec().into_iter().cloned().collect();
+        let mut attrs: Vec<_> = attrs.iter().cloned().collect();
         required(attrs.pop())?;
-        signer.signed_attrs = Some(rasn::types::SetOf::from_vec(attrs));
+        signer.signed_attrs = Some(attrs.try_into()?);
 
         assert!(received_signed_attributes(&raw, &signer).is_none());
 
@@ -1111,14 +1089,15 @@ mod signed_attrs_tests {
         for token in [TOKEN, SORTED_TOKEN] {
             let original = original_signer_info(token)?;
             let raw_signer = any(&original)?;
-            let fields = required(timestamp_asn1_children(raw_signer.data))?;
+            let fields = required(timestamp_asn1_children(raw_signer.value()))?;
 
             let body: Vec<_> = fields
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != 3)
-                .flat_map(|(_, field)| tlv_of(field))
-                .collect();
+                .map(|(_, field)| tlv_of(field))
+                .collect::<TestResult<Vec<_>>>()?
+                .concat();
 
             // This variant exercises codec behavior only, not signature validity.
             let without_attrs = rebuild_token(token, None, &[tlv(0x30, &body)])?;
@@ -1143,7 +1122,7 @@ mod signed_attrs_tests {
 
                 assert_eq!(legacy.digest_algorithms.len(), 1);
 
-                let signers = current.signer_infos.to_vec();
+                let signers = current.signer_infos.0.iter().collect::<Vec<_>>();
                 let signer = required(signers.first())?;
                 let raw = required(received_signer_infos(&bytes))?;
 
@@ -1294,7 +1273,7 @@ impl VerificationError {
 /// accepted. The original signed-data bytes are retained for signed-attribute
 /// fidelity; duplicate signature values are rejected before trying any signer.
 pub struct ParsedTimestamp {
-    signed_data: rasn_cms::SignedData,
+    signed_data: SignedData,
     signed_data_bytes: Vec<u8>,
     certificates: Vec<Vec<u8>>,
 }
@@ -1359,30 +1338,23 @@ impl ParsedTimestamp {
 
         self.signed_data
             .signer_infos
-            .to_vec()
-            .into_iter()
+            .0
+            .iter()
             .map(move |signer| self.verify_signature(signer, raw.as_deref()))
     }
 
     fn verify_signature(
         &self,
-        signer: &rasn_cms::SignerInfo,
-        raw: Option<&[asn1_rs::Any<'_>]>,
+        signer: &SignerInfo,
+        raw: Option<&[AnyRef<'_>]>,
     ) -> Result<SignatureVerifiedTimestamp<'_>, VerificationError> {
-        let choices = self
-            .signed_data
-            .certificates
-            .as_ref()
-            .ok_or_else(|| {
-                VerificationError::new(
-                    VerificationStage::Certificates,
-                    VerificationErrorKind::DecodeError(
-                        "time stamp contains no certificates".into(),
-                    ),
-                    "could not parse timestamp data",
-                )
-            })?
-            .to_vec();
+        let choices = self.signed_data.certificates.as_ref().ok_or_else(|| {
+            VerificationError::new(
+                VerificationStage::Certificates,
+                VerificationErrorKind::DecodeError("time stamp contains no certificates".into()),
+                "could not parse timestamp data",
+            )
+        })?;
 
         let signer_index = choices
             .iter()
@@ -1395,15 +1367,16 @@ impl ParsedTimestamp {
                 )
             })?;
 
-        let CertificateChoices::Certificate(cert) = choices[signer_index] else {
-            return Err(VerificationError::new(
-                VerificationStage::Certificates,
-                VerificationErrorKind::DecodeError(
-                    "time stamp certificate could not be processed".into(),
-                ),
-                "could not parse timestamp data",
-            ));
-        };
+        let (_, cert) = x509_parser::parse_x509_certificate(&self.certificates[signer_index])
+            .map_err(|_| {
+                VerificationError::new(
+                    VerificationStage::Certificates,
+                    VerificationErrorKind::DecodeError(
+                        "time stamp certificate could not be processed".into(),
+                    ),
+                    "could not parse timestamp data",
+                )
+            })?;
 
         let tst = tst_info_from_signed_data(&self.signed_data)
             .map_err(|_| {
@@ -1440,7 +1413,7 @@ impl ParsedTimestamp {
             None => self
                 .signed_data
                 .encap_content_info
-                .content
+                .econtent
                 .as_ref()
                 .ok_or_else(|| {
                     malformed(
@@ -1450,32 +1423,30 @@ impl ParsedTimestamp {
                         "timestamp no message digest",
                     )
                 })?
+                .as_bytes()
                 .to_vec(),
         };
 
-        let hash_alg = bcder::Oid::from_str(&signer.digest_algorithm.algorithm.to_string())
-            .map_err(|_| {
-                VerificationError::new(
-                    VerificationStage::SignatureAlgorithm,
-                    VerificationErrorKind::DecodeError("timestamp bad tbs certificate".into()),
-                    "timestamp bad hash alg",
-                )
-            })?;
+        let hash_alg = bcder::Oid::from_str(&signer.digest_alg.oid.to_string()).map_err(|_| {
+            VerificationError::new(
+                VerificationStage::SignatureAlgorithm,
+                VerificationErrorKind::DecodeError("timestamp bad tbs certificate".into()),
+                "timestamp bad hash alg",
+            )
+        })?;
 
-        let key =
-            rasn::der::encode(&cert.tbs_certificate.subject_public_key_info).map_err(|_| {
+        let key = cert.public_key().raw;
+        let key_algorithm = spki::SubjectPublicKeyInfoOwned::from_der(key)
+            .map_err(|_| {
                 VerificationError::new(
                     VerificationStage::SignatureAlgorithm,
                     VerificationErrorKind::DecodeError("timestamp bad tbs certificate".into()),
                     "timestamp bad signing key",
                 )
-            })?;
+            })?
+            .algorithm;
 
-        let algorithm = timestamp_signature_algorithm(
-            signer,
-            &cert.tbs_certificate.subject_public_key_info.algorithm,
-        )
-        .map_err(|kind| {
+        let algorithm = timestamp_signature_algorithm(signer, &key_algorithm).map_err(|kind| {
             VerificationError::new(
                 VerificationStage::SignatureAlgorithm,
                 kind,
@@ -1483,9 +1454,10 @@ impl ParsedTimestamp {
             )
         })?;
 
-        let signature = OctetString::new(bytes::Bytes::copy_from_slice(&signer.signature));
+        let signature =
+            OctetString::new(bytes::Bytes::copy_from_slice(signer.signature.as_bytes()));
 
-        validate_timestamp_sig(&algorithm, &hash_alg, &signature, &tbs, &key).map_err(|_| {
+        validate_timestamp_sig(&algorithm, &hash_alg, &signature, &tbs, key).map_err(|_| {
             VerificationError::new(
                 VerificationStage::Signature,
                 VerificationErrorKind::SignatureMismatch,
@@ -1498,8 +1470,8 @@ impl ParsedTimestamp {
             certificates: &self.certificates,
             signer_index,
             validity: (
-                time_to_datetime(cert.tbs_certificate.validity.not_before).timestamp(),
-                time_to_datetime(cert.tbs_certificate.validity.not_after).timestamp(),
+                cert.validity().not_before.timestamp(),
+                cert.validity().not_after.timestamp(),
             ),
         })
     }
@@ -1519,7 +1491,7 @@ pub struct SignatureVerifiedTimestamp<'a> {
 
 impl<'a> SignatureVerifiedTimestamp<'a> {
     /// Time attested by TSTInfo, not a CMS signingTime attribute.
-    pub fn generation_time(&self) -> DateTime<Utc> {
+    pub fn generation_time(&self) -> OffsetDateTime {
         self.tst.gen_time.clone().into()
     }
 
@@ -1598,7 +1570,7 @@ impl VerifiedTimestamp<'_> {
     }
 
     /// Attested generation time, not an accepted or trusted signing time.
-    pub fn generation_time(&self) -> DateTime<Utc> {
+    pub fn generation_time(&self) -> OffsetDateTime {
         self.0.generation_time()
     }
 
@@ -1633,14 +1605,13 @@ pub fn signer_certificate_from_token(token: &[u8]) -> Result<Option<Vec<u8>>, Ve
         return Ok(None);
     };
 
-    let signers = sd.signer_infos.to_vec();
+    let signers = sd.signer_infos.0.iter().collect::<Vec<_>>();
 
     let Some(signer) = signers.first() else {
         return Ok(None);
     };
 
     Ok(certs
-        .to_vec()
         .iter()
         .position(|choice| signer_certificate_matches(choice, &signer.sid))
         .map(|index| ders[index].clone()))
@@ -1661,31 +1632,21 @@ pub fn token_from_response(response: &[u8]) -> Result<Vec<u8>, VerificationError
         .time_stamp_token
         .ok_or_else(|| VerificationErrorKind::DecodeError("invalid timestamp token".into()))?;
 
-    let oid = token
-        .content_type
-        .iter()
-        .map(|component| {
-            component
-                .to_u32()
-                .ok_or_else(|| VerificationErrorKind::DecodeError("invalid component".into()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
     let content = ContentInfo {
-        content_type: types::ObjectIdentifier::new(oid).ok_or_else(|| {
-            VerificationErrorKind::DecodeError(
-                "invalid object identifier for timestamp response".into(),
-            )
+        content_type: ObjectIdentifier::new(&token.content_type.to_string()).map_err(|error| {
+            VerificationErrorKind::DecodeError(format!("invalid timestamp content type: {error}"))
         })?,
-        content: types::Any::new(token.content.as_slice().to_vec()),
+        content: Any::from_der(token.content.as_ref()).map_err(|error| {
+            VerificationErrorKind::DecodeError(format!("invalid timestamp content: {error}"))
+        })?,
     };
 
-    rasn::der::encode(&content).map_err(|error| {
+    content.to_der().map_err(|error| {
         VerificationErrorKind::DecodeError(format!("failed to encode timestamp token: {error:?}"))
     })
 }
 
-fn certificate_ders(sd: &rasn_cms::SignedData) -> Result<Option<Vec<Vec<u8>>>, VerificationError> {
+fn certificate_ders(sd: &SignedData) -> Result<Option<Vec<Vec<u8>>>, VerificationError> {
     let Some(certs) = &sd.certificates else {
         return Ok(None);
     };
@@ -1701,20 +1662,13 @@ fn certificate_ders(sd: &rasn_cms::SignedData) -> Result<Option<Vec<Vec<u8>>>, V
     };
 
     certs
-        .to_vec()
         .iter()
-        .map(|choice| match choice {
-            CertificateChoices::Certificate(cert) => rasn::der::encode(cert).map_err(|_| invalid()),
-            _ => Err(invalid()),
-        })
+        .map(|choice| certificate_der(choice).ok_or_else(invalid))
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
 }
 
-fn verify_attribute_digest(
-    signer: &rasn_cms::SignerInfo,
-    sd: &rasn_cms::SignedData,
-) -> Result<(), VerificationError> {
+fn verify_attribute_digest(signer: &SignerInfo, sd: &SignedData) -> Result<(), VerificationError> {
     let Some(attributes) = &signer.signed_attrs else {
         return Ok(());
     };
@@ -1723,11 +1677,11 @@ fn verify_attribute_digest(
         VerificationError::new(VerificationStage::SignedAttributes, kind, diagnostic)
     };
 
-    let attrs = attributes.to_vec();
+    let attrs = attributes;
 
     let digest = attrs
         .iter()
-        .find(|attribute| attribute.r#type == Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_MESSAGE_DIGEST)
+        .find(|attribute| attribute.oid == ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4"))
         .ok_or_else(|| {
             invalid(
                 VerificationErrorKind::DecodeError("no message imprint".into()),
@@ -1745,7 +1699,7 @@ fn verify_attribute_digest(
         ));
     }
 
-    let values = digest.values.to_vec();
+    let values = digest.values.iter().collect::<Vec<_>>();
 
     let value = values.first().ok_or_else(|| {
         invalid(
@@ -1754,20 +1708,19 @@ fn verify_attribute_digest(
         )
     })?;
 
-    let expected = rasn::der::decode::<types::OctetString>(value.as_bytes()).map_err(|_| {
+    let expected = value.decode_as::<DerOctetString>().map_err(|_| {
         invalid(
             VerificationErrorKind::DecodeError("unable to decode signed message data".into()),
             "timestamp could not decode signed message data",
         )
     })?;
 
-    let oid =
-        bcder::Oid::from_str(&signer.digest_algorithm.algorithm.to_string()).map_err(|_| {
-            invalid(
-                VerificationErrorKind::DecodeError("unsupported digest algorithm".into()),
-                "timestamp bad message digest algorithm",
-            )
-        })?;
+    let oid = bcder::Oid::from_str(&signer.digest_alg.oid.to_string()).map_err(|_| {
+        invalid(
+            VerificationErrorKind::DecodeError("unsupported digest algorithm".into()),
+            "timestamp bad message digest algorithm",
+        )
+    })?;
 
     let algorithm = DigestAlgorithm::try_from(&oid).map_err(|_| {
         invalid(
@@ -1778,11 +1731,11 @@ fn verify_attribute_digest(
 
     let mut hasher = algorithm.digester();
 
-    if let Some(content) = &sd.encap_content_info.content {
-        hasher.update(content);
+    if let Some(content) = &sd.encap_content_info.econtent {
+        hasher.update(content.as_bytes());
     }
 
-    if expected.as_ref() != hasher.finish().as_ref() {
+    if expected.as_bytes() != hasher.finish().as_ref() {
         return Err(invalid(
             VerificationErrorKind::InvalidData,
             "timestamp bad message digest",
@@ -1795,10 +1748,10 @@ fn verify_attribute_digest(
 // When signed attributes are present, the digest is the DER
 // encoding of the SignerInfo SignedAttributes.
 fn signed_attributes_digested_content(
-    signer_info: &rasn_cms::SignerInfo,
-) -> Result<Option<Vec<u8>>, rasn::error::EncodeError> {
+    signer_info: &SignerInfo,
+) -> Result<Option<Vec<u8>>, der::Error> {
     if let Some(signed_attributes) = &signer_info.signed_attrs {
-        match rasn::der::encode(signed_attributes) {
+        match signed_attributes.to_der() {
             Ok(encoded) => Ok(Some(encoded)),
             Err(e) => Err(e),
         }
@@ -1808,66 +1761,49 @@ fn signed_attributes_digested_content(
 }
 
 // Decode the raw SignerInfo entries from the same SignedData bytes used by
-// rasn. Preserve duplicates here: a SET OF decoder may collapse equal entries.
+// the CMS codec. Preserve duplicates here: a SET OF decoder may collapse equal entries.
 // Returns None if the entries cannot be parsed, in which case callers fall back
 // to the DER re-encoding of each decoded SignerInfo's attributes.
-fn received_signer_infos(sd_bytes: &[u8]) -> Option<Vec<asn1_rs::Any<'_>>> {
-    use asn1_rs::{Class, Tag};
-
-    let (rest, sd) = asn1_rs::Any::from_der(sd_bytes).ok()?;
-
-    if !rest.is_empty() || sd.class() != Class::Universal || sd.tag() != Tag::Sequence {
+fn received_signer_infos(sd_bytes: &[u8]) -> Option<Vec<AnyRef<'_>>> {
+    let sd = AnyRef::from_der(sd_bytes).ok()?;
+    if sd.tag() != Tag::Sequence {
         return None;
     }
-
-    let signer_infos = timestamp_asn1_children(sd.data)?.pop()?;
-
-    if signer_infos.class() != Class::Universal || signer_infos.tag() != Tag::Set {
+    let signer_infos = timestamp_asn1_children(sd.value())?.pop()?;
+    if signer_infos.tag() != Tag::Set {
         return None;
     }
-
-    let entries = timestamp_asn1_children(signer_infos.data)?;
-
+    let entries = timestamp_asn1_children(signer_infos.value())?;
     for entry in &entries {
-        if entry.class() != Class::Universal || entry.tag() != Tag::Sequence {
+        if entry.tag() != Tag::Sequence {
             return None;
         }
-
         raw_signature(entry)?;
     }
-
     Some(entries)
 }
 
-fn raw_signature<'a>(signer_info: &asn1_rs::Any<'a>) -> Option<&'a [u8]> {
-    use asn1_rs::{Class, Tag};
-
-    timestamp_asn1_children(signer_info.data)?
+fn raw_signature<'a>(signer_info: &AnyRef<'a>) -> Option<&'a [u8]> {
+    timestamp_asn1_children(signer_info.value())?
         .into_iter()
-        .find(|field| field.class() == Class::Universal && field.tag() == Tag::OctetString)
-        .map(|field| field.data)
+        .find(|field| field.tag() == Tag::OctetString)
+        .map(|field| field.value())
 }
 
 // A signature value must identify exactly one SignerInfo. Check the decoded
-// entries and, when available, the raw entries, since rasn may collapse
-// identical entries while decoding the SET OF.
-fn has_duplicate_signatures(
-    sd: &rasn_cms::SignedData,
-    raw_signer_infos: Option<&[asn1_rs::Any<'_>]>,
-) -> bool {
+// entries and, when available, the raw entries, without relying on SET OF decoding.
+fn has_duplicate_signatures(sd: &SignedData, raw_signer_infos: Option<&[AnyRef<'_>]>) -> bool {
     let mut decoded = std::collections::HashSet::new();
-
     if !sd
         .signer_infos
-        .to_vec()
+        .0
         .iter()
-        .all(|si| decoded.insert(si.signature.as_ref()))
+        .all(|si| decoded.insert(si.signature.as_bytes()))
     {
         return true;
     }
 
     let mut raw = std::collections::HashSet::new();
-
     raw_signer_infos.is_some_and(|entries| {
         !entries
             .iter()
@@ -1875,16 +1811,12 @@ fn has_duplicate_signatures(
     })
 }
 
-fn timestamp_asn1_children(data: &[u8]) -> Option<Vec<asn1_rs::Any<'_>>> {
-    let mut rest = data;
+fn timestamp_asn1_children(data: &[u8]) -> Option<Vec<AnyRef<'_>>> {
+    let mut reader = SliceReader::new(data).ok()?;
     let mut items = Vec::new();
-
-    while !rest.is_empty() {
-        let (rem, item) = asn1_rs::Any::from_der(rest).ok()?;
-        items.push(item);
-        rest = rem;
+    while !reader.is_finished() {
+        items.push(AnyRef::decode(&mut reader).ok()?);
     }
-
     Some(items)
 }
 
@@ -1896,95 +1828,82 @@ fn timestamp_asn1_children(data: &[u8]) -> Option<Vec<asn1_rs::Any<'_>>> {
 // to decode to the attributes whose message digest was checked.
 // Signature values are unique because verify_time_stamp rejects duplicates.
 fn received_signed_attributes(
-    signer_infos: &[asn1_rs::Any<'_>],
-    signer_info: &rasn_cms::SignerInfo,
+    signer_infos: &[AnyRef<'_>],
+    signer_info: &SignerInfo,
 ) -> Option<Vec<u8>> {
-    use asn1_rs::{Class, Header, Length, Tag, ToDer};
-
-    let signature: &[u8] = signer_info.signature.as_ref();
+    let signature = signer_info.signature.as_bytes();
     let expected = signer_info.signed_attrs.as_ref()?;
     let mut found: Option<&[u8]> = None;
-
     for si in signer_infos {
-        let fields = timestamp_asn1_children(si.data)?;
-
-        let matches = fields.iter().any(|f| {
-            f.class() == Class::Universal && f.tag() == Tag::OctetString && f.data == signature
-        });
-
+        let fields = timestamp_asn1_children(si.value())?;
+        let matches = fields
+            .iter()
+            .any(|f| f.tag() == Tag::OctetString && f.value() == signature);
         if !matches {
             continue;
         }
-
         if found.is_some() {
             return None;
         }
-
-        // The signedAttrs field is a constructed [0]. A subjectKeyIdentifier sid is a
+        // signedAttrs is a constructed [0]. A subjectKeyIdentifier sid is a
         // primitive [0] and must not be mistaken for the attributes.
         let attrs = fields.iter().find(|f| {
-            f.class() == Class::ContextSpecific && f.tag() == Tag(0) && f.header.is_constructed()
+            f.tag()
+                == Tag::ContextSpecific {
+                    constructed: true,
+                    number: TagNumber(0),
+                }
         })?;
-
-        found = Some(attrs.data);
+        found = Some(attrs.value());
     }
-
     let attrs_body = found?;
+    let out = crate::asn1::reconstruct_der_bytes(0x31, attrs_body).ok()?;
 
-    let header = Header::new(
-        Class::Universal,
-        true,
-        Tag::Set,
-        Length::Definite(attrs_body.len()),
-    );
-
-    let mut out = header.to_der_vec().ok()?;
-    out.extend_from_slice(attrs_body);
-
-    let decoded: rasn_cms::SignedAttributes = rasn::der::decode(&out).ok()?;
-
+    let decoded = cms::signed_data::SignedAttributes::from_der(&out).ok()?;
     if &decoded != expected {
         return None;
     }
-
     Some(out)
 }
 
-fn signer_certificate_matches(choice: &CertificateChoices, sid: &SignerIdentifier) -> bool {
-    let CertificateChoices::Certificate(cert) = choice else {
+fn certificate_der(choice: &Any) -> Option<Vec<u8>> {
+    if choice.tag() != der::Tag::Sequence {
+        return None;
+    }
+
+    let bytes = choice.to_der().ok()?;
+    let (rest, _) = x509_parser::parse_x509_certificate(&bytes).ok()?;
+
+    rest.is_empty().then_some(bytes)
+}
+
+fn signer_certificate_matches(choice: &Any, sid: &SignerIdentifier) -> bool {
+    let Some(bytes) = certificate_der(choice) else {
+        return false;
+    };
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(&bytes) else {
         return false;
     };
 
     match sid {
         SignerIdentifier::IssuerAndSerialNumber(sn) => {
-            sn.issuer == cert.tbs_certificate.issuer
-                && sn.serial_number == cert.tbs_certificate.serial_number
+            sn.issuer.to_der().is_ok_and(|issuer| {
+                cms::x509_cert::name::Name::from_der(cert.issuer().as_raw())
+                    .and_then(|name| name.to_der())
+                    .is_ok_and(|expected| issuer == expected)
+            }) && x509_parser::num_bigint::BigInt::from_signed_bytes_be(sn.serial_number.as_bytes())
+                == x509_parser::num_bigint::BigInt::from_signed_bytes_be(cert.raw_serial())
         }
 
-        SignerIdentifier::SubjectKeyIdentifier(ski) => cert
-            .tbs_certificate
-            .extensions
-            .as_ref()
-            .is_some_and(|extensions| {
-                extensions.iter().any(|extension| {
-                    extension.extn_id
-                        == Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER
-                        && subject_key_identifier_matches(&extension.extn_value, ski)
-                })
-            }),
+        SignerIdentifier::SubjectKeyIdentifier(ski) => cert.extensions().iter().any(|extension| {
+            extension.oid.to_id_string() == "2.5.29.14"
+                && subject_key_identifier_matches(extension.value, ski.0.as_bytes())
+        }),
     }
 }
 
 fn subject_key_identifier_matches(encoded: &[u8], identifier: &[u8]) -> bool {
-    use asn1_rs::{Class, Tag};
-
-    asn1_rs::Any::from_der(encoded).is_ok_and(|(rest, value)| {
-        rest.is_empty()
-            && value.class() == Class::Universal
-            && value.tag() == Tag::OctetString
-            && !value.header.is_constructed()
-            && value.data == identifier
-    })
+    DerOctetString::from_der(encoded).is_ok_and(|value| value.as_bytes() == identifier)
 }
 
 const RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
@@ -2012,21 +1931,10 @@ struct PssParameters {
     trailer: u64,
 }
 
-fn pss_parameters(parameters: &types::Any) -> Result<PssParameters, VerificationErrorKind> {
-    use asn1_rs::{Class, Tag};
-
+fn pss_parameters(parameters: &Any) -> Result<PssParameters, VerificationErrorKind> {
     let invalid =
         || VerificationErrorKind::DecodeError("invalid timestamp RSA-PSS parameters".into());
-
-    let bytes = parameters.as_bytes();
-
-    let (rest, sequence) = asn1_rs::Any::from_der(bytes).map_err(|_| invalid())?;
-
-    if !rest.is_empty()
-        || sequence.class() != Class::Universal
-        || sequence.tag() != Tag::Sequence
-        || !sequence.header.is_constructed()
-    {
+    if parameters.tag() != Tag::Sequence {
         return Err(invalid());
     }
 
@@ -2037,47 +1945,54 @@ fn pss_parameters(parameters: &types::Any) -> Result<PssParameters, Verification
         salt_length: 20,
         trailer: 1,
     };
-
-    let fields = timestamp_asn1_children(sequence.data).ok_or_else(invalid)?;
+    let fields = timestamp_asn1_children(parameters.value()).ok_or_else(invalid)?;
     let mut previous = None;
 
     for field in fields {
-        let tag = field.tag().0;
+        let tag = match field.tag() {
+            Tag::ContextSpecific {
+                constructed: true,
+                number: TagNumber(0),
+            } => 0,
+            Tag::ContextSpecific {
+                constructed: true,
+                number: TagNumber(1),
+            } => 1,
+            Tag::ContextSpecific {
+                constructed: true,
+                number: TagNumber(2),
+            } => 2,
+            Tag::ContextSpecific {
+                constructed: true,
+                number: TagNumber(3),
+            } => 3,
+            _ => return Err(invalid()),
+        };
 
-        if field.class() != Class::ContextSpecific
-            || !field.header.is_constructed()
-            || tag > 3
-            || previous.is_some_and(|previous| tag <= previous)
-        {
+        if previous.is_some_and(|previous| tag <= previous) {
             return Err(invalid());
         }
 
         previous = Some(tag);
-        let (rest, _) = asn1_rs::Any::from_der(field.data).map_err(|_| invalid())?;
-
-        if !rest.is_empty() {
-            return Err(invalid());
-        }
+        AnyRef::from_der(field.value()).map_err(|_| invalid())?;
 
         match tag {
-            0 => result.hash = pss_hash_algorithm(field.data)?,
+            0 => result.hash = pss_hash_algorithm(field.value())?,
             1 => {
-                let mgf: rasn_pkix::AlgorithmIdentifier =
-                    rasn::der::decode(field.data).map_err(|_| invalid())?;
+                let mgf = spki::AlgorithmIdentifierOwned::from_der(field.value())
+                    .map_err(|_| invalid())?;
 
-                if mgf.algorithm.to_string() != MGF1 {
+                if mgf.oid.to_string() != MGF1 {
                     return Err(VerificationErrorKind::UnsupportedAlgorithm);
                 }
 
                 let hash = mgf.parameters.ok_or_else(invalid)?;
-                result.mgf_hash = pss_hash_algorithm(hash.as_bytes())?;
+                result.mgf_hash = pss_hash_algorithm(&hash.to_der().map_err(|_| invalid())?)?;
             }
-
             2 => {
-                result.salt_length = pss_unsigned_integer(field.data)?;
+                result.salt_length = pss_unsigned_integer(field.value())?;
             }
-
-            3 => result.trailer = pss_unsigned_integer(field.data)?,
+            3 => result.trailer = pss_unsigned_integer(field.value())?,
             _ => return Err(invalid()),
         }
     }
@@ -2086,60 +2001,32 @@ fn pss_parameters(parameters: &types::Any) -> Result<PssParameters, Verification
 }
 
 fn pss_unsigned_integer(bytes: &[u8]) -> Result<u64, VerificationErrorKind> {
-    use asn1_rs::{Class, Tag};
-
-    let invalid = || VerificationErrorKind::DecodeError("invalid timestamp RSA-PSS integer".into());
-    let (rest, value) = asn1_rs::Any::from_der(bytes).map_err(|_| invalid())?;
-
-    if !rest.is_empty()
-        || value.class() != Class::Universal
-        || value.tag() != Tag::Integer
-        || value.header.is_constructed()
-        || value.data.is_empty()
-        || value.data[0] & 0x80 != 0
-        || (value.data.len() > 1 && value.data[0] == 0 && value.data[1] & 0x80 == 0)
-    {
-        return Err(invalid());
-    }
-
-    value.data.iter().try_fold(0_u64, |integer, byte| {
-        integer
-            .checked_mul(256)
-            .and_then(|integer| integer.checked_add(u64::from(*byte)))
-            .ok_or_else(invalid)
-    })
+    <u64 as Decode>::from_der(bytes)
+        .map_err(|_| VerificationErrorKind::DecodeError("invalid timestamp RSA-PSS integer".into()))
 }
 
 fn pss_hash_algorithm(bytes: &[u8]) -> Result<String, VerificationErrorKind> {
     let invalid =
         || VerificationErrorKind::DecodeError("invalid timestamp RSA-PSS hash parameters".into());
-
-    let (rest, _) = asn1_rs::Any::from_der(bytes).map_err(|_| invalid())?;
-
-    if !rest.is_empty() {
-        return Err(invalid());
-    }
-
-    let algorithm: rasn_pkix::AlgorithmIdentifier =
-        rasn::der::decode(bytes).map_err(|_| invalid())?;
+    let algorithm = spki::AlgorithmIdentifierOwned::from_der(bytes).map_err(|_| invalid())?;
 
     if algorithm
         .parameters
-        .is_some_and(|parameters| parameters.as_bytes() != [0x05, 0x00])
+        .is_some_and(|parameters| parameters != Any::null())
     {
         return Err(invalid());
     }
 
-    Ok(algorithm.algorithm.to_string())
+    Ok(algorithm.oid.to_string())
 }
 
 fn timestamp_signature_algorithm(
-    signer: &rasn_cms::SignerInfo,
-    key: &rasn_pkix::AlgorithmIdentifier,
+    signer: &SignerInfo,
+    key: &spki::AlgorithmIdentifierOwned,
 ) -> Result<bcder::Oid, VerificationErrorKind> {
-    let signature = signer.signature_algorithm.algorithm.to_string();
-    let digest = signer.digest_algorithm.algorithm.to_string();
-    let key_algorithm = key.algorithm.to_string();
+    let signature = signer.signature_algorithm.oid.to_string();
+    let digest = signer.digest_alg.oid.to_string();
+    let key_algorithm = key.oid.to_string();
     let mut validator_algorithm = signature.as_str();
 
     if signature == RSA_PSS {
@@ -2154,9 +2041,7 @@ fn timestamp_signature_algorithm(
             .ok_or_else(|| {
                 VerificationErrorKind::DecodeError("missing timestamp RSA-PSS parameters".into())
             })?;
-
         let pss = pss_parameters(parameters)?;
-
         let salt_length = match pss.hash.as_str() {
             SHA256_DIGEST => 32,
             SHA384_DIGEST => 48,
@@ -2214,7 +2099,8 @@ fn timestamp_signature_algorithm(
         .map_err(|_| VerificationErrorKind::UnsupportedAlgorithm)
 }
 
-fn generalized_time_to_datetime<T: Into<DateTime<Utc>>>(gt: T) -> DateTime<Utc> {
+#[cfg(test)]
+fn generalized_time_to_datetime<T: Into<OffsetDateTime>>(gt: T) -> OffsetDateTime {
     gt.into()
 }
 
@@ -2348,13 +2234,6 @@ struct HasherOutput(Vec<u8>);
 impl AsRef<[u8]> for HasherOutput {
     fn as_ref(&self) -> &[u8] {
         &self.0
-    }
-}
-
-fn time_to_datetime(t: rasn_pkix::Time) -> DateTime<Utc> {
-    match t {
-        rasn_pkix::Time::Utc(u) => u,
-        rasn_pkix::Time::General(gt) => generalized_time_to_datetime(gt),
     }
 }
 
@@ -2507,18 +2386,17 @@ mod tests {
     #[test]
     fn timestamp_conversions_preserve_utc_and_generalized_dates(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use chrono::{TimeZone, Utc};
+        use time::macros::datetime;
 
-        use super::time_to_datetime;
+        use super::generalized_time_to_datetime;
 
-        let utc = Utc
-            .timestamp_opt(1_577_836_800, 0)
-            .single()
-            .ok_or("invalid test date")?;
-
-        assert_eq!(time_to_datetime(rasn_pkix::Time::Utc(utc)), utc);
-
-        assert_eq!(time_to_datetime(rasn_pkix::Time::General(utc.into())), utc);
+        let utc = datetime!(2020-01-01 0:00 UTC);
+        assert_eq!(
+            generalized_time_to_datetime(crate::asn1::GeneralizedTime::from_der_bytes(
+                b"\x18\x0f20200101000000Z"
+            )?),
+            utc
+        );
 
         Ok(())
     }

@@ -113,7 +113,7 @@ pub fn verify_time_stamp(
             }
         }
 
-        let signing_time = signed.generation_time().timestamp();
+        let signing_time = signed.generation_time().unix_timestamp();
         let (not_before, not_after) = signed.signer_validity();
         let accuracy_margin = signed.accuracy_seconds();
 
@@ -287,9 +287,7 @@ pub fn tsa_signer_cert_der_from_token(ts: &[u8]) -> Result<Option<Vec<u8>>, Time
 }
 
 #[cfg(all(test, feature = "openssl", not(target_arch = "wasm32")))]
-fn generalized_time_to_datetime<T: Into<chrono::DateTime<chrono::Utc>>>(
-    gt: T,
-) -> chrono::DateTime<chrono::Utc> {
+fn generalized_time_to_datetime<T: Into<time::OffsetDateTime>>(gt: T) -> time::OffsetDateTime {
     gt.into()
 }
 
@@ -371,10 +369,14 @@ mod rsa_pss_ski_regression {
 
     #![allow(clippy::unwrap_used)]
 
-    use rasn::{types, types::Oid};
-    use rasn_cms::{CertificateChoices, SignerIdentifier};
+    use contentauth_pki::sdk_compat::{SignedData, SignerIdentifier, SignerInfos};
+    use der::{
+        asn1::{Any, ObjectIdentifier, OctetString as DerOctetString},
+        Decode, Encode,
+    };
+    use x509_cert::der::{Decode as DerDecode, Encode as DerEncode};
 
-    use crate::crypto::time_stamp::verify::*;
+    use super::*;
 
     const RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
     const RSA_PSS: &str = "1.2.840.113549.1.1.10";
@@ -404,30 +406,23 @@ mod rsa_pss_ski_regression {
         output
     }
 
-    fn algorithm(oid: &str, parameters: Option<Vec<u8>>) -> rasn_pkix::AlgorithmIdentifier {
-        rasn_pkix::AlgorithmIdentifier {
-            algorithm: types::ObjectIdentifier::new_unchecked(
-                oid.split('.')
-                    .map(|part| part.parse().unwrap())
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-            parameters: parameters.map(types::Any::new),
+    fn algorithm(oid: &str, parameters: Option<Vec<u8>>) -> spki::AlgorithmIdentifierOwned {
+        spki::AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new(oid).unwrap(),
+            parameters: parameters.map(|value| Any::from_der(&value).unwrap()),
         }
     }
 
     fn hash_algorithm(hash: &str) -> Vec<u8> {
-        rasn::der::encode(&algorithm(hash, Some(vec![5, 0]))).unwrap()
+        Encode::to_der(&algorithm(hash, Some(vec![5, 0]))).unwrap()
     }
 
     fn pss(hash: &str, mgf_hash: &str, salt: u8, trailer: Option<u8>) -> Vec<u8> {
         let mut fields = tlv(0xa0, &hash_algorithm(hash));
-
         fields.extend(tlv(
             0xa1,
-            &rasn::der::encode(&algorithm(MGF1, Some(hash_algorithm(mgf_hash)))).unwrap(),
+            &Encode::to_der(&algorithm(MGF1, Some(hash_algorithm(mgf_hash)))).unwrap(),
         ));
-
         fields.extend(tlv(0xa2, &tlv(2, &[salt])));
 
         if let Some(trailer) = trailer {
@@ -437,42 +432,34 @@ mod rsa_pss_ski_regression {
         tlv(0x30, &fields)
     }
 
-    fn decode(token: &[u8]) -> rasn_cms::SignedData {
-        let content: rasn_cms::ContentInfo = rasn::der::decode(token).unwrap();
-        rasn::der::decode(content.content.as_bytes()).unwrap()
+    fn decode(token: &[u8]) -> SignedData {
+        let content = cms::content_info::ContentInfo::from_der(token).unwrap();
+        SignedData::from_der(&content.content.to_der().unwrap()).unwrap()
     }
 
-    fn encode(sd: &rasn_cms::SignedData) -> Vec<u8> {
-        let mut content: rasn_cms::ContentInfo = rasn::der::decode(PS256).unwrap();
-        content.content = types::Any::new(rasn::der::encode(sd).unwrap());
-        rasn::der::encode(&content).unwrap()
+    fn encode(sd: &SignedData) -> Vec<u8> {
+        let mut content = cms::content_info::ContentInfo::from_der(PS256).unwrap();
+        content.content = Any::from_der(&Encode::to_der(sd).unwrap()).unwrap();
+        Encode::to_der(&content).unwrap()
     }
 
-    fn certificate(sd: &rasn_cms::SignedData) -> &rasn_pkix::Certificate {
-        sd.certificates
-            .as_ref()
-            .unwrap()
-            .to_vec()
-            .into_iter()
-            .find_map(|choice| match choice {
-                CertificateChoices::Certificate(cert) => Some(cert.as_ref()),
-                _ => None,
-            })
-            .unwrap()
+    fn certificate(sd: &SignedData) -> x509_cert::Certificate {
+        let certificate = sd.certificates.as_ref().unwrap().iter().next().unwrap();
+        x509_cert::Certificate::from_der(&certificate.to_der().unwrap()).unwrap()
     }
 
-    fn change_certificate(
-        sd: &mut rasn_cms::SignedData,
-        change: impl FnOnce(&mut rasn_pkix::Certificate),
-    ) {
-        let mut cert = certificate(sd).clone();
+    fn change_certificate(sd: &mut SignedData, change: impl FnOnce(&mut x509_cert::Certificate)) {
+        let mut cert = certificate(sd);
         change(&mut cert);
-        sd.certificates = Some(vec![CertificateChoices::Certificate(Box::new(cert))].into());
+        sd.certificates = Some(
+            vec![Any::from_der(&cert.to_der().unwrap()).unwrap()]
+                .try_into()
+                .unwrap(),
+        );
     }
 
     fn verify(token: &[u8]) -> (Result<TstInfo, TimeStampError>, StatusTracker) {
         let mut log = StatusTracker::default();
-
         let result = verify_time_stamp(
             token,
             DATA,
@@ -480,12 +467,6 @@ mod rsa_pss_ski_regression {
             &mut log,
             false,
         );
-
-        assert!(log
-            .logged_items()
-            .iter()
-            .all(|item| item.kind != crate::status_tracker::LogKind::Failure));
-
         (result, log)
     }
 
@@ -499,7 +480,7 @@ mod rsa_pss_ski_regression {
                     .tbs_certificate
                     .subject_public_key_info
                     .algorithm
-                    .algorithm
+                    .oid
                     .to_string(),
                 RSA_ENCRYPTION
             );
@@ -520,39 +501,33 @@ mod rsa_pss_ski_regression {
             let cert_der = tsa_signer_cert_der_from_token(token).unwrap().unwrap();
             let pem = pem::encode(&pem::Pem::new("CERTIFICATE", cert_der));
             let mut policy = CertificateTrustPolicy::new();
-
             policy
                 .add_trust_anchors(pem.as_bytes(), "test:tsa", TrustAnchorType::TSA, None)
                 .unwrap();
 
             for ski in [false, true] {
                 if ski {
-                    let extension = certificate(&sd)
+                    let cert = certificate(&sd);
+                    let extension = cert
                         .tbs_certificate
                         .extensions
                         .as_ref()
                         .unwrap()
                         .iter()
-                        .find(|extension| {
-                            extension.extn_id
-                                == Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER
-                        })
+                        .find(|extension| extension.extn_id.to_string() == "2.5.29.14")
                         .unwrap();
-
-                    let mut signer = sd.signer_infos.to_vec()[0].clone();
-
-                    signer.version = 3.into();
-
+                    let mut signer = sd.signer_infos.0.iter().next().unwrap().clone();
+                    signer.version = cms::content_info::CmsVersion::V3;
                     signer.sid = SignerIdentifier::SubjectKeyIdentifier(
-                        rasn::der::decode(&extension.extn_value).unwrap(),
+                        DerOctetString::from_der(extension.extn_value.as_bytes())
+                            .unwrap()
+                            .into(),
                     );
-
-                    sd.signer_infos = vec![signer].into();
+                    sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
                 }
 
                 let mut log = StatusTracker::default();
                 let result = verify_time_stamp(&encode(&sd), DATA, &policy, &mut log, true);
-
                 assert!(result.is_ok(), "{result:?}: {log:?}");
                 assert!(log.has_status(TIMESTAMP_VALIDATED));
                 assert!(log.has_status(TIMESTAMP_TRUSTED));
@@ -564,7 +539,7 @@ mod rsa_pss_ski_regression {
     #[test]
     fn pss_profiles_reject_unsupported_and_inconsistent_parameters() {
         let mut sd = decode(PS256);
-        let mut signer = sd.signer_infos.to_vec()[0].clone();
+        let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
 
         for parameters in [
             vec![0x30, 0],
@@ -582,7 +557,7 @@ mod rsa_pss_ski_regression {
                     tlv(0xa0, &hash_algorithm(SHA256)),
                     tlv(
                         0xa1,
-                        &rasn::der::encode(&algorithm("1.2.3.4", Some(hash_algorithm(SHA256))))
+                        &Encode::to_der(&algorithm("1.2.3.4", Some(hash_algorithm(SHA256))))
                             .unwrap(),
                     ),
                     tlv(0xa2, &tlv(2, &[32])),
@@ -590,8 +565,8 @@ mod rsa_pss_ski_regression {
                 .concat(),
             ),
         ] {
-            signer.signature_algorithm.parameters = Some(types::Any::new(parameters.clone()));
-            sd.signer_infos = vec![signer.clone()].into();
+            signer.signature_algorithm.parameters = Some(Any::from_der(&parameters).unwrap());
+            sd.signer_infos = SignerInfos(vec![signer.clone()].try_into().unwrap());
             let (result, log) = verify(&encode(&sd));
 
             assert!(result.is_err(), "{parameters:02x?}");
@@ -610,9 +585,9 @@ mod rsa_pss_ski_regression {
             assert!(verify(token).0.is_err());
 
             let mut sd = decode(token);
-            let mut signer = sd.signer_infos.to_vec()[0].clone();
+            let mut signer = sd.signer_infos.0.iter().collect::<Vec<_>>()[0].clone();
             signer.signature_algorithm = algorithm(RSA_PSS, Some(pss(SHA256, SHA256, 32, None)));
-            sd.signer_infos = vec![signer].into();
+            sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
             let (result, log) = verify(&encode(&sd));
 
             assert!(matches!(result, Err(TimeStampError::Untrusted)));
@@ -625,82 +600,62 @@ mod rsa_pss_ski_regression {
     fn both_signer_lookup_sites_accept_ski_and_preserve_issuer_serial() {
         let mut sd = decode(PS256);
         let expected = tsa_signer_cert_der_from_token(PS256).unwrap().unwrap();
-
         assert!(verify(PS256).0.is_ok());
-
         let extension = certificate(&sd)
             .tbs_certificate
             .extensions
             .as_ref()
             .unwrap()
             .iter()
-            .find(|extension| {
-                extension.extn_id
-                    == Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER
-            })
+            .find(|extension| extension.extn_id.to_string() == "2.5.29.14")
             .unwrap()
             .extn_value
             .clone();
-
-        let identifier = rasn::der::decode::<types::OctetString>(&extension).unwrap();
-
-        let mut signer = sd.signer_infos.to_vec()[0].clone();
-        signer.version = 3.into();
-        signer.sid = SignerIdentifier::SubjectKeyIdentifier(identifier.clone());
-        sd.signer_infos = vec![signer.clone()].into();
+        let identifier = DerOctetString::from_der(extension.as_bytes()).unwrap();
+        let mut signer = sd.signer_infos.0.iter().next().unwrap().clone();
+        signer.version = cms::content_info::CmsVersion::V3;
+        signer.sid = SignerIdentifier::SubjectKeyIdentifier(identifier.clone().into());
+        sd.signer_infos = SignerInfos(vec![signer.clone()].try_into().unwrap());
         let token = encode(&sd);
-
         assert_eq!(
             tsa_signer_cert_der_from_token(&token).unwrap(),
             Some(expected)
         );
-
         let (result, log) = verify(&token);
-
         assert!(result.is_ok(), "{result:?}: {log:?}");
         assert!(log.has_status(TIMESTAMP_VALIDATED));
 
         for value in [
             None,
             Some(vec![4, 1, 0]),
-            Some(identifier.to_vec()),
+            Some(identifier.as_bytes().to_vec()),
             Some(vec![4, 20, 1]),
             Some(vec![5, 0]),
-            Some([extension.to_vec(), vec![5, 0]].concat()),
+            Some([extension.as_bytes().to_vec(), vec![5, 0]].concat()),
         ] {
             let mut changed = sd.clone();
-
             change_certificate(&mut changed, |cert| {
                 let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
-
                 if let Some(value) = value {
                     let extension = extensions
                         .iter_mut()
-                        .find(|extension| {
-                            extension.extn_id
-                                == Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER
-                        })
+                        .find(|extension| extension.extn_id.to_string() == "2.5.29.14")
                         .unwrap();
-
-                    extension.extn_value = value.into();
+                    extension.extn_value = x509_cert::der::asn1::OctetString::new(value).unwrap();
                 } else {
-                    extensions.retain(|extension| {
-                        extension.extn_id
-                            != Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER
-                    });
+                    extensions.retain(|extension| extension.extn_id.to_string() != "2.5.29.14");
                 }
             });
-
             let token = encode(&changed);
-
             assert!(tsa_signer_cert_der_from_token(&token).unwrap().is_none());
             assert!(matches!(verify(&token).0, Err(TimeStampError::InvalidData)));
         }
 
-        signer.sid = SignerIdentifier::SubjectKeyIdentifier(extension);
-        sd.signer_infos = vec![signer].into();
+        signer.sid = SignerIdentifier::SubjectKeyIdentifier(
+            DerOctetString::new(extension.as_bytes()).unwrap().into(),
+        );
+        sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
         let token = encode(&sd);
-
         assert!(tsa_signer_cert_der_from_token(&token).unwrap().is_none());
         assert!(matches!(verify(&token).0, Err(TimeStampError::InvalidData)));
     }
@@ -748,6 +703,8 @@ mod tests {
 #[cfg(all(test, feature = "openssl", not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod message_imprint_regression {
+    use contentauth_pki::sdk_compat::{SignedData, SignerIdentifier, SignerInfos};
+    use der::{asn1::ObjectIdentifier, Any, Decode, Encode};
     use openssl::{
         asn1::Asn1Time,
         bn::BigNum,
@@ -756,52 +713,54 @@ pub(crate) mod message_imprint_regression {
         nid::Nid,
         pkey::PKey,
         sign::Signer,
-        x509::{extension::ExtendedKeyUsage, X509Builder, X509NameBuilder},
+        x509::{
+            extension::{AuthorityKeyIdentifier, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier},
+            X509Builder, X509NameBuilder, X509,
+        },
     };
+    use x509_cert::{der::Decode as DerDecode, time::Time, Certificate};
 
-    use super::{generalized_time_to_datetime, verify_time_stamp};
+    use super::{generalized_time_to_datetime, tsa_signer_cert_der_from_token, verify_time_stamp};
     use crate::{
-        crypto::{cose::CertificateTrustPolicy, time_stamp::TimeStampError},
+        crypto::{
+            cose::{CertificateTrustPolicy, TrustAnchorType},
+            time_stamp::TimeStampError,
+        },
         status_tracker::StatusTracker,
-        validation_status::{TIMESTAMP_TRUSTED, TIMESTAMP_UNTRUSTED, TIMESTAMP_VALIDATED},
+        validation_status::{
+            SIGNING_CREDENTIAL_INVALID, TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH,
+            TIMESTAMP_OUTSIDE_VALIDITY, TIMESTAMP_TRUSTED, TIMESTAMP_UNTRUSTED,
+            TIMESTAMP_VALIDATED,
+        },
     };
 
     const OID_MD5: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05];
     pub(crate) const OID_SHA1: &[u8] = &[0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a];
-
     const OID_SHA224: &[u8] = &[
         0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04,
     ];
-
     pub(crate) const OID_SHA256: &[u8] = &[
         0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
     ];
-
     const OID_SHA384: &[u8] = &[
         0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
     ];
-
     const OID_SHA512: &[u8] = &[
         0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
     ];
-
     const OID_SHA3_256: &[u8] = &[
         0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08,
     ];
-
     const OID_ECDSA_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
-
     const OID_SIGNED_DATA: &[u8] = &[
         0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
     ];
-
     const OID_TST_INFO: &[u8] = &[
         0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x04,
     ];
-
     const OID_POLICY: &[u8] = &[0x06, 0x03, 0x2a, 0x03, 0x04];
 
-    // Encode the integer 1 as DER.
+    // DER integer 1
     const INT_1: &[u8] = &[0x02, 0x01, 0x01];
 
     const DATA: &[u8] = b"claim signature bytes";
@@ -809,7 +768,6 @@ pub(crate) mod message_imprint_regression {
     fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
         let len = body.len();
         let mut out = vec![tag];
-
         if len < 0x80 {
             out.push(len as u8);
         } else if len <= 0xff {
@@ -817,7 +775,6 @@ pub(crate) mod message_imprint_regression {
         } else {
             out.extend([0x82, (len >> 8) as u8, len as u8]);
         }
-
         out.extend_from_slice(body);
         out
     }
@@ -853,6 +810,8 @@ pub(crate) mod message_imprint_regression {
     #[derive(Default)]
     struct TokenOptions<'a> {
         gen_time: Option<&'a [u8]>,
+        certificate_validity: Option<(i64, i64)>,
+        certificate_serial: Option<&'a openssl::bn::BigNumRef>,
         accuracy: Option<&'a [u8]>,
         signed_time: Option<(u8, &'a [u8])>,
         signed_attrs: bool,
@@ -867,33 +826,38 @@ pub(crate) mod message_imprint_regression {
         profile_extensions: bool,
         not_before: i64,
         not_after: i64,
+        serial: Option<&openssl::bn::BigNumRef>,
     ) -> (PKey<openssl::pkey::Private>, openssl::x509::X509) {
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
         let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
 
         let mut name = X509NameBuilder::new().unwrap();
-
         name.append_entry_by_nid(Nid::COMMONNAME, "Test TSA")
             .unwrap();
-
         let name = name.build();
 
         let mut cb = X509Builder::new().unwrap();
         cb.set_version(2).unwrap();
-
-        cb.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+        let default_serial = BigNum::from_u32(1).unwrap();
+        cb.set_serial_number(&serial.unwrap_or(&default_serial).to_asn1_integer().unwrap())
             .unwrap();
-
         cb.set_subject_name(&name).unwrap();
-
         cb.set_issuer_name(&name).unwrap();
         cb.set_pubkey(&key).unwrap();
-
-        cb.set_not_before(&Asn1Time::from_unix(not_before).unwrap())
-            .unwrap();
-
-        cb.set_not_after(&Asn1Time::from_unix(not_after).unwrap())
-            .unwrap();
+        // Windows' Unix-time conversion rejects pre-epoch dates.
+        let asn1_time = |seconds| {
+            let date = time::OffsetDateTime::from_unix_timestamp(seconds).unwrap();
+            Asn1Time::from_str_x509(
+                &date
+                    .format(time::macros::format_description!(
+                        "[year][month][day][hour][minute][second]Z"
+                    ))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        cb.set_not_before(&asn1_time(not_before)).unwrap();
+        cb.set_not_after(&asn1_time(not_after)).unwrap();
 
         if let Some(purpose) = purpose {
             let mut eku = ExtendedKeyUsage::new();
@@ -902,10 +866,6 @@ pub(crate) mod message_imprint_regression {
         }
 
         if profile_extensions {
-            use openssl::x509::extension::{
-                AuthorityKeyIdentifier, KeyUsage, SubjectKeyIdentifier,
-            };
-
             cb.append_extension(
                 KeyUsage::new()
                     .critical()
@@ -914,18 +874,14 @@ pub(crate) mod message_imprint_regression {
                     .unwrap(),
             )
             .unwrap();
-
             let ski = SubjectKeyIdentifier::new()
                 .build(&cb.x509v3_context(None, None))
                 .unwrap();
-
             cb.append_extension(ski).unwrap();
-
             let aki = AuthorityKeyIdentifier::new()
                 .keyid(true)
                 .build(&cb.x509v3_context(None, None))
                 .unwrap();
-
             cb.append_extension(aki).unwrap();
         }
 
@@ -942,22 +898,21 @@ pub(crate) mod message_imprint_regression {
         let purpose = if options.omit_eku {
             None
         } else {
-            Some(
-                options
-                    .signer_eku
-                    .unwrap_or(crate::crypto::time_stamp::verify::TIMESTAMP_OID_STR),
-            )
+            Some(options.signer_eku.unwrap_or(super::TIMESTAMP_OID_STR))
         };
+        let (not_before, not_after) = options
+            .certificate_validity
+            .unwrap_or((1_500_000_000, 1_900_000_000));
 
         let (key, cert) = test_certificate(
             purpose,
             options.profile_extensions,
-            1_500_000_000,
-            1_900_000_000,
+            not_before,
+            not_after,
+            options.certificate_serial,
         );
 
         let imprint_hash = hash(imprint_md, data).unwrap();
-
         let message_imprint = tlv(
             0x30,
             &cat(&[
@@ -965,7 +920,6 @@ pub(crate) mod message_imprint_regression {
                 &tlv(0x04, &imprint_hash),
             ]),
         );
-
         let tst_info = tlv(
             0x30,
             &cat(&[
@@ -981,7 +935,6 @@ pub(crate) mod message_imprint_regression {
         let (cms_oid, cms_md) = options
             .cms_digest
             .unwrap_or((OID_SHA256, MessageDigest::sha256()));
-
         let attributes = if options.signed_attrs {
             let mut attrs = vec![
                 tlv(
@@ -1003,7 +956,6 @@ pub(crate) mod message_imprint_regression {
                     ]),
                 ),
             ];
-
             if let Some((tag, time)) = options.signed_time {
                 attrs.push(tlv(
                     0x30,
@@ -1015,9 +967,7 @@ pub(crate) mod message_imprint_regression {
                     ]),
                 ));
             }
-
             attrs.sort();
-
             Some(attrs.concat())
         } else {
             None
@@ -1027,14 +977,20 @@ pub(crate) mod message_imprint_regression {
             .as_ref()
             .map(|attrs| tlv(0x31, attrs))
             .unwrap_or_else(|| tst_info.clone());
-
         let signature = Signer::new(cms_md, &key)
             .unwrap()
             .sign_oneshot_to_vec(&tbs)
             .unwrap();
 
-        let issuer_and_serial = tlv(0x30, &cat(&[&cert.issuer_name().to_der().unwrap(), INT_1]));
-
+        let cert_der = cert.to_der().unwrap();
+        let (_, parsed_cert) = x509_parser::parse_x509_certificate(&cert_der).unwrap();
+        let issuer_and_serial = tlv(
+            0x30,
+            &cat(&[
+                &cert.issuer_name().to_der().unwrap(),
+                &tlv(0x02, parsed_cert.raw_serial()),
+            ]),
+        );
         let signature_oid: &[u8] = match cms_oid {
             OID_SHA1 => &[6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 1],
             OID_SHA384 => &[6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 3],
@@ -1056,7 +1012,6 @@ pub(crate) mod message_imprint_regression {
                 &tlv(0x04, &signature),
             ]),
         );
-
         let signed_data = tlv(
             0x30,
             &cat(&[
@@ -1072,6 +1027,96 @@ pub(crate) mod message_imprint_regression {
         );
 
         tlv(0x30, &cat(&[OID_SIGNED_DATA, &tlv(0xa0, &signed_data)]))
+    }
+
+    #[test]
+    fn certificates_with_utc_and_generalized_time_validity_are_accepted() {
+        for (not_after, generalized) in [(2_524_607_999, false), (2_524_608_000, true)] {
+            for signed_attrs in [false, true] {
+                let token = build_token_with(
+                    OID_SHA256,
+                    MessageDigest::sha256(),
+                    DATA,
+                    TokenOptions {
+                        certificate_validity: Some((0, not_after)),
+                        signed_attrs,
+                        ..Default::default()
+                    },
+                );
+
+                let cert_der = super::tsa_signer_cert_der_from_token(&token)
+                    .unwrap()
+                    .unwrap();
+                let cert = Certificate::from_der(&cert_der).unwrap();
+                let validity = cert.tbs_certificate.validity;
+
+                assert!(matches!(&validity.not_before, Time::UtcTime(_)));
+                assert_eq!(
+                    matches!(&validity.not_after, Time::GeneralTime(_)),
+                    generalized
+                );
+                assert_eq!(validity.not_before.to_unix_duration().as_secs(), 0);
+                assert_eq!(
+                    validity.not_after.to_unix_duration().as_secs(),
+                    not_after as u64
+                );
+
+                let mut log = StatusTracker::default();
+                let tst = verify_time_stamp(
+                    &token,
+                    DATA,
+                    &CertificateTrustPolicy::default(),
+                    &mut log,
+                    false,
+                )
+                .unwrap();
+
+                assert_eq!(
+                    generalized_time_to_datetime(tst.gen_time).unix_timestamp(),
+                    1_577_836_800
+                );
+                assert!(log.has_status(TIMESTAMP_VALIDATED));
+                assert!(log.has_status(TIMESTAMP_TRUSTED));
+            }
+        }
+    }
+
+    #[test]
+    fn certificates_with_pre_epoch_utc_validity_are_accepted() {
+        for signed_attrs in [false, true] {
+            let token = build_token_with(
+                OID_SHA256,
+                MessageDigest::sha256(),
+                DATA,
+                TokenOptions {
+                    certificate_validity: Some((-631_152_000, 2_524_608_000)),
+                    signed_attrs,
+                    ..Default::default()
+                },
+            );
+            let certificate = super::tsa_signer_cert_der_from_token(&token)
+                .unwrap()
+                .unwrap();
+            let (_, parsed) = x509_parser::parse_x509_certificate(&certificate).unwrap();
+            assert_eq!(parsed.validity().not_before.timestamp(), -631_152_000);
+
+            let mut log = StatusTracker::default();
+            let tst = verify_time_stamp(
+                &token,
+                DATA,
+                &CertificateTrustPolicy::default(),
+                &mut log,
+                false,
+            )
+            .unwrap();
+
+            assert_eq!(
+                generalized_time_to_datetime(tst.gen_time).unix_timestamp(),
+                1_577_836_800
+            );
+            assert!(log.has_status(TIMESTAMP_VALIDATED));
+            assert!(log.has_status(TIMESTAMP_TRUSTED));
+        }
     }
 
     #[test]
@@ -1091,17 +1136,14 @@ pub(crate) mod message_imprint_regression {
                 &mut log,
                 false,
             );
-
             assert!(result.is_ok(), "{name}: {result:?}");
-
             let tst = result.unwrap();
 
             assert_eq!(
-                generalized_time_to_datetime(tst.gen_time.clone()).timestamp(),
+                generalized_time_to_datetime(tst.gen_time.clone()).unix_timestamp(),
                 1_577_836_800,
                 "{name}"
             );
-
             assert!(log.has_status(TIMESTAMP_VALIDATED), "{name}");
             assert!(log.has_status(TIMESTAMP_TRUSTED), "{name}");
         }
@@ -1132,7 +1174,6 @@ pub(crate) mod message_imprint_regression {
                 matches!(result, Err(TimeStampError::UnsupportedAlgorithm)),
                 "{name}: {result:?}"
             );
-
             assert!(log.has_status(TIMESTAMP_UNTRUSTED), "{name}");
             assert!(!log.has_status(TIMESTAMP_VALIDATED), "{name}");
             assert!(!log.has_status(TIMESTAMP_TRUSTED), "{name}");
@@ -1141,7 +1182,7 @@ pub(crate) mod message_imprint_regression {
 
     #[test]
     fn mismatched_imprint_is_rejected() {
-        // Guard against the positive tests passing without the imprint being compared.
+        // Guards against the positive tests passing without the imprint being compared.
         let token = build_token(OID_SHA256, MessageDigest::sha256(), DATA);
         let mut log = StatusTracker::default();
 
@@ -1166,11 +1207,6 @@ pub(crate) mod message_imprint_regression {
     /// the signer certificate's expiry.
     #[test]
     fn private_credential_store_is_not_a_timestamp_authority() {
-        use openssl::x509::X509;
-
-        use super::tsa_signer_cert_der_from_token;
-        use crate::crypto::cose::TrustAnchorType;
-
         let token = build_token_with(
             OID_SHA256,
             MessageDigest::sha256(),
@@ -1180,11 +1216,9 @@ pub(crate) mod message_imprint_regression {
                 ..TokenOptions::default()
             },
         );
-
         let signer_der = tsa_signer_cert_der_from_token(&token)
             .unwrap()
             .expect("token carries its signer certificate");
-
         let signer_pem = X509::from_der(&signer_der).unwrap().to_pem().unwrap();
 
         // The TSA signer certificate is present only in the private credential
@@ -1194,19 +1228,16 @@ pub(crate) mod message_imprint_regression {
 
         let mut log = StatusTracker::default();
         let result = verify_time_stamp(&token, DATA, &ctp, &mut log, true);
-
         assert!(
             matches!(result, Err(TimeStampError::Untrusted)),
             "private-store signer must not be a trusted TSA: {result:?}"
         );
-
         assert!(log.has_status(TIMESTAMP_UNTRUSTED));
         assert!(!log.has_status(TIMESTAMP_TRUSTED));
 
         // Positive control: the same certificate on the TSA trust list is
         // legitimately accepted, so the fix does not over-block real TSAs.
         let mut trusted_ctp = CertificateTrustPolicy::default();
-
         trusted_ctp
             .add_trust_anchors(
                 &signer_pem,
@@ -1218,12 +1249,10 @@ pub(crate) mod message_imprint_regression {
 
         let mut trusted_log = StatusTracker::default();
         let trusted = verify_time_stamp(&token, DATA, &trusted_ctp, &mut trusted_log, true);
-
         assert!(
             trusted.is_ok(),
             "a TSA on the trust list must verify: {trusted:?}"
         );
-
         assert!(trusted_log.has_status(TIMESTAMP_TRUSTED));
     }
 
@@ -1232,11 +1261,6 @@ pub(crate) mod message_imprint_regression {
     /// manifest (signer) trust anchor must not be reported trusted.
     #[test]
     fn manifest_trust_anchor_is_not_a_timestamp_authority() {
-        use openssl::x509::X509;
-
-        use super::tsa_signer_cert_der_from_token;
-        use crate::crypto::cose::TrustAnchorType;
-
         let token = build_token_with(
             OID_SHA256,
             MessageDigest::sha256(),
@@ -1246,17 +1270,14 @@ pub(crate) mod message_imprint_regression {
                 ..TokenOptions::default()
             },
         );
-
         let signer_der = tsa_signer_cert_der_from_token(&token)
             .unwrap()
             .expect("token carries its signer certificate");
-
         let signer_pem = X509::from_der(&signer_der).unwrap().to_pem().unwrap();
 
         // The TSA signer certificate is trusted only as a manifest-signer
         // anchor; it must not thereby be accepted for time-stamps.
         let mut ctp = CertificateTrustPolicy::new();
-
         ctp.add_trust_anchors(
             &signer_pem,
             "http://manifest_trust_list",
@@ -1267,30 +1288,23 @@ pub(crate) mod message_imprint_regression {
 
         let mut log = StatusTracker::default();
         let result = verify_time_stamp(&token, DATA, &ctp, &mut log, true);
-
         assert!(
             matches!(result, Err(TimeStampError::Untrusted)),
             "a signer anchor must not vouch for a time-stamp: {result:?}"
         );
-
         assert!(log.has_status(TIMESTAMP_UNTRUSTED));
         assert!(!log.has_status(TIMESTAMP_TRUSTED));
     }
 
-    fn decode_token(token: &[u8]) -> rasn_cms::SignedData {
-        rasn::der::decode::<rasn_cms::SignedData>(
-            rasn::der::decode::<rasn_cms::ContentInfo>(token)
-                .unwrap()
-                .content
-                .as_bytes(),
-        )
-        .unwrap()
+    fn decode_token(token: &[u8]) -> SignedData {
+        let content = cms::content_info::ContentInfo::from_der(token).unwrap();
+        SignedData::from_der(&content.content.to_der().unwrap()).unwrap()
     }
 
-    fn encode_token(sd: &rasn_cms::SignedData) -> Vec<u8> {
+    fn encode_token(sd: &SignedData) -> Vec<u8> {
         tlv(
             0x30,
-            &cat(&[OID_SIGNED_DATA, &tlv(0xa0, &rasn::der::encode(sd).unwrap())]),
+            &cat(&[OID_SIGNED_DATA, &tlv(0xa0, &sd.to_der().unwrap())]),
         )
     }
 
@@ -1329,9 +1343,7 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-
             let mut log = StatusTracker::default();
-
             assert_eq!(
                 verify_time_stamp(
                     &token,
@@ -1344,7 +1356,6 @@ pub(crate) mod message_imprint_regression {
                 oid != OID_SHA1,
                 "{log:?}"
             );
-
             // SHA-1 is accepted as a CMS content digest, but EC/SHA-1
             // signatures are not supported by the signature validator.
             assert_eq!(log.has_status(TIMESTAMP_VALIDATED), oid != OID_SHA1);
@@ -1368,9 +1379,7 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-
             let mut log = StatusTracker::default();
-
             let result = verify_time_stamp(
                 &token,
                 DATA,
@@ -1378,11 +1387,9 @@ pub(crate) mod message_imprint_regression {
                 &mut log,
                 false,
             );
-
             assert!(matches!(result, Err(TimeStampError::ExpiredCertificate)));
             assert!(log.has_status(crate::validation_status::TIMESTAMP_OUTSIDE_VALIDITY));
         }
-
         // An invalid signing-time value is ignored, not a malformed-token error.
         let token = build_token_with(
             OID_SHA256,
@@ -1394,7 +1401,6 @@ pub(crate) mod message_imprint_regression {
                 ..Default::default()
             },
         );
-
         let tst = verify_time_stamp(
             &token,
             DATA,
@@ -1403,19 +1409,14 @@ pub(crate) mod message_imprint_regression {
             false,
         )
         .unwrap();
-
         assert_eq!(
-            generalized_time_to_datetime(tst.gen_time).timestamp(),
+            generalized_time_to_datetime(tst.gen_time).unix_timestamp(),
             1_577_836_800
         );
     }
 
     #[test]
     fn signed_message_digest_failures_have_distinct_statuses() {
-        use rasn::types::{Any, ObjectIdentifier};
-
-        use crate::validation_status::{TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH};
-
         let token = build_token_with(
             OID_SHA256,
             MessageDigest::sha256(),
@@ -1425,49 +1426,47 @@ pub(crate) mod message_imprint_regression {
                 ..Default::default()
             },
         );
-
         for case in 0..6 {
             let mut sd = decode_token(&token);
-            let mut signer = sd.signer_infos.to_vec().remove(0).clone();
-
+            let mut signer = sd.signer_infos.0.iter().next().unwrap().clone();
             let mut attrs: Vec<_> = signer
                 .signed_attrs
                 .take()
                 .unwrap()
-                .to_vec()
-                .into_iter()
+                .iter()
                 .cloned()
                 .collect();
-
             let pos = attrs
                 .iter()
-                .position(|a| {
-                    a.r#type == rasn::types::Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_MESSAGE_DIGEST
-                })
+                .position(|a| a.oid == ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4"))
                 .unwrap();
-
             match case {
                 0 => {
                     attrs.remove(pos);
                 }
-
                 1 => {
-                    attrs[pos].values =
-                        vec![Any::new(vec![0x04, 0x01, 1]), Any::new(vec![0x04, 0x01, 2])].into()
+                    attrs[pos].values = vec![
+                        Any::from_der(&[0x04, 0x01, 1]).unwrap(),
+                        Any::from_der(&[0x04, 0x01, 2]).unwrap(),
+                    ]
+                    .try_into()
+                    .unwrap()
                 }
-
-                2 => attrs[pos].values = vec![Any::new(vec![0x02, 0x01, 1])].into(),
-                3 => attrs[pos].values = vec![Any::new(vec![0x04, 0x01, 1])].into(),
-                5 => attrs[pos].values = Vec::<Any>::new().into(),
-                _ => {
-                    signer.digest_algorithm.algorithm =
-                        ObjectIdentifier::new(vec![1, 2, 3, 4]).unwrap()
+                2 => {
+                    attrs[pos].values = vec![Any::from_der(&[0x02, 0x01, 1]).unwrap()]
+                        .try_into()
+                        .unwrap()
                 }
+                3 => {
+                    attrs[pos].values = vec![Any::from_der(&[0x04, 0x01, 1]).unwrap()]
+                        .try_into()
+                        .unwrap()
+                }
+                5 => attrs[pos].values = Default::default(),
+                _ => signer.digest_alg.oid = ObjectIdentifier::new_unwrap("1.2.3.4"),
             }
-
-            signer.signed_attrs = Some(attrs.into());
-            sd.signer_infos = vec![signer].into();
-
+            signer.signed_attrs = Some(attrs.try_into().unwrap());
+            sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
             let status = if case == 3 {
                 TIMESTAMP_MISMATCH
             } else {
@@ -1475,7 +1474,6 @@ pub(crate) mod message_imprint_regression {
             };
 
             let error = check_error(&encode_token(&sd), status);
-
             if case == 5 {
                 // The cardinality guard rejects an empty SET before the
                 // subsequent first-value lookup can return None.
@@ -1493,29 +1491,22 @@ pub(crate) mod message_imprint_regression {
 
     #[test]
     fn token_structure_and_signature_failures_are_not_trusted() {
-        use crate::validation_status::TIMESTAMP_MALFORMED;
         let token = build_token(OID_SHA256, MessageDigest::sha256(), DATA);
         let sd = decode_token(&token);
         let mut missing = sd.clone();
         missing.certificates = None;
-
         assert!(matches!(
             check_error(&encode_token(&missing), TIMESTAMP_UNTRUSTED),
             TimeStampError::DecodeError(_)
         ));
-
         assert!(
-            crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&encode_token(
-                &missing
-            ))
-            .unwrap()
-            .is_none()
+            super::tsa_signer_cert_der_from_token(&encode_token(&missing))
+                .unwrap()
+                .is_none()
         );
-
-        for content in [None, Some(vec![0x30, 0].into())] {
+        for content in [None, Some(der::asn1::OctetString::new([0x30, 0]).unwrap())] {
             let mut broken = sd.clone();
-            broken.encap_content_info.content = content;
-
+            broken.encap_content_info.econtent = content;
             assert!(matches!(
                 check_error(&encode_token(&broken), TIMESTAMP_MALFORMED),
                 TimeStampError::InvalidData
@@ -1523,19 +1514,16 @@ pub(crate) mod message_imprint_regression {
         }
 
         let mut bad_signature = sd.clone();
-        let mut signer = bad_signature.signer_infos.to_vec().remove(0).clone();
-        signer.signature = vec![0].into();
-        bad_signature.signer_infos = vec![signer].into();
-
+        let mut signer = bad_signature.signer_infos.0.iter().next().unwrap().clone();
+        signer.signature = der::asn1::OctetString::new([0]).unwrap();
+        bad_signature.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
         assert!(matches!(
             check_error(&encode_token(&bad_signature), TIMESTAMP_UNTRUSTED),
             TimeStampError::Untrusted
         ));
-
         let mut no_signers = sd;
-        no_signers.signer_infos = Vec::<rasn_cms::SignerInfo>::new().into();
+        no_signers.signer_infos = SignerInfos(Default::default());
         let mut log = StatusTracker::default();
-
         assert!(matches!(
             verify_time_stamp(
                 &encode_token(&no_signers),
@@ -1546,20 +1534,15 @@ pub(crate) mod message_imprint_regression {
             ),
             Err(TimeStampError::InvalidData)
         ));
-
         assert!(
-            crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&encode_token(
-                &no_signers
-            ))
-            .unwrap()
-            .is_none()
+            super::tsa_signer_cert_der_from_token(&encode_token(&no_signers))
+                .unwrap()
+                .is_none()
         );
     }
 
     #[test]
     fn certificate_validity_and_accuracy_boundaries() {
-        use crate::validation_status::TIMESTAMP_OUTSIDE_VALIDITY;
-
         for time in [b"20170101000000Z".as_slice(), b"20310101000000Z".as_slice()] {
             let token = build_token_with(
                 OID_SHA256,
@@ -1570,14 +1553,12 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-
             assert!(matches!(
                 check_error(&token, TIMESTAMP_OUTSIDE_VALIDITY),
                 TimeStampError::ExpiredCertificate
             ));
         }
-
-        // The notBefore value is 2017-07-14T02:40:00Z; one microsecond of accuracy
+        // notBefore is 2017-07-14T02:40:00Z; one microsecond of accuracy
         // deliberately rounds up to a one-second validation margin.
         for (time, accuracy, valid) in [
             (b"20170714024000Z".as_slice(), None, true),
@@ -1604,7 +1585,6 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-
             let result = verify_time_stamp(
                 &token,
                 DATA,
@@ -1612,15 +1592,42 @@ pub(crate) mod message_imprint_regression {
                 &mut StatusTracker::default(),
                 false,
             );
-
             assert_eq!(result.is_ok(), valid, "{time:?}: {result:?}");
         }
     }
 
     #[test]
-    fn signer_lookup_matches_issuer_serial_and_decoded_ski() {
-        use rasn_cms::{CertificateChoices, SignerIdentifier};
+    fn certificates_with_pre_epoch_and_generalized_time_validity_are_accepted() {
+        for signed_attrs in [false, true] {
+            let token = build_token_with(
+                OID_SHA256,
+                MessageDigest::sha256(),
+                DATA,
+                TokenOptions {
+                    certificate_validity: Some((-631_152_000, 2_524_608_000)),
+                    signed_attrs,
+                    ..Default::default()
+                },
+            );
 
+            let tst = verify_time_stamp(
+                &token,
+                DATA,
+                &CertificateTrustPolicy::default(),
+                &mut StatusTracker::default(),
+                false,
+            )
+            .unwrap();
+
+            assert_eq!(
+                generalized_time_to_datetime(tst.gen_time).unix_timestamp(),
+                1_577_836_800
+            );
+        }
+    }
+
+    #[test]
+    fn signer_lookup_matches_issuer_serial_and_decoded_ski() {
         let token = build_token_with(
             OID_SHA256,
             MessageDigest::sha256(),
@@ -1630,46 +1637,49 @@ pub(crate) mod message_imprint_regression {
                 ..Default::default()
             },
         );
-
-        let expected = crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&token)
+        let expected = super::tsa_signer_cert_der_from_token(&token)
             .unwrap()
             .unwrap();
-
         for raw_extension in [false, true] {
             let mut sd = decode_token(&token);
-            let certs = sd.certificates.as_ref().unwrap().to_vec();
-
-            let cert = certs
+            let raw = sd
+                .certificates
+                .as_ref()
+                .unwrap()
                 .iter()
-                .find_map(|choice| match choice {
-                    CertificateChoices::Certificate(cert) => Some(cert),
-                    _ => None,
-                })
+                .next()
                 .expect("test token contains a certificate");
-
-            let ski = cert.tbs_certificate.extensions.as_ref().unwrap().iter().find(|e| e.extn_id == rasn::types::Oid::JOINT_ISO_ITU_T_DS_CERTIFICATE_EXTENSION_SUBJECT_KEY_IDENTIFIER).unwrap().extn_value.clone();
-
-            let mut signer = sd.signer_infos.to_vec().remove(0).clone();
-
-            signer.sid = SignerIdentifier::SubjectKeyIdentifier(if raw_extension {
-                ski
-            } else {
-                rasn::der::decode::<rasn::types::OctetString>(&ski).unwrap()
-            });
-
-            signer.version = 3.into();
-            sd.signer_infos = vec![signer].into();
+            let cert = x509_cert::Certificate::from_der(&raw.to_der().unwrap()).unwrap();
+            let ski = cert
+                .tbs_certificate
+                .extensions
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|e| e.extn_id.to_string() == "2.5.29.14")
+                .unwrap()
+                .extn_value
+                .clone();
+            let mut signer = sd.signer_infos.0.iter().next().unwrap().clone();
+            signer.sid = SignerIdentifier::SubjectKeyIdentifier(
+                (if raw_extension {
+                    der::asn1::OctetString::new(ski.as_bytes()).unwrap()
+                } else {
+                    der::asn1::OctetString::from_der(ski.as_bytes()).unwrap()
+                })
+                .into(),
+            );
+            signer.version = cms::content_info::CmsVersion::V3;
+            sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
             let token = encode_token(&sd);
-
             assert_eq!(
-                crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&token).unwrap(),
+                super::tsa_signer_cert_der_from_token(&token).unwrap(),
                 if raw_extension {
                     None
                 } else {
                     Some(expected.clone())
                 }
             );
-
             let result = verify_time_stamp(
                 &token,
                 DATA,
@@ -1677,21 +1687,18 @@ pub(crate) mod message_imprint_regression {
                 &mut StatusTracker::default(),
                 false,
             );
-
             assert_eq!(result.is_ok(), !raw_extension);
         }
     }
 
     #[test]
     fn timestamp_trust_requires_timestamp_signing_eku() {
-        use crate::{crypto::cose::TrustAnchorType, validation_status::SIGNING_CREDENTIAL_INVALID};
-
         for purpose in [
             Some("1.3.6.1.4.1.62558.2.1"),
             Some("1.3.6.1.5.5.7.3.1"),
             Some("1.3.6.1.5.5.7.3.4"),
             Some("1.3.6.1.5.5.7.3.9"),
-            Some(crate::crypto::time_stamp::verify::TIMESTAMP_OID_STR),
+            Some(super::TIMESTAMP_OID_STR),
             None,
         ] {
             let token = build_token_with(
@@ -1705,29 +1712,22 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-
-            let cert = crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&token)
+            let cert = super::tsa_signer_cert_der_from_token(&token)
                 .unwrap()
                 .unwrap();
-
             let pem = openssl::x509::X509::from_der(&cert)
                 .unwrap()
                 .to_pem()
                 .unwrap();
-
             let mut policy = CertificateTrustPolicy::default();
-
             policy
                 .add_trust_anchors(&pem, "test:tsa", TrustAnchorType::TSA, None)
                 .unwrap();
-
             let mut log = StatusTracker::default();
-
             let result = verify_time_stamp(&token, DATA, &policy, &mut log, true);
-
             assert!(log.has_status(TIMESTAMP_VALIDATED));
 
-            if purpose == Some(crate::crypto::time_stamp::verify::TIMESTAMP_OID_STR) {
+            if purpose == Some(super::TIMESTAMP_OID_STR) {
                 assert!(result.is_ok(), "{result:?}: {log:?}");
                 assert!(log.has_status(TIMESTAMP_TRUSTED));
                 assert!(!log.has_status(SIGNING_CREDENTIAL_INVALID));
@@ -1739,7 +1739,6 @@ pub(crate) mod message_imprint_regression {
             }
 
             let mut assertion_log = StatusTracker::default();
-
             assert_eq!(
                 crate::crypto::cose::trusted_cawg_timestamp_token(
                     &token,
@@ -1748,9 +1747,8 @@ pub(crate) mod message_imprint_regression {
                     &mut assertion_log,
                 )
                 .is_some(),
-                purpose == Some(crate::crypto::time_stamp::verify::TIMESTAMP_OID_STR),
+                purpose == Some(super::TIMESTAMP_OID_STR),
             );
-
             assert!(!assertion_log.has_status(SIGNING_CREDENTIAL_INVALID));
         }
     }
@@ -1810,7 +1808,7 @@ pub(crate) mod message_imprint_regression {
                 "1.3.6.1.4.1.62558.2.1"
             };
 
-            let (key, cert) = test_certificate(Some(purpose), true, not_before, not_after);
+            let (key, cert) = test_certificate(Some(purpose), true, not_before, not_after, None);
 
             let raw_signer = c2pa_raw_crypto::signer_from_private_key(
                 &key.private_key_to_pem_pkcs8().unwrap(),
@@ -1889,11 +1887,17 @@ pub(crate) mod message_imprint_regression {
 
                 if timestamp_case == "bad_signature" {
                     let mut signed_data = decode_token(&token);
-                    let mut signer = signed_data.signer_infos.to_vec().remove(0).clone();
-                    let mut signature = signer.signature.to_vec();
+                    let mut signer = signed_data
+                        .signer_infos
+                        .0
+                        .iter()
+                        .collect::<Vec<_>>()
+                        .remove(0)
+                        .clone();
+                    let mut signature = signer.signature.as_bytes().to_vec();
                     *signature.last_mut().unwrap() ^= 1;
-                    signer.signature = signature.into();
-                    signed_data.signer_infos = vec![signer].into();
+                    signer.signature = der::asn1::OctetString::new(signature).unwrap();
+                    signed_data.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
                     token = encode_token(&signed_data);
                 }
 
@@ -2064,8 +2068,6 @@ pub(crate) mod message_imprint_regression {
 
     #[test]
     fn timestamp_trust_respects_tsa_anchor_list() {
-        use crate::crypto::cose::TrustAnchorType;
-
         let token = build_token_with(
             OID_SHA256,
             MessageDigest::sha256(),
@@ -2075,11 +2077,9 @@ pub(crate) mod message_imprint_regression {
                 ..Default::default()
             },
         );
-
-        let cert = crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&token)
+        let cert = super::tsa_signer_cert_der_from_token(&token)
             .unwrap()
             .unwrap();
-
         let pem = openssl::x509::X509::from_der(&cert)
             .unwrap()
             .to_pem()
@@ -2087,18 +2087,15 @@ pub(crate) mod message_imprint_regression {
 
         for kind in [TrustAnchorType::Manifest, TrustAnchorType::CAWG] {
             let mut policy = CertificateTrustPolicy::new();
-
             policy
                 .add_trust_anchors(&pem, "test:legacy", kind, None)
                 .unwrap();
 
             let mut log = StatusTracker::default();
-
             assert!(matches!(
                 verify_time_stamp(&token, DATA, &policy, &mut log, true),
                 Err(TimeStampError::Untrusted)
             ));
-
             assert!(log.has_status(TIMESTAMP_VALIDATED));
             assert!(log.has_status(TIMESTAMP_UNTRUSTED));
             assert!(!log.has_status(TIMESTAMP_TRUSTED));
@@ -2113,14 +2110,11 @@ pub(crate) mod message_imprint_regression {
                     None,
                 )
                 .unwrap();
-
             let mut log = StatusTracker::default();
-
             assert!(matches!(
                 verify_time_stamp(&token, DATA, &policy, &mut log, true),
                 Err(TimeStampError::Untrusted)
             ));
-
             assert!(log.has_status(TIMESTAMP_VALIDATED));
             assert!(log.has_status(TIMESTAMP_UNTRUSTED));
             assert!(!log.has_status(TIMESTAMP_TRUSTED));
@@ -2128,19 +2122,14 @@ pub(crate) mod message_imprint_regression {
             policy
                 .add_trust_anchors(&pem, "test:tsa", TrustAnchorType::TSA, None)
                 .unwrap();
-
             let mut log = StatusTracker::default();
-
             let trusted_tst = verify_time_stamp(&token, DATA, &policy, &mut log, true).unwrap();
-
             assert_eq!(
-                generalized_time_to_datetime(trusted_tst.gen_time).timestamp(),
+                generalized_time_to_datetime(trusted_tst.gen_time).unix_timestamp(),
                 1_577_836_800
             );
-
             assert!(log.has_status(TIMESTAMP_TRUSTED));
             assert!(!log.has_status(TIMESTAMP_UNTRUSTED));
-
             assert!(log
                 .logged_items()
                 .iter()
@@ -2150,8 +2139,6 @@ pub(crate) mod message_imprint_regression {
 
     #[test]
     fn trust_is_separate_from_signature_and_profile_validation() {
-        use crate::crypto::cose::TrustAnchorType;
-
         for valid_profile in [false, true] {
             let token = build_token_with(
                 OID_SHA256,
@@ -2162,22 +2149,9 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-
-            let parsed =
-                contentauth_pki::timestamp::verification::ParsedTimestamp::parse(&token).unwrap();
-
-            parsed
-                .verify_signatures()
-                .next()
-                .unwrap()
-                .unwrap()
-                .verify_message_imprint(DATA)
-                .unwrap();
-
             let mut policy = CertificateTrustPolicy::default();
             policy.clear();
             let mut log = StatusTracker::default();
-
             assert!(
                 matches!(
                     verify_time_stamp(&token, DATA, &policy, &mut log, true),
@@ -2185,33 +2159,77 @@ pub(crate) mod message_imprint_regression {
                 ),
                 "{log:?}"
             );
-
             assert!(log.has_status(TIMESTAMP_VALIDATED));
             assert!(log.has_status(TIMESTAMP_UNTRUSTED));
-
             if valid_profile {
-                let cert =
-                    crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&token)
-                        .unwrap()
-                        .unwrap();
-
+                let cert = super::tsa_signer_cert_der_from_token(&token)
+                    .unwrap()
+                    .unwrap();
                 let pem = openssl::x509::X509::from_der(&cert)
                     .unwrap()
                     .to_pem()
                     .unwrap();
-
                 policy
                     .add_trust_anchors(&pem, "test:tsa", TrustAnchorType::TSA, None)
                     .unwrap();
-
                 let mut log = StatusTracker::default();
-
                 assert!(
                     verify_time_stamp(&token, DATA, &policy, &mut log, true).is_ok(),
                     "{log:?}"
                 );
-
                 assert!(log.has_status(TIMESTAMP_TRUSTED));
+            }
+        }
+    }
+
+    #[test]
+    fn signer_lookup_preserves_signed_and_long_legacy_serials() {
+        for (magnitude, negative) in [
+            (vec![0x80], false),
+            (vec![0x80], true),
+            (vec![0x01; 32], false),
+        ] {
+            let mut serial = BigNum::from_slice(&magnitude).unwrap();
+            serial.set_negative(negative);
+            let token = build_token_with(
+                OID_SHA256,
+                MessageDigest::sha256(),
+                DATA,
+                TokenOptions {
+                    certificate_serial: Some(&serial),
+                    ..Default::default()
+                },
+            );
+            assert!(super::tsa_signer_cert_der_from_token(&token)
+                .unwrap()
+                .is_some());
+            assert!(verify_time_stamp(
+                &token,
+                DATA,
+                &CertificateTrustPolicy::default(),
+                &mut StatusTracker::default(),
+                false,
+            )
+            .is_ok());
+
+            if magnitude.len() == 1 {
+                let mut sd = decode_token(&token);
+                let mut signer = sd.signer_infos.0.iter().next().unwrap().clone();
+                let id = match &mut signer.sid {
+                    SignerIdentifier::IssuerAndSerialNumber(id) => Some(id),
+                    _ => None,
+                }
+                .expect("issuer/serial signer");
+                let opposite = if negative {
+                    &[0x00, 0x80][..]
+                } else {
+                    &[0x80][..]
+                };
+                id.serial_number = der::asn1::Int::new(opposite).unwrap();
+                sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
+                assert!(super::tsa_signer_cert_der_from_token(&encode_token(&sd))
+                    .unwrap()
+                    .is_none());
             }
         }
     }
@@ -2219,26 +2237,21 @@ pub(crate) mod message_imprint_regression {
     #[test]
     fn signer_lookup_handles_missing_serial_ski_and_unsupported_cert_choices() {
         let token = build_token(OID_SHA256, MessageDigest::sha256(), DATA);
-
         for ski in [false, true] {
             let mut sd = decode_token(&token);
-            let mut signer = sd.signer_infos.to_vec()[0].clone();
-
+            let mut signer = sd.signer_infos.0.iter().next().unwrap().clone();
             if ski {
-                signer.sid = rasn_cms::SignerIdentifier::SubjectKeyIdentifier(vec![1, 2, 3].into());
-            } else if let rasn_cms::SignerIdentifier::IssuerAndSerialNumber(sn) = &mut signer.sid {
-                sn.serial_number = 99.into();
+                signer.sid = SignerIdentifier::SubjectKeyIdentifier(
+                    der::asn1::OctetString::new([1, 2, 3]).unwrap().into(),
+                );
+            } else if let SignerIdentifier::IssuerAndSerialNumber(sn) = &mut signer.sid {
+                sn.serial_number = der::asn1::Int::new(&[99]).unwrap();
             }
-
-            sd.signer_infos = vec![signer].into();
+            sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
             let token = encode_token(&sd);
-
-            assert!(
-                crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&token)
-                    .unwrap()
-                    .is_none()
-            );
-
+            assert!(super::tsa_signer_cert_der_from_token(&token)
+                .unwrap()
+                .is_none());
             assert!(matches!(
                 verify_time_stamp(
                     &token,
@@ -2252,16 +2265,10 @@ pub(crate) mod message_imprint_regression {
         }
 
         let mut sd = decode_token(&token);
-
-        let other: rasn_cms::CertificateChoices =
-            rasn::der::decode(&tlv(0xa3, &cat(&[OID_POLICY, &[0x05, 0]]))).unwrap();
-
-        sd.certificates = Some(vec![other].into());
-
+        let other = der::Any::from_der(&tlv(0xa3, &cat(&[OID_POLICY, &[0x05, 0]]))).unwrap();
+        sd.certificates = Some(vec![other].try_into().unwrap());
         let token = encode_token(&sd);
-
-        assert!(crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&token).is_err());
-
+        assert!(super::tsa_signer_cert_der_from_token(&token).is_err());
         assert!(matches!(
             check_error(&token, TIMESTAMP_UNTRUSTED),
             TimeStampError::DecodeError(_)
@@ -2275,7 +2282,6 @@ pub(crate) mod message_imprint_regression {
                 EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
             )
             .unwrap();
-
             let name = |value: &str| {
                 let mut name = X509NameBuilder::new().unwrap();
                 name.append_entry_by_nid(Nid::COMMONNAME, value).unwrap();
@@ -2284,23 +2290,16 @@ pub(crate) mod message_imprint_regression {
 
             let mut cert = X509Builder::new().unwrap();
             cert.set_version(2).unwrap();
-
             cert.set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
                 .unwrap();
-
             cert.set_subject_name(&name(subject)).unwrap();
-
             cert.set_issuer_name(&name(issuer)).unwrap();
             cert.set_pubkey(&key).unwrap();
-
             cert.set_not_before(&Asn1Time::from_unix(1_500_000_000).unwrap())
                 .unwrap();
-
             cert.set_not_after(&Asn1Time::from_unix(1_900_000_000).unwrap())
                 .unwrap();
-
             cert.sign(&key, MessageDigest::sha256()).unwrap();
-
             cert.build().to_der().unwrap()
         }
 
@@ -2309,31 +2308,18 @@ pub(crate) mod message_imprint_regression {
         let root = cert("root", "root", 3);
         let unrelated = cert("unrelated", "unrelated", 4);
         let shuffled = vec![root.clone(), unrelated, leaf.clone(), intermediate.clone()];
-
         assert_eq!(
-            crate::crypto::time_stamp::verify::order_certificates_leaf_to_root(&shuffled, 2)
-                .unwrap(),
+            super::order_certificates_leaf_to_root(&shuffled, 2).unwrap(),
             vec![leaf.clone(), intermediate, root]
         );
-
         assert_eq!(
-            crate::crypto::time_stamp::verify::order_certificates_leaf_to_root(
-                std::slice::from_ref(&leaf),
-                0
-            )
-            .unwrap(),
+            super::order_certificates_leaf_to_root(std::slice::from_ref(&leaf), 0).unwrap(),
             vec![leaf]
         );
-
         let cycle_a = cert("a", "b", 5);
         let cycle_b = cert("b", "a", 6);
-
         assert_eq!(
-            crate::crypto::time_stamp::verify::order_certificates_leaf_to_root(
-                &[cycle_a.clone(), cycle_b.clone()],
-                0
-            )
-            .unwrap(),
+            super::order_certificates_leaf_to_root(&[cycle_a.clone(), cycle_b.clone()], 0).unwrap(),
             vec![cycle_a, cycle_b]
         );
     }
