@@ -1130,6 +1130,12 @@ impl Reader {
                 let ingredients = std::mem::take(&mut manifest.ingredients);
                 for mut ingredient in ingredients {
                     ingredient.set_store_resolver(Arc::clone(&self.store));
+                    add_reader_validation(
+                        &mut ingredient,
+                        self.validation_results.as_ref(),
+                        Some(label),
+                        &self.store,
+                    );
                     builder.add_ingredient(ingredient);
                 }
                 for assertion in manifest.assertions.iter() {
@@ -1183,19 +1189,32 @@ impl Reader {
         // populate manifest_data on demand for ingredients with an active manifest
         ingredient.set_store_resolver(Arc::clone(&self.store));
 
-        if let (Some(current), Some(manifest_label)) = (
+        add_reader_validation(
+            &mut ingredient,
             self.validation_results.as_ref(),
-            self.active_manifest.as_ref(),
-        ) {
-            let assertion_uri = ingredient
-                .label()
-                .map(|label| crate::jumbf::labels::to_assertion_uri(manifest_label, label));
-            if let Some(uri) = assertion_uri {
-                ingredient.add_current_validation(current, &self.store, &uri);
-            }
-        }
+            self.active_manifest.as_deref(),
+            &self.store,
+        );
 
         Ok(ingredient)
+    }
+}
+
+/// Adds findings from the Reader's validation about `ingredient` that its stored validation
+/// results lack. `manifest_label` is the label of the manifest holding the ingredient assertion.
+fn add_reader_validation(
+    ingredient: &mut Ingredient,
+    current: Option<&ValidationResults>,
+    manifest_label: Option<&str>,
+    store: &Store,
+) {
+    if let (Some(current), Some(manifest_label)) = (current, manifest_label) {
+        let assertion_uri = ingredient
+            .label()
+            .map(|label| crate::jumbf::labels::to_assertion_uri(manifest_label, label));
+        if let Some(uri) = assertion_uri {
+            ingredient.add_current_validation(current, store, &uri);
+        }
     }
 }
 
