@@ -246,9 +246,7 @@ mod tests {
         },
         Certificate,
     };
-    use x509_parser::{
-        extensions::ParsedExtension, num_bigint::BigInt, pem::Pem, prelude::FromDer,
-    };
+    use x509_parser::{extensions::ParsedExtension, pem::Pem, prelude::FromDer};
 
     use super::check_end_entity_certificate_profile_with_sdk_policy as check_end_entity_certificate_profile;
     use crate::{

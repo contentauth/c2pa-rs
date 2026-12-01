@@ -18,8 +18,13 @@ use contentauth_pki::x509::{
     profile::{CertificateProfileError, ProfilePolicy},
     ParsedCertificate,
 };
-use rasn::types;
-use rasn_pkix::Certificate;
+use x509_cert::{
+    der::{
+        asn1::{ObjectIdentifier, OctetString},
+        Decode as DerDecode, Encode as DerEncode,
+    },
+    Certificate,
+};
 use x509_parser::prelude::*;
 
 fn certificates() -> Vec<Vec<u8>> {
@@ -50,12 +55,15 @@ fn signing_time(der: &[u8]) -> i64 {
 }
 
 fn with_ekus(der: &[u8], purposes: &[&[u32]]) -> Vec<u8> {
-    let mut certificate: Certificate = rasn::der::decode(der).unwrap();
-    let eku_oid = types::ObjectIdentifier::new(vec![2, 5, 29, 37]).unwrap();
+    let mut certificate: Certificate = DerDecode::from_der(der).unwrap();
+    let eku_oid = ObjectIdentifier::new("2.5.29.37").unwrap();
 
     let purposes: Vec<_> = purposes
         .iter()
-        .map(|oid| types::ObjectIdentifier::new(oid.to_vec()).unwrap())
+        .map(|oid| {
+            ObjectIdentifier::new(&oid.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
+                .unwrap()
+        })
         .collect();
 
     certificate
@@ -66,9 +74,9 @@ fn with_ekus(der: &[u8], purposes: &[&[u32]]) -> Vec<u8> {
         .iter_mut()
         .find(|extension| extension.extn_id == eku_oid)
         .unwrap()
-        .extn_value = rasn::der::encode(&purposes).unwrap().into();
+        .extn_value = OctetString::new(DerEncode::to_der(&purposes).unwrap()).unwrap();
 
-    rasn::der::encode(&certificate).unwrap()
+    DerEncode::to_der(&certificate).unwrap()
 }
 
 #[test]

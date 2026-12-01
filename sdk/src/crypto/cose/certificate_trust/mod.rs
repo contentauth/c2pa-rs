@@ -73,22 +73,34 @@ impl From<ChainError> for CertificateTrustError {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use c2pa_raw_crypto::SigningAlg;
-    use rasn::types;
-    use rasn_pkix::Certificate;
+    use x509_cert::{
+        der::{
+            asn1::{ObjectIdentifier, OctetString},
+            Decode as DerDecode, Encode as DerEncode,
+        },
+        Certificate,
+    };
 
     use super::*;
     use crate::{
         crypto::cert_chain_pem_to_der, utils::test_signer::cert_chain_and_private_key_for_alg,
     };
 
-    fn oid(value: &[u32]) -> types::ObjectIdentifier {
-        types::ObjectIdentifier::new(value.to_vec()).unwrap()
+    fn oid(value: &[u32]) -> ObjectIdentifier {
+        ObjectIdentifier::new(
+            &value
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("."),
+        )
+        .unwrap()
     }
 
     fn certificate() -> Certificate {
         let (pem, _) = cert_chain_and_private_key_for_alg(SigningAlg::Ed25519);
 
-        rasn::der::decode(&cert_chain_pem_to_der(pem).unwrap()[0]).unwrap()
+        DerDecode::from_der(&cert_chain_pem_to_der(pem).unwrap()[0]).unwrap()
     }
 
     #[test]
@@ -116,7 +128,9 @@ mod tests {
                     .iter_mut()
                     .find(|ext| ext.extn_id == oid(&[2, 5, 29, 37]))
                     .unwrap()
-                    .extn_value = rasn::der::encode(&vec![oid(&[1, 2, 3, 4])]).unwrap().into();
+                    .extn_value =
+                    OctetString::new(DerEncode::to_der(&vec![oid(&[1, 2, 3, 4])]).unwrap())
+                        .unwrap();
             }
 
             assert_eq!(
@@ -124,7 +138,7 @@ mod tests {
                     &policy,
                     None,
                     &[],
-                    &rasn::der::encode(&cert).unwrap(),
+                    &DerEncode::to_der(&cert).unwrap(),
                     None
                 ),
                 Err(CertificateTrustError::InvalidEku)
