@@ -205,19 +205,22 @@ this crate and do not depend on the SDK fixture directory.
 
 The current-main refresh preserves the upstream RustCrypto CMS migration and
 `time::OffsetDateTime` date APIs; it does not restore `rasn`, `chrono`, or the
-removed temporary Chrono advisory acceptance. Timestamp acquisition and SDK
-verification share the upstream-compatible opaque-certificate CMS models through
-the provisional bridge, preserving pre-1970 certificate dates, signed serials,
-and exact signature-input bytes without adding a parallel production codec.
+removed temporary Chrono advisory acceptance. Timestamp acquisition and extracted
+verification share the upstream-compatible opaque-certificate CMS models,
+preserving pre-1970 certificate dates, signed serials, and exact signature-input
+bytes without adding a parallel production codec. Certificate decoding uses the
+same `x509-parser` representation as the upstream verifier; verification facts
+expose `time::OffsetDateTime`, not Chrono dates.
 
 `asn1` and `timestamp::response` are private. Timestamp response interpretation
 lives alongside acquisition, rather than in the shared ASN.1 codec layer.
-The opt-in `sdk-compat` bridge now exposes only the legacy timestamp facts and
-request structures still needed by deferred SDK profile/trust/OCSP consumers
-and acquisition adapters. `verified_timestamp_info` adapts a `VerifiedTimestamp`
-to the existing SDK `TstInfo` contract; it does not validate trust. CMS signer/data
-types, response wrappers, and token/response codecs are no longer exported.
-The bridge is provisional, not a supported codec API. Legacy CMS decoding is
+The opt-in `sdk-compat` bridge exposes legacy timestamp facts, request structures,
+and issuer-name/DER helpers still needed by deferred SDK profile/trust/OCSP
+consumers and acquisition adapters. It retains the foundation's opaque-certificate
+CMS models for SDK acceptance-regression fixtures, not as a supported codec API.
+Response wrappers and legacy token/response codecs are no longer exported.
+`verified_timestamp_info` adapts a `VerifiedTimestamp` to the existing SDK
+`TstInfo` contract; it does not validate trust. Legacy CMS decoding is
 compiled only for codec tests. Original MPL-2.0 source notices are retained
 in the codec files; surrounding code uses the repository's MIT/Apache licensing.
 Unsupported legacy attribute-certificate and revocation choices remain explicit

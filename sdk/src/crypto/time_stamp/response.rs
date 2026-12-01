@@ -13,28 +13,27 @@
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use rasn::prelude::*;
+    use der::{asn1::Any, Decode, Encode};
 
     #[allow(clippy::unwrap_used)]
     pub(crate) fn response_der(status: u8, token: Option<&[u8]>) -> Vec<u8> {
-        #[derive(AsnType, Encode)]
+        #[derive(der::Sequence)]
         struct Status {
-            status: rasn::types::Integer,
+            status: u8,
         }
 
-        #[derive(AsnType, Encode)]
+        #[derive(der::Sequence)]
         struct Response {
             status: Status,
             token: Option<Any>,
         }
 
-        rasn::der::encode(&Response {
-            status: Status {
-                status: status.into(),
-            },
+        Response {
+            status: Status { status },
 
-            token: token.map(|token| Any::new(token.to_vec())),
-        })
+            token: token.map(|token| Any::from_der(token).unwrap()),
+        }
+        .to_der()
         .unwrap()
     }
 }

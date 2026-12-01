@@ -38,7 +38,6 @@ use time::OffsetDateTime;
 /// - The tag value is invalid for DER encoding.
 /// - The content length exceeds the maximum supported by DER encoding.
 /// - The header cannot be encoded.
-#[cfg(any(test, feature = "sdk-compat"))]
 pub fn reconstruct_der_bytes(tag: u8, content: &[u8]) -> Result<Vec<u8>, der::Error> {
     // Use the der crate's Header which handles both short-form and long-form length encoding.
     let der_tag = der::Tag::from_der(&[tag])?;

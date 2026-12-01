@@ -17,21 +17,21 @@ rust_native_crypto = ["c2pa_raw_crypto/rust_native_crypto"]
 sdk-compat = []
 
 [dependencies]
-asn1-rs = "0.7.2"
 bcder = "0.7.6"
 bytes = "1.11.1"
 c2pa_raw_crypto = { version = "0.3.0", default-features = false }
-chrono = { version = "0.4.44", default-features = false, features = ["std"] }
+cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
 contentauth-sans-io-core = "0.2.0"
-der = { version = "0.8.1", features = ["alloc", "std", "oid"] }
+der = { version = "0.8.3", features = ["alloc", "std", "oid", "derive"] }
 http = "1.4.1"
-rasn = "0.28.13"
-rasn-cms = "0.28.13"
-rasn-pkix = "0.28.13"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
+spki = "0.8.1"
 thiserror = "2.0.18"
+time = { version = "0.3.55", features = ["macros"] }
+x509-parser = "0.18.1"
 
 [dev-dependencies]
 hex = "0.4.3"
 pem = "4.0.0"
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
