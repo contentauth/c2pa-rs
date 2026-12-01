@@ -133,7 +133,7 @@ der = { version = "0.8.3", features = ["alloc", "std", "oid", "derive"] }
 extfmt = "0.2.0"
 getrandom = { version = "0.3.4", default-features = false, features = ["std"] }
 glob = { version = "0.3.3", optional = true }
-ed25519-dalek = { version = "2.2.0", features = [
+ed25519-dalek = { version = "3.0.0", features = [
     "alloc",
     "digest",
     "pem",
@@ -154,7 +154,7 @@ nom = "7.1.3"
 non-empty-string = { version = "0.2.6", features = ["serde"] }
 nonempty-collections = { version = "1.3.0", features = ["serde"] }
 pem = "4.0.0"
-pkcs8 = "0.10.2"
+pkcs8 = "0.11.0"
 png_pong = "0.10.0"
 quick-xml = "0.41.0"
 rand = "0.10.2"
@@ -253,12 +253,6 @@ c2pa_macros = { path = "../macros" }
 mockall = "0.15.0"
 jsonschema = { version = "0.49.4", default-features = false }
 
-# `ed25519-dalek`'s `SigningKey::generate` requires an `rand_core` 0.6 RNG,
-# which is older than the `rand`/`rand_core` version used elsewhere in this
-# crate. The `getrandom` feature is required for `rand_core_06::OsRng`.
-rand_core_06 = { package = "rand_core", version = "0.6.4", features = [
-    "getrandom",
-] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "0.3.72"
