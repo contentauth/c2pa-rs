@@ -17,6 +17,9 @@ endif
 
 TARGET_DIR ?= ../target
 
+# Newer nightlies hit an async-drop query cycle in rasn. Keep the CI pins in sync.
+EMSCRIPTEN_TOOLCHAIN ?= nightly-2026-10-30
+
 CARGO_BUILD_FLAGS_EMSCRIPTEN = --release -p c2pa-c-ffi --no-default-features --features "rust_native_crypto,file_io"
 CARGO_BUILD_FLAGS = --release -p c2pa-c-ffi --no-default-features --features "rust_native_crypto, add_thumbnails, http, file_io"
 
@@ -24,8 +27,9 @@ IPHONEOS_DEPLOYMENT_TARGET ?= 15.0
 
 # Workaround for cross installation issue with static-mut-refs warning
 # See: https://github.com/cross-rs/cross/issues/1561
-# This clears RUSTFLAGS to prevent -D warnings from failing the cross installation
-CROSS_INSTALL_RUSTFLAGS = RUSTFLAGS=""
+# This clears RUSTFLAGS and relaxes CARGO_BUILD_WARNINGS to prevent denied
+# warnings from failing the cross installation
+CROSS_INSTALL_RUSTFLAGS = RUSTFLAGS="" CARGO_BUILD_WARNINGS=warn
 
 # Android 16KB page size alignment requirement
 ANDROID_LINKER_FLAGS = -C link-arg=-Wl,-z,max-page-size=16384
@@ -201,11 +205,13 @@ release-android-x86_64:
 	@$(call make_zip,$(TARGET_DIR)/x86_64-linux-android/release,x86_64-linux-android)
 
 release-emscripten:
-	rustup target add --toolchain nightly wasm32-unknown-emscripten
+	rustup toolchain install $(EMSCRIPTEN_TOOLCHAIN) --profile minimal --component rust-src --target wasm32-unknown-emscripten
+	# Prebuild side-module support so cache INFO output is not a linker warning.
+	embuilder --pic build crtbegin-mt libclang_rt.builtins-mt
 	EMCC_CFLAGS="-fwasm-exceptions -pthread" \
 	RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals" \
 	C2PA_HEADER_DIR="$(abspath $(TARGET_DIR)/wasm32-unknown-emscripten/release)" \
-		cargo +nightly build -Z build-std=std,panic_abort --target=wasm32-unknown-emscripten $(CARGO_BUILD_FLAGS_EMSCRIPTEN)
+		cargo +$(EMSCRIPTEN_TOOLCHAIN) build -Z build-std=std,panic_abort --target=wasm32-unknown-emscripten $(CARGO_BUILD_FLAGS_EMSCRIPTEN)
 	@$(call make_zip_emscripten,$(TARGET_DIR)/wasm32-unknown-emscripten/release,wasm32-unknown-emscripten)
 
 # make release
