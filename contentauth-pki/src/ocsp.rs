@@ -135,7 +135,7 @@ pub fn request_der(subject_der: &[u8], issuer_der: &[u8]) -> Result<Vec<u8>, Req
             hash_by_oid(&algorithm, &inputs.issuer_key).ok_or(RequestError::Encoding)?,
         )
         .map_err(|_| RequestError::Encoding)?,
-        serial_number: inputs.serial,
+        serial_number: Int::new(&inputs.serial).map_err(|_| RequestError::MalformedSubject)?,
         hash_algorithm: spki::AlgorithmIdentifierOwned {
             oid: algorithm,
             parameters: Some(Any::null()),
@@ -159,7 +159,7 @@ pub fn request_der(subject_der: &[u8], issuer_der: &[u8]) -> Result<Vec<u8>, Req
 }
 
 struct CertificateIdInputs {
-    serial: Int,
+    serial: Vec<u8>,
     issuer_name: Vec<u8>,
     issuer_key: Vec<u8>,
 }
@@ -181,7 +181,7 @@ impl CertificateIdInputs {
         }
 
         Ok(Self {
-            serial: Int::new(subject.raw_serial()).map_err(|_| RequestError::MalformedSubject)?,
+            serial: subject.raw_serial().to_vec(),
             issuer_name: crate::asn1::canonical_name_der(issuer.subject().as_raw())
                 .map_err(|_| RequestError::Encoding)?,
             issuer_key: issuer.public_key().subject_public_key.data.to_vec(),
