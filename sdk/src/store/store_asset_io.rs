@@ -32,12 +32,14 @@ use crate::{
         asset_io_error, binding_from_claim, default_binding, AssetBinding, BindingHasher,
         BuiltAssertion, PlannedAsset, ProgressSink,
     },
-    asset_handlers::asset_io_adapter::MANIFEST_PLACEHOLDER,
+    asset_handlers::asset_io_adapter::{read_c2pa_from_structure, MANIFEST_PLACEHOLDER},
     asset_io::{ReadSeek, ReadWriteSeek},
     claim::{ClaimAssetData, RemoteManifest},
     context::{Context, ProgressPhase},
     dynamic_assertion::{AsyncDynamicAssertion, DynamicAssertion, PartialClaim},
     error::{Error, Result},
+    log_item,
+    status_tracker::StatusTracker,
     store::Store,
     utils::xmp_inmemory_utils::{add_provenance, extract_provenance, remove_provenance, MIN_XMP},
     AsyncSigner, Signer,
@@ -95,6 +97,75 @@ pub(super) fn open_structure(
 ) -> Result<Structure> {
     input.rewind()?;
     handler.parse(&mut &mut *input).map_err(asset_io_error)
+}
+
+impl Store {
+    #[async_generic(async_signature(
+        format: &str,
+        stream: &mut dyn ReadSeek,
+        structure: &Structure,
+        validation_log: &mut StatusTracker,
+        context: &Context,
+    ))]
+    pub(super) fn from_stream_asset_io(
+        format: &str,
+        stream: &mut dyn ReadSeek,
+        structure: &Structure,
+        validation_log: &mut StatusTracker,
+        context: &Context,
+    ) -> Result<Self> {
+        let loaded = match read_c2pa_from_structure(structure, stream) {
+            Ok(manifest) => Ok((manifest, None)),
+            Err(Error::JumbfNotFound) => {
+                let mut input = &mut *stream;
+                let remote = structure
+                    .xmp(&mut input)
+                    .map_err(asset_io_error)
+                    .map(|xmp| {
+                        xmp.and_then(|xmp| extract_provenance(&String::from_utf8_lossy(&xmp)))
+                    });
+                match remote {
+                    Ok(Some(url)) => {
+                        let manifest = if _sync {
+                            Self::handle_remote_manifest(&url, context)
+                        } else {
+                            Self::handle_remote_manifest_async(&url, context).await
+                        };
+                        manifest.map(|manifest| (manifest, Some(url)))
+                    }
+                    Ok(None) => Err(Error::JumbfNotFound),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let (manifest, remote_url) = loaded.inspect_err(|error| {
+            log_item!("asset", "error loading file", "load_from_asset")
+                .failure_no_throw(validation_log, error);
+        })?;
+        stream.rewind()?;
+        let mut asset = ClaimAssetData::ParsedStream(stream, format, structure);
+        let mut store = if _sync {
+            Self::from_manifest_data_and_asset(
+                &manifest,
+                &mut asset,
+                validation_log,
+                context,
+                remote_url.is_none(),
+            )
+        } else {
+            Self::from_manifest_data_and_asset_async(
+                &manifest,
+                &mut asset,
+                validation_log,
+                context,
+                remote_url.is_none(),
+            )
+            .await
+        }?;
+        store.remote_url = remote_url;
+        Ok(store)
+    }
 }
 
 /// The plan for writing `structure` with `updates`. A value the container cannot
@@ -606,7 +677,10 @@ impl Store {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+    use std::{
+        io::{self, Cursor, Read, Seek, SeekFrom, Write},
+        sync::Arc,
+    };
 
     use super::open_structure;
     use crate::{
@@ -2347,6 +2421,193 @@ mod tests {
     /// A JPEG container served under a format only a context registers.
     #[derive(Debug)]
     struct DirectOnlyJpeg(std::sync::Arc<dyn ::asset_io::container_api::ContainerHandler>);
+
+    #[derive(Debug)]
+    struct CountingContainer {
+        handler: Arc<dyn ::asset_io::container_api::ContainerHandler>,
+        parses: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ::asset_io::container_api::ContainerHandler for CountingContainer {
+        fn id(&self) -> &'static str {
+            self.handler.id()
+        }
+
+        fn formats(&self) -> &[::asset_io::container_api::FormatSpec] {
+            self.handler.formats()
+        }
+
+        fn parse_async(
+            self: Arc<Self>,
+            io: ::asset_io::container_api::Io,
+        ) -> ::asset_io::container_api::BoxFuture<'static, ::asset_io::Result<::asset_io::Structure>>
+        {
+            self.parses
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Arc::clone(&self.handler).parse_async(io)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn direct_asset_io_reads_and_verifies_with_one_parse() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bmff = bmff_fixture_with_mdats(&[4096]);
+        for (format, source) in FIXTURES.into_iter().chain([("video/mp4", bmff.as_slice())]) {
+            for (prefer_box_hash, merkle) in [(false, false), (true, false), (false, true)] {
+                if merkle && format != "video/mp4" {
+                    continue;
+                }
+                let mut context = test_context()
+                    .with_signer(test_signer(SigningAlg::Ed25519))
+                    .with_settings(format!(
+                        r#"{{"builder":{{"prefer_box_hash":{prefer_box_hash}}},"verify":{{"verify_after_sign":false}}}}"#
+                    ))
+                    .unwrap();
+                if merkle {
+                    context = context
+                        .with_settings(r#"{"core":{"merkle_tree_chunk_size_in_kb":1}}"#)
+                        .unwrap();
+                }
+                let mut store = unsigned_store(&context);
+                if merkle {
+                    store = Store::from_context(&context);
+                    store
+                        .commit_claim(crate::utils::test::create_test_claim().unwrap())
+                        .unwrap();
+                }
+                let mut output = Cursor::new(Vec::new());
+                store
+                    .save_to_stream_asset_io(
+                        format,
+                        &mut Cursor::new(source),
+                        &mut output,
+                        &context,
+                    )
+                    .unwrap();
+
+                let handler = ::asset_io::HandlerRegistry::builtin()
+                    .handler(format)
+                    .unwrap()
+                    .clone();
+                let parses = Arc::new(AtomicUsize::new(0));
+                let read_context = || {
+                    test_context()
+                        .with_settings(r#"{"verify":{"verify_after_reading":true}}"#)
+                        .unwrap()
+                        .with_io_handler(CountingContainer {
+                            handler: Arc::clone(&handler),
+                            parses: Arc::clone(&parses),
+                        })
+                };
+                let reader = Reader::from_context(read_context())
+                    .with_stream(format, Cursor::new(output.get_ref()))
+                    .unwrap();
+                assert_ne!(
+                    reader.validation_state(),
+                    ValidationState::Invalid,
+                    "{format}, box hash: {prefer_box_hash}, merkle: {merkle}: {:?}",
+                    reader.validation_status()
+                );
+                assert_eq!(parses.swap(0, Ordering::SeqCst), 1, "{format}");
+
+                let reader = Reader::from_context(read_context())
+                    .with_stream_async(format, Cursor::new(output.get_ref()))
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    reader.validation_state(),
+                    ValidationState::Invalid,
+                    "{format}: {:?}",
+                    reader.validation_status()
+                );
+                assert_eq!(parses.load(Ordering::SeqCst), 1, "{format}");
+
+                if format == "image/tiff" {
+                    parses.store(0, Ordering::SeqCst);
+                    let reader = Reader::from_context(read_context())
+                        .with_stream("arw", Cursor::new(output.get_ref()))
+                        .unwrap();
+                    assert_ne!(
+                        reader.validation_state(),
+                        ValidationState::Invalid,
+                        "{:?}",
+                        reader.validation_status()
+                    );
+                    assert_eq!(parses.load(Ordering::SeqCst), 1, "read-only TIFF");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_remote_reference_uses_one_parse() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const URL: &str = "https://example.com/manifest.c2pa";
+        let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
+        let bmff = bmff_fixture();
+        for (format, source) in FIXTURES.into_iter().chain([("video/mp4", bmff.as_slice())]) {
+            let mut store = unsigned_store(&context);
+            store
+                .provenance_claim_mut()
+                .unwrap()
+                .set_remote_manifest(URL)
+                .unwrap();
+            let mut output = Cursor::new(Vec::new());
+            store
+                .save_to_stream_asset_io(format, &mut Cursor::new(source), &mut output, &context)
+                .unwrap();
+            let parses = Arc::new(AtomicUsize::new(0));
+            let context = test_context()
+                .with_settings(r#"{"verify":{"remote_manifest_fetch":false}}"#)
+                .unwrap()
+                .with_io_handler(CountingContainer {
+                    handler: ::asset_io::HandlerRegistry::builtin()
+                        .handler(format)
+                        .unwrap()
+                        .clone(),
+                    parses: Arc::clone(&parses),
+                });
+            let error = Reader::from_context(context)
+                .with_stream(format, output)
+                .expect_err("remote fetch is disabled");
+            assert!(matches!(error, Error::RemoteManifestUrl(ref url) if url == URL));
+            assert_eq!(parses.load(Ordering::SeqCst), 1, "{format}");
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_rejects_tampered_asset_without_reparsing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
+        let mut store = unsigned_store(&context);
+        let mut output = Cursor::new(Vec::new());
+        store
+            .save_to_stream_asset_io(
+                "video/mp4",
+                &mut Cursor::new(bmff_fixture()),
+                &mut output,
+                &context,
+            )
+            .unwrap();
+        *output.get_mut().last_mut().unwrap() ^= 1;
+        let parses = Arc::new(AtomicUsize::new(0));
+        let context = test_context().with_io_handler(CountingContainer {
+            handler: ::asset_io::HandlerRegistry::builtin()
+                .handler("video/mp4")
+                .unwrap()
+                .clone(),
+            parses: Arc::clone(&parses),
+        });
+        let reader = Reader::from_context(context)
+            .with_stream("video/mp4", output)
+            .unwrap();
+        assert_eq!(reader.validation_state(), ValidationState::Invalid);
+        assert_eq!(parses.load(Ordering::SeqCst), 1);
+    }
 
     impl ::asset_io::container_api::ContainerHandler for DirectOnlyJpeg {
         fn id(&self) -> &'static str {

@@ -342,8 +342,24 @@ impl BoxHash {
         if self.boxes.is_empty() {
             return Err(Error::HashMismatch("No box hash found".to_string()));
         }
+        let source_bms = bhp.get_box_map(reader)?;
+        self.verify_box_map_with_progress(reader, alg, source_bms, progress)
+    }
 
-        let mut source_bms = bhp.get_box_map(reader)?;
+    pub(crate) fn verify_box_map_with_progress<F>(
+        &self,
+        reader: &mut dyn ReadSeek,
+        alg: Option<&str>,
+        mut source_bms: Vec<AssetBoxMap>,
+        progress: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(u32, u32) -> Result<()>,
+    {
+        if self.boxes.is_empty() {
+            return Err(Error::HashMismatch("No box hash found".to_string()));
+        }
+
         // Writers may synthesize a reservation for an embedded store. A
         // sidecar binding describes only real boxes, so that reservation is
         // not an unconsumed source box.

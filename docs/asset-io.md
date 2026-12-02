@@ -96,6 +96,20 @@ is synchronous; async signers use `save_to_stream_async`.
 
 For callback behavior, see [Progress and cancellation API](progress_callbacks.md#typical-phase-sequences).
 
+## Direct read
+
+With `unstable_asset_io`, `Reader::with_stream` and the underlying
+`Store::from_stream` parse an asset-io container once. The same `Structure`
+supplies the embedded JUMBF, manifest location, BoxHash map, and BMFF exclusion
+selectors and Merkle proof boxes used during store verification. If no embedded
+manifest is present, the remote reference is read from that structure's XMP.
+Existing manifest and signature validation still runs.
+
+This is a single container parse, not a forward-only read: building the structure,
+reading metadata, and hashing asset ranges may seek. Timed-media sample tables
+still use `BmffSampleReader`, as described below. Formats served only by legacy
+handlers retain their existing read path.
+
 ## BMFF hashing and verification
 
 `BmffHash` (`sdk/src/assertions/bmff_hash/`) keeps its hashing, Merkle and

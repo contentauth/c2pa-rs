@@ -278,6 +278,15 @@ pub trait AssetIO: Sync + Send {
         None
     }
 
+    /// Returns the asset-io container for a direct read, including read-only formats.
+    #[cfg(feature = "unstable_asset_io")]
+    fn container_handler_for_read(
+        &self,
+        asset_type: &str,
+    ) -> Option<Arc<dyn ::asset_io::container_api::ContainerHandler>> {
+        self.container_handler(asset_type)
+    }
+
     // -- File-based operations --
 
     /// Reads the C2PA manifest store from the file at `asset_path`.
@@ -892,6 +901,14 @@ impl HandlerRegistry {
         format: &str,
     ) -> Option<Arc<dyn ::asset_io::container_api::ContainerHandler>> {
         self.handler(format)?.container_handler(format)
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    pub(crate) fn container_handler_for_read(
+        &self,
+        format: &str,
+    ) -> Option<Arc<dyn ::asset_io::container_api::ContainerHandler>> {
+        self.handler(format)?.container_handler_for_read(format)
     }
 
     /// Looks up the full [`AssetIO`] handler for the file extension of `asset_path`, if any.

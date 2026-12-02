@@ -1383,6 +1383,39 @@ impl BmffHash {
     where
         F: FnMut(u32, u32) -> crate::error::Result<()>,
     {
+        self.verify_stream_hash_impl(
+            reader,
+            alg,
+            progress,
+            #[cfg(feature = "unstable_asset_io")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    pub(crate) fn verify_structure_hash_with_progress<F>(
+        &self,
+        reader: &mut dyn ReadSeek,
+        structure: &::asset_io::Structure,
+        alg: Option<&str>,
+        progress: &mut F,
+    ) -> crate::error::Result<()>
+    where
+        F: FnMut(u32, u32) -> crate::error::Result<()>,
+    {
+        self.verify_stream_hash_impl(reader, alg, progress, Some(structure))
+    }
+
+    fn verify_stream_hash_impl<F>(
+        &self,
+        reader: &mut dyn ReadSeek,
+        alg: Option<&str>,
+        progress: &mut F,
+        #[cfg(feature = "unstable_asset_io")] structure: Option<&::asset_io::Structure>,
+    ) -> crate::error::Result<()>
+    where
+        F: FnMut(u32, u32) -> crate::error::Result<()>,
+    {
         self.verify_self()?;
 
         // start the verification
@@ -1397,6 +1430,17 @@ impl BmffHash {
         };
 
         // convert BMFF exclusion map to flat exclusion list
+        #[cfg(feature = "unstable_asset_io")]
+        let exclusions = match structure {
+            Some(structure) => parser::exclusions_from_structure(
+                structure,
+                reader,
+                &self.exclusions,
+                self.bmff_version > 1,
+            )?,
+            None => parser::exclusions(reader, &self.exclusions, self.bmff_version > 1)?,
+        };
+        #[cfg(not(feature = "unstable_asset_io"))]
         let exclusions = parser::exclusions(reader, &self.exclusions, self.bmff_version > 1)?;
 
         let mut step = 0u32;
@@ -1421,6 +1465,12 @@ impl BmffHash {
         // merkle hashed BMFF
         if let Some(mm_vec) = self.merkle() {
             // get merkle boxes from asset
+            #[cfg(feature = "unstable_asset_io")]
+            let c2pa_boxes = match structure {
+                Some(structure) => parser::layout_from_structure(structure, reader)?,
+                None => parser::layout(reader)?,
+            };
+            #[cfg(not(feature = "unstable_asset_io"))]
             let c2pa_boxes = parser::layout(reader)?;
             let bmff_merkle = &c2pa_boxes.bmff_merkle;
             let bmff_merkle_box_infos = &c2pa_boxes.bmff_merkle_box_infos;

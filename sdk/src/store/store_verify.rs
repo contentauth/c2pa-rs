@@ -475,6 +475,12 @@ impl Store {
                     reader.rewind()?;
                     positions
                 }
+                #[cfg(feature = "unstable_asset_io")]
+                ClaimAssetData::ParsedStream(reader, _, structure) => {
+                    crate::asset_handlers::asset_io_adapter::object_locations_from_structure(
+                        structure, *reader,
+                    )
+                }
                 ClaimAssetData::StreamFragment(reader, _read1, typ) => {
                     let format = typ.to_owned();
                     io.object_locations(&format, reader)

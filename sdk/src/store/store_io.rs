@@ -1143,7 +1143,7 @@ impl Store {
 
     /// Handles remote manifests when file_io/fetch_remote_manifests feature is enabled
     #[async_generic]
-    fn handle_remote_manifest(ext_ref: &str, _context: &Context) -> Result<Vec<u8>> {
+    pub(super) fn handle_remote_manifest(ext_ref: &str, _context: &Context) -> Result<Vec<u8>> {
         // verify provenance path is remote url
         if Store::is_valid_remote_url(ext_ref) {
             #[cfg(feature = "fetch_remote_manifests")]
@@ -1237,6 +1237,33 @@ impl Store {
         validation_log: &mut StatusTracker,
         context: &Context,
     ) -> Result<Self> {
+        #[cfg(feature = "unstable_asset_io")]
+        let structure = context
+            .io()
+            .container_handler_for_read(format)
+            .map(|handler| super::store_asset_io::open_structure(handler, &mut stream))
+            .transpose()
+            .inspect_err(|e| {
+                log_item!("asset", "error loading file", "load_from_asset")
+                    .failure_no_throw(validation_log, e);
+            })?;
+
+        #[cfg(feature = "unstable_asset_io")]
+        if let Some(structure) = structure.as_ref() {
+            return if _sync {
+                Self::from_stream_asset_io(format, &mut stream, structure, validation_log, context)
+            } else {
+                Self::from_stream_asset_io_async(
+                    format,
+                    &mut stream,
+                    structure,
+                    validation_log,
+                    context,
+                )
+                .await
+            };
+        }
+
         let (manifest_bytes, remote_url) = if _sync {
             Store::load_jumbf_from_stream(format, &mut stream, context)
         } else {
@@ -1322,7 +1349,41 @@ impl Store {
         embedded: bool,
     ) -> Result<Self> {
         stream.rewind()?;
+        let mut asset_data = ClaimAssetData::Stream(&mut stream, format);
+        if _sync {
+            Self::from_manifest_data_and_asset(
+                c2pa_data,
+                &mut asset_data,
+                validation_log,
+                context,
+                embedded,
+            )
+        } else {
+            Self::from_manifest_data_and_asset_async(
+                c2pa_data,
+                &mut asset_data,
+                validation_log,
+                context,
+                embedded,
+            )
+            .await
+        }
+    }
 
+    #[async_generic(async_signature(
+        c2pa_data: &[u8],
+        asset_data: &mut ClaimAssetData<'_>,
+        validation_log: &mut StatusTracker,
+        context: &Context,
+        embedded: bool,
+    ))]
+    pub(super) fn from_manifest_data_and_asset(
+        c2pa_data: &[u8],
+        asset_data: &mut ClaimAssetData<'_>,
+        validation_log: &mut StatusTracker,
+        context: &Context,
+        embedded: bool,
+    ) -> Result<Self> {
         // First we convert the JUMBF into a usable store.
         let mut store = Store::from_jumbf_with_context(c2pa_data, validation_log, context)
             .inspect_err(|e| {
@@ -1332,13 +1393,10 @@ impl Store {
         store.embedded = embedded;
 
         if context.settings().verify.verify_after_reading {
-            stream.rewind()?;
-            let mut asset_data = ClaimAssetData::Stream(&mut stream, format);
             if _sync {
-                Store::verify_store(&store, Some(&mut asset_data), validation_log, context)
+                Store::verify_store(&store, Some(asset_data), validation_log, context)
             } else {
-                Store::verify_store_async(&store, Some(&mut asset_data), validation_log, context)
-                    .await
+                Store::verify_store_async(&store, Some(asset_data), validation_log, context).await
             }?;
         }
         Ok(store)
