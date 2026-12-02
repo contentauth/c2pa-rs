@@ -1286,11 +1286,12 @@ impl Claim {
                                     &mut cb,
                                 ),
                             #[cfg(feature = "unstable_asset_io")]
-                            ClaimAssetData::ParsedStream(stream_data, _, _) => dh
-                                .verify_stream_hash_with_progress(
+                            ClaimAssetData::ParsedStream(stream_data, _, structure) => dh
+                                .verify_structure_hash(
                                     *stream_data,
+                                    structure,
                                     Some(claim.alg()),
-                                    &mut cb,
+                                    context,
                                 ),
                             _ => return Err(Error::UnsupportedType), /* this should never happen (coding error) */
                         };
@@ -1306,6 +1307,9 @@ impl Claim {
                                 .success(validation_log);
 
                                 continue;
+                            }
+                            Err(Error::OperationCancelled) => {
+                                return Err(Error::OperationCancelled)
                             }
                             Err(e) => {
                                 log_item!(
@@ -1404,11 +1408,11 @@ impl Claim {
                             ),
                         #[cfg(feature = "unstable_asset_io")]
                         ClaimAssetData::ParsedStream(stream_data, _, structure) => dh
-                            .verify_structure_hash_with_progress(
+                            .verify_structure_hash(
                                 *stream_data,
                                 structure,
                                 Some(claim.alg()),
-                                &mut cb,
+                                context,
                             ),
                         ClaimAssetData::StreamFragment(initseg_data, fragment_data, _) => dh
                             .verify_stream_segment_with_progress(
@@ -1439,6 +1443,7 @@ impl Claim {
 
                             continue;
                         }
+                        Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
                         Err(e) => {
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
@@ -1507,19 +1512,13 @@ impl Claim {
                             )
                         }
                         #[cfg(feature = "unstable_asset_io")]
-                        ClaimAssetData::ParsedStream(stream_data, _, structure) => {
-                            use crate::asset_handlers::asset_io_adapter::{
-                                box_map_from_structure, c2pa_store_item,
-                            };
-                            let item = c2pa_store_item(structure, *stream_data)?;
-                            let boxes = box_map_from_structure(structure, item)?;
-                            bh.verify_box_map_with_progress(
+                        ClaimAssetData::ParsedStream(stream_data, _, structure) => bh
+                            .verify_structure_hash(
                                 *stream_data,
+                                structure,
                                 Some(claim.alg()),
-                                boxes,
-                                &mut cb,
-                            )
-                        }
+                                context,
+                            ),
                         ClaimAssetData::Stream(stream_data, asset_type) => {
                             let box_hash_processor = context
                                 .io()
@@ -1564,6 +1563,7 @@ impl Claim {
 
                             continue;
                         }
+                        Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
                         Err(e) => {
                             let err_str = Self::classify_hash_verification_error(
                                 &e,

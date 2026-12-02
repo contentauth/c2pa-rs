@@ -2699,6 +2699,21 @@ impl SampleTrack {
         sample_id: u32,
         stream_len: u64,
     ) -> Result<Option<Vec<u8>>> {
+        let Some((offset, sample_size)) = self.sample_range(sample_id, stream_len)? else {
+            return Ok(None);
+        };
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; sample_size as usize];
+        reader.read_exact(&mut buf)?;
+        Ok(Some(buf))
+    }
+
+    /// Resolves a sample without reading or allocating its payload.
+    pub(crate) fn sample_range(
+        &self,
+        sample_id: u32,
+        stream_len: u64,
+    ) -> Result<Option<(u64, u64)>> {
         if sample_id == 0 || sample_id > self.sample_count {
             return Ok(None);
         }
@@ -2777,11 +2792,45 @@ impl SampleTrack {
             ));
         }
 
-        reader.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; sample_size as usize];
-        reader.read_exact(&mut buf)?;
+        Ok(Some((offset, sample_size as u64)))
+    }
 
-        Ok(Some(buf))
+    /// Resolves each chunk's contiguous samples without buffering sample data.
+    #[cfg(feature = "unstable_asset_io")]
+    pub(crate) fn chunk_ranges(
+        &self,
+        stream_len: u64,
+        max_chunks: usize,
+    ) -> Result<std::collections::BTreeMap<u32, (u64, u64)>> {
+        let mut chunks: std::collections::BTreeMap<u32, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for sample_id in 1..=self.sample_count {
+            let run = &self.stsc[self.stsc_index(sample_id)?];
+            let chunk_id = sample_id
+                .checked_sub(run.first_sample)
+                .and_then(|n| n.checked_div(run.samples_per_chunk))
+                .and_then(|n| n.checked_add(run.first_chunk))
+                .ok_or_else(|| Error::InvalidAsset("BMFF stsc chunk_id overflow".into()))?;
+            if let Some((offset, len)) = chunks.get_mut(&chunk_id) {
+                *len = len
+                    .checked_add(self.sample_size(sample_id)? as u64)
+                    .filter(|&len| offset.checked_add(len).is_some_and(|end| end <= stream_len))
+                    .ok_or_else(|| {
+                        Error::InvalidAsset("BMFF sample extends beyond end of stream".into())
+                    })?;
+            } else {
+                if chunks.len() >= max_chunks {
+                    return Err(Error::InvalidAsset(
+                        "BMFF timed-media Merkle leaf memory exceeds maximum".into(),
+                    ));
+                }
+                let range = self
+                    .sample_range(sample_id, stream_len)?
+                    .ok_or_else(|| Error::HashMismatch("Merkle location not found".into()))?;
+                chunks.insert(chunk_id, range);
+            }
+        }
+        Ok(chunks)
     }
 }
 

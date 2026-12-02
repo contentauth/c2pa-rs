@@ -721,13 +721,20 @@ mod tests {
         reads: Vec<(u64, usize)>,
         writes: Vec<(u64, usize)>,
         fail_writes: bool,
+        hashing: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl Read for TrackedOutput {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let offset = self.stream.position();
             let len = self.stream.read(buf)?;
-            self.reads.push((offset, len));
+            if self
+                .hashing
+                .as_ref()
+                .is_none_or(|hashing| hashing.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                self.reads.push((offset, len));
+            }
             Ok(len)
         }
     }
@@ -2542,6 +2549,136 @@ mod tests {
     }
 
     #[test]
+    fn direct_asset_io_read_hashes_payload_once_through_sink() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let source = bmff_fixture_with_mdats(&[128 * 1024, 192 * 1024]);
+        for merkle in [false, true] {
+            let mut context = test_context()
+                .with_signer(test_signer(SigningAlg::Ed25519))
+                .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
+                .unwrap();
+            if merkle {
+                context = context
+                    .with_settings(
+                        r#"{"core":{"merkle_tree_chunk_size_in_kb":1,"merkle_tree_max_proofs":3}}"#,
+                    )
+                    .unwrap();
+            }
+            let mut store = Store::from_context(&context);
+            store
+                .commit_claim(crate::utils::test::create_test_claim().unwrap())
+                .unwrap();
+            let mut output = Cursor::new(Vec::new());
+            store
+                .save_to_stream_asset_io(
+                    "video/mp4",
+                    &mut Cursor::new(&source),
+                    &mut output,
+                    &context,
+                )
+                .unwrap();
+            let structure = ::asset_io::containers::bmff::handler()
+                .parse(&mut output)
+                .unwrap();
+            let media: Vec<_> = structure
+                .segments()
+                .iter()
+                .filter(|segment| segment.name() == ::asset_io::Name::FourCC(*b"mdat"))
+                .map(|segment| segment.payload())
+                .collect();
+            assert_eq!(media.len(), 2);
+            let manifest: Vec<_> = structure
+                .c2pa_item()
+                .unwrap()
+                .unwrap()
+                .extents()
+                .map(|extent| extent.range())
+                .collect();
+            let hashing = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&hashing);
+            let context = test_context().with_progress_callback(move |phase, _, _| {
+                if phase == ProgressPhase::VerifyingAssetHash {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                true
+            });
+            let mut input = TrackedOutput {
+                stream: output,
+                hashing: Some(hashing),
+                ..Default::default()
+            };
+            let reader = Reader::from_context(context)
+                .with_stream("video/mp4", &mut input)
+                .unwrap();
+            assert_ne!(
+                reader.validation_state(),
+                ValidationState::Invalid,
+                "{:?}",
+                reader.validation_status()
+            );
+            for range in manifest {
+                assert!(
+                    input.reads.iter().all(|&(offset, len)| {
+                        offset >= range.end() || offset + len as u64 <= range.offset()
+                    }),
+                    "the sink must not read excluded manifest bytes"
+                );
+            }
+            for range in media {
+                let mut covered: Vec<_> = input
+                    .reads
+                    .iter()
+                    .filter_map(|&(offset, len)| {
+                        let start = offset.max(range.offset());
+                        let end = (offset + len as u64).min(range.end());
+                        (start < end).then_some((start, end))
+                    })
+                    .collect();
+                covered.sort_unstable();
+                let mut cursor = range.offset();
+                for (start, end) in covered {
+                    assert_eq!(
+                        start, cursor,
+                        "each media byte must reach the sink exactly once"
+                    );
+                    cursor = end;
+                }
+                assert_eq!(cursor, range.end());
+            }
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_sink_cancellation_is_propagated() {
+        for prefer_box_hash in [false, true] {
+            let context = test_context()
+                .with_signer(test_signer(SigningAlg::Ed25519))
+                .with_settings(format!(
+                    r#"{{"builder":{{"prefer_box_hash":{prefer_box_hash}}}}}"#
+                ))
+                .unwrap();
+            let mut store = unsigned_store(&context);
+            let mut output = Cursor::new(Vec::new());
+            store
+                .save_to_stream_asset_io(
+                    "image/png",
+                    &mut Cursor::new(FIXTURES[1].1),
+                    &mut output,
+                    &context,
+                )
+                .unwrap();
+            let context = test_context().with_progress_callback(|phase, step, _| {
+                phase != ProgressPhase::VerifyingAssetHash || step < 2
+            });
+            let error = Reader::from_context(context)
+                .with_stream("image/png", output)
+                .expect_err("the sink's progress callback cancels verification");
+            assert!(matches!(error, Error::OperationCancelled), "{error}");
+        }
+    }
+
+    #[test]
     fn direct_asset_io_read_remote_reference_uses_one_parse() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2575,6 +2712,46 @@ mod tests {
                 .expect_err("remote fetch is disabled");
             assert!(matches!(error, Error::RemoteManifestUrl(ref url) if url == URL));
             assert_eq!(parses.load(Ordering::SeqCst), 1, "{format}");
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_data_hash_detects_changes() {
+        for (format, source) in [FIXTURES[0], FIXTURES[1]] {
+            let context = test_context()
+                .with_signer(test_signer(SigningAlg::Ed25519))
+                .with_settings(r#"{"builder":{"prefer_box_hash":false}}"#)
+                .unwrap();
+            let mut store = unsigned_store(&context);
+            let mut output = Cursor::new(Vec::new());
+            store
+                .save_to_stream_asset_io(format, &mut Cursor::new(source), &mut output, &context)
+                .unwrap();
+            let claim = store.provenance_claim().unwrap();
+            assert_eq!(claim.data_hash_assertions().len(), 1, "{format}");
+            let signed = output.into_inner();
+            let state = |bytes: Vec<u8>| {
+                Reader::from_context(test_context())
+                    .with_stream(format, Cursor::new(bytes))
+                    .expect("signed asset reads")
+                    .validation_state()
+            };
+
+            assert_ne!(state(signed.clone()), ValidationState::Invalid, "{format}");
+
+            // Late in the file, past the manifest, in bytes the parser doesn't check.
+            let mut flipped = signed.clone();
+            let late = flipped.len() - 3;
+            flipped[late] ^= 1;
+            assert_eq!(state(flipped), ValidationState::Invalid, "{format} flipped");
+
+            let mut appended = signed;
+            appended.push(0);
+            assert_eq!(
+                state(appended),
+                ValidationState::Invalid,
+                "{format} appended"
+            );
         }
     }
 

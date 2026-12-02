@@ -11,20 +11,22 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Hard bindings over an asset-io write plan.
+//! Hard bindings over an asset-io structure or write plan.
 //!
 //! Each hard-binding assertion builds itself from the planned output's structure
 //! ([`AssetBinding::plan_hashes`]) and reduces to a list of [`HashSpan`]s. One
 //! [`SpanHasher`] sink hashes every span while the plan is executed, so the asset
 //! is written and hashed in a single pass, and the digests go back to the
 //! assertion ([`AssetBinding::set_hashes`]).
+//! Read verification plans the same spans over a parsed structure and hashes them
+//! together through [`hash_structure`], without writing or re-reading payloads.
 //!
 //! Nothing here names a binding. Each assertion registers a [`BindingKind`] in its
 //! own module; [`BINDINGS`] only lists them in the order a default is chosen.
 
 use ::asset_io::{
     plan::{PlanReader, WritePlan},
-    ByteRange, Chunk, Item, Sink, Structure,
+    ByteRange, Chunk, Item, Role, Segment, Sink, Structure,
 };
 
 use crate::{
@@ -355,6 +357,15 @@ impl<'c, S: Sink> ProgressSink<'c, S> {
 }
 
 impl<S: Sink> Sink for ProgressSink<'_, S> {
+    fn begin(&mut self, structure: &Structure) -> ::asset_io::Result<()> {
+        self.inner.begin(structure)
+    }
+
+    fn wants(&self, segment: &Segment, role: Role) -> bool {
+        // Writes still need every chunk for progress, even without a hash binding.
+        self.phase != ProgressPhase::VerifyingAssetHash || self.inner.wants(segment, role)
+    }
+
     fn chunk(&mut self, chunk: Chunk<'_>) -> ::asset_io::Result<()> {
         let end = chunk.offset + chunk.data.len() as u64;
         while self.step < self.total && end >= self.next {
@@ -368,28 +379,59 @@ impl<S: Sink> Sink for ProgressSink<'_, S> {
     }
 }
 
-/// Hashes [`HashSpan`]s as a write streams through it.
+/// Hashes [`HashSpan`]s as a read or write streams through it.
 pub(crate) struct SpanHasher {
-    spans: Vec<(HashSpan, Hasher)>,
+    spans: Vec<SpanDigest>,
+    order: Vec<usize>,
+    next: usize,
+    active: Vec<usize>,
+}
+
+struct SpanDigest {
+    span: HashSpan,
+    hasher: Option<Box<Hasher>>,
+    digest: Vec<u8>,
 }
 
 impl SpanHasher {
     pub fn new(spans: Vec<HashSpan>) -> Result<Self> {
-        let spans = spans
+        let mut empty_hashes = std::collections::HashMap::<String, Vec<u8>>::new();
+        let spans: Vec<_> = spans
             .into_iter()
             .map(|span| {
-                let hasher = Hasher::new(&span.alg)?;
-                Ok((span, hasher))
+                let digest = match empty_hashes.get(&span.alg) {
+                    Some(digest) => digest.clone(),
+                    None => {
+                        let digest = Hasher::finalize(Hasher::new(&span.alg)?);
+                        empty_hashes.insert(span.alg.clone(), digest.clone());
+                        digest
+                    }
+                };
+                Ok(SpanDigest {
+                    span,
+                    hasher: None,
+                    digest,
+                })
             })
             .collect::<Result<_>>()?;
-        Ok(Self { spans })
+        let mut order: Vec<_> = (0..spans.len()).collect();
+        order.sort_by_key(|&index| spans[index].span.range.offset());
+        Ok(Self {
+            spans,
+            order,
+            next: 0,
+            active: Vec::new(),
+        })
     }
 
     /// One digest per span, in order.
     pub fn finish(self) -> Vec<Vec<u8>> {
         self.spans
             .into_iter()
-            .map(|(_, hasher)| Hasher::finalize(hasher))
+            .map(|entry| match entry.hasher {
+                Some(hasher) => Hasher::finalize(*hasher),
+                None => entry.digest,
+            })
             .collect()
     }
 
@@ -409,7 +451,17 @@ impl SpanHasher {
                     &data[(at - start) as usize..(range.offset() - start) as usize],
                 );
             }
-            at = range.end().min(end);
+            let excluded_end = range.end().min(end);
+            let first_offset = span.offsets.partition_point(|&offset| offset < at);
+            for &offset in &span.offsets[first_offset..] {
+                if offset >= excluded_end {
+                    break;
+                }
+                if offset >= range.offset() {
+                    hasher.update(&offset.to_be_bytes());
+                }
+            }
+            at = excluded_end;
         }
         if at < end {
             Self::hash_with_offsets(span, hasher, at, &data[(at - start) as usize..]);
@@ -433,19 +485,126 @@ impl SpanHasher {
 }
 
 impl Sink for SpanHasher {
+    fn wants(&self, segment: &Segment, role: Role) -> bool {
+        let range = match role {
+            Role::Header => segment.header(),
+            Role::Payload => segment.payload(),
+            Role::Trailer => segment.trailer(),
+        };
+        let wanted = |index: &usize| {
+            let span = &self.spans[*index].span;
+            let start = range.offset().max(span.range.offset());
+            let end = range.end().min(span.range.end());
+            let first_offset = span.offsets.partition_point(|&offset| offset < start);
+            let first_exclusion = span
+                .exclusions
+                .partition_point(|excluded| excluded.end() <= start);
+            start < end
+                && (span
+                    .offsets
+                    .get(first_offset)
+                    .is_some_and(|&offset| offset < end)
+                    || !span
+                        .exclusions
+                        .get(first_exclusion)
+                        .is_some_and(|excluded| {
+                            excluded.offset() <= start && excluded.end() >= end
+                        }))
+        };
+        let end = self
+            .order
+            .partition_point(|&index| self.spans[index].span.range.offset() < range.end());
+        self.active.iter().any(wanted) || self.order[self.next.min(end)..end].iter().any(wanted)
+    }
+
     fn chunk(&mut self, chunk: Chunk<'_>) -> ::asset_io::Result<()> {
         let chunk_end = chunk.offset + chunk.data.len() as u64;
-        for (span, hasher) in &mut self.spans {
+        self.active.retain(|&index| {
+            let entry = &mut self.spans[index];
+            if entry.span.range.end() > chunk.offset {
+                return true;
+            }
+            if let Some(hasher) = entry.hasher.take() {
+                entry.digest = Hasher::finalize(*hasher);
+            }
+            false
+        });
+        while let Some(&index) = self.order.get(self.next) {
+            let range = self.spans[index].span.range;
+            if range.offset() >= chunk_end {
+                break;
+            }
+            if range.end() > chunk.offset {
+                self.active.push(index);
+            }
+            self.next += 1;
+        }
+        for &index in &self.active {
+            let entry = &mut self.spans[index];
+            let span = &entry.span;
             let start = chunk.offset.max(span.range.offset());
             let end = chunk_end.min(span.range.end());
             if start < end {
                 let data =
                     &chunk.data[(start - chunk.offset) as usize..(end - chunk.offset) as usize];
+                let hasher = match &mut entry.hasher {
+                    Some(hasher) => hasher,
+                    slot @ None => slot.insert(Box::new(
+                        Hasher::new(&span.alg).map_err(::asset_io::Error::callback)?,
+                    )),
+                };
                 Self::hash(span, hasher, start, data);
+            }
+            if span.range.end() <= chunk_end {
+                if let Some(hasher) = entry.hasher.take() {
+                    entry.digest = Hasher::finalize(*hasher);
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Hash every span in one read of the parsed asset, skipping unneeded regions.
+pub(crate) fn hash_structure(
+    structure: &Structure,
+    reader: &mut dyn ReadSeek,
+    spans: Vec<HashSpan>,
+    context: &Context,
+) -> Result<Vec<Vec<u8>>> {
+    for span in &spans {
+        if span.range.end() > structure.total_size()
+            || span
+                .exclusions
+                .iter()
+                .any(|range| range.end() > structure.total_size())
+            || span
+                .offsets
+                .iter()
+                .any(|offset| *offset >= structure.total_size())
+        {
+            return Err(Error::BadParam(
+                "hash range exceeds the asset length".into(),
+            ));
+        }
+    }
+    let hasher = SpanHasher::new(spans)?;
+    let mut sink = ProgressSink::new(
+        hasher,
+        context,
+        ProgressPhase::VerifyingAssetHash,
+        structure.total_size(),
+    );
+    context.check_progress(ProgressPhase::VerifyingAssetHash, 1, sink.total)?;
+    sink.step = 1;
+    sink.next = PROGRESS_INTERVAL.min(structure.total_size());
+    structure
+        .read(&mut &mut *reader, &mut sink)
+        .map_err(asset_io_error)?;
+    if sink.step < sink.total {
+        context.check_progress(ProgressPhase::VerifyingAssetHash, sink.total, sink.total)?;
+    }
+    Ok(sink.into_inner().finish())
 }
 
 /// The digests of the blocks of each region of a [`LeafPlan`], in order.
@@ -635,6 +794,7 @@ mod tests {
         for alg in ["sha256", "sha384", "sha512"] {
             for chunk_size in [1, 3, 7, 40] {
                 let spans = vec![
+                    HashSpan::new(ByteRange::new(25, 10).unwrap(), alg),
                     HashSpan::new(ByteRange::new(0, 40).unwrap(), alg)
                         .excluding(exclusions.clone())
                         .unwrap(),
@@ -656,11 +816,12 @@ mod tests {
                     .map(|&(start, len)| HashRange::new(start, len))
                     .collect();
                 assert_eq!(
-                    digests[0],
+                    digests[1],
                     hash_by_alg(alg, &data, Some(excluded)),
                     "{alg}: chunk size {chunk_size}"
                 );
-                assert_eq!(digests[1], hash_by_alg(alg, &data[5..25], None), "{alg}");
+                assert_eq!(digests[0], hash_by_alg(alg, &data[25..35], None), "{alg}");
+                assert_eq!(digests[2], hash_by_alg(alg, &data[5..25], None), "{alg}");
             }
         }
     }
@@ -729,7 +890,7 @@ mod tests {
         let span = HashSpan::new(ByteRange::new(0, 20).unwrap(), "sha256")
             .excluding(vec![ByteRange::new(4, 2).unwrap()])
             .unwrap()
-            .with_offsets(vec![10, 0]);
+            .with_offsets(vec![10, 0, 4]);
         let mut sink = SpanHasher::new(vec![span]).unwrap();
         for (i, chunk) in data.chunks(3).enumerate() {
             sink.chunk(Chunk::new(
@@ -743,6 +904,7 @@ mod tests {
         let mut expected = Vec::new();
         expected.extend_from_slice(&0u64.to_be_bytes());
         expected.extend_from_slice(&data[..4]);
+        expected.extend_from_slice(&4u64.to_be_bytes());
         expected.extend_from_slice(&data[6..10]);
         expected.extend_from_slice(&10u64.to_be_bytes());
         expected.extend_from_slice(&data[10..]);

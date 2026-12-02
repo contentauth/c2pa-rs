@@ -142,6 +142,12 @@ struct BoxRangeInfo {
     allowed_exclusions: Vec<AllowedExclusion>,
 }
 
+struct BoxHashCheck<'a> {
+    expected: &'a [u8],
+    alg: String,
+    inclusions: Vec<HashRange>,
+}
+
 /// Resolves `exclusions`' `boxIndex`-relative ranges against `box_ranges`
 /// (the absolute range and permitted sub-ranges of each name in a
 /// box-hash-map entry, in order). Rejects any exclusion not fully contained
@@ -350,12 +356,90 @@ impl BoxHash {
         &self,
         reader: &mut dyn ReadSeek,
         alg: Option<&str>,
-        mut source_bms: Vec<AssetBoxMap>,
+        source_bms: Vec<AssetBoxMap>,
         progress: &mut F,
     ) -> Result<bool>
     where
         F: FnMut(u32, u32) -> Result<()>,
     {
+        let (checks, metadata_exclusion_used) = self.plan_box_map(reader, alg, source_bms)?;
+        for check in checks {
+            let computed = hash_stream_by_alg_with_progress(
+                &check.alg,
+                reader,
+                Some(check.inclusions),
+                false,
+                progress,
+            )?;
+            if !vec_compare(check.expected, &computed) {
+                return Err(Error::HashMismatch("Hashes do not match".to_owned()));
+            }
+        }
+        Ok(metadata_exclusion_used)
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    pub(crate) fn verify_structure_hash(
+        &self,
+        reader: &mut dyn ReadSeek,
+        structure: &::asset_io::Structure,
+        alg: Option<&str>,
+        context: &crate::Context,
+    ) -> Result<bool> {
+        use ::asset_io::ByteRange;
+
+        use crate::{
+            assertions::asset_binding::{asset_io_error, hash_structure, HashSpan},
+            asset_handlers::asset_io_adapter::{box_map_from_structure, c2pa_store_item},
+        };
+        let item = c2pa_store_item(structure, reader)?;
+        let boxes = box_map_from_structure(structure, item)?;
+        let (checks, metadata_exclusion_used) = self.plan_box_map(reader, alg, boxes)?;
+        let full_range = ByteRange::new(0, structure.total_size()).map_err(asset_io_error)?;
+        let spans = checks
+            .iter()
+            .map(|check| {
+                let start = check.inclusions.first().map_or(0, HashRange::start);
+                let mut cursor = start;
+                let mut exclusions = Vec::new();
+                for range in &check.inclusions {
+                    if cursor < range.start() {
+                        exclusions.push(
+                            ByteRange::new(cursor, range.start() - cursor)
+                                .map_err(asset_io_error)?,
+                        );
+                    }
+                    cursor = range
+                        .start()
+                        .checked_add(range.length())
+                        .filter(|end| *end <= full_range.end())
+                        .ok_or_else(|| {
+                            Error::BadParam("box hash range exceeds the asset length".into())
+                        })?;
+                }
+                let range = if check.inclusions.is_empty() {
+                    full_range
+                } else {
+                    ByteRange::new(start, cursor - start).map_err(asset_io_error)?
+                };
+                HashSpan::new(range, &check.alg).excluding(exclusions)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let digests = hash_structure(structure, reader, spans, context)?;
+        for (check, digest) in checks.iter().zip(&digests) {
+            if !vec_compare(check.expected, digest) {
+                return Err(Error::HashMismatch("Hashes do not match".to_owned()));
+            }
+        }
+        Ok(metadata_exclusion_used)
+    }
+
+    fn plan_box_map(
+        &self,
+        reader: &mut dyn ReadSeek,
+        alg: Option<&str>,
+        mut source_bms: Vec<AssetBoxMap>,
+    ) -> Result<(Vec<BoxHashCheck<'_>>, bool)> {
         if self.boxes.is_empty() {
             return Err(Error::HashMismatch("No box hash found".to_string()));
         }
@@ -391,6 +475,7 @@ impl BoxHash {
         Self::append_c2pa_after_box(&mut source_bms, &mut *reader)?;
 
         let mut metadata_exclusion_used = false;
+        let mut checks = Vec::new();
 
         for bm in &self.boxes {
             let mut skip_c2pa = false;
@@ -480,17 +565,11 @@ impl BoxHash {
                 },
             };
 
-            let computed = hash_stream_by_alg_with_progress(
-                &curr_alg,
-                reader,
-                Some(inclusions),
-                false,
-                progress,
-            )?;
-
-            if !vec_compare(&bm.hash, &computed) {
-                return Err(Error::HashMismatch("Hashes do not match".to_owned()));
-            }
+            checks.push(BoxHashCheck {
+                expected: &bm.hash,
+                alg: curr_alg,
+                inclusions,
+            });
         }
 
         // Every box present in the asset must be named in the `boxes` array; a
@@ -506,7 +585,7 @@ impl BoxHash {
             ));
         }
 
-        Ok(metadata_exclusion_used)
+        Ok((checks, metadata_exclusion_used))
     }
 
     pub fn generate_box_hash_from_stream<R>(

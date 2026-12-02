@@ -116,6 +116,7 @@ pub(crate) struct BmffLayout {
 // parallel box-info offsets `BmffHash::verify_sequential_merkle_locations`
 // needs to derive their physical order.
 type BmffMerkleGroup = (Vec<BmffMerkleMap>, Vec<BoxInfoLite>);
+type BmffMerkleGroupRef<'a> = (&'a [BmffMerkleMap], &'a [BoxInfoLite]);
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct UserHashInfo {
@@ -1214,6 +1215,18 @@ impl BmffHash {
         bmff_merkle_map: Vec<BmffMerkleMap>,
         bmff_merkle_box_infos: Vec<BoxInfoLite>,
     ) -> crate::Result<HashMap<usize, BmffMerkleGroup>> {
+        Ok(self
+            .merkle_groups(&bmff_merkle_map, &bmff_merkle_box_infos)?
+            .into_iter()
+            .map(|(id, (maps, infos))| (id, (maps.to_vec(), infos.to_vec())))
+            .collect())
+    }
+
+    fn merkle_groups<'a>(
+        &self,
+        bmff_merkle_map: &'a [BmffMerkleMap],
+        bmff_merkle_box_infos: &'a [BoxInfoLite],
+    ) -> crate::Result<HashMap<usize, BmffMerkleGroupRef<'a>>> {
         if bmff_merkle_map.len() != bmff_merkle_box_infos.len() {
             return Err(Error::HashMismatch(
                 "MerkleMap and MerkleBoxInfo count mismatch".to_string(),
@@ -1228,9 +1241,9 @@ impl BmffHash {
                 if m.count > current.len() {
                     return Err(Error::HashMismatch("MerkleMap count incorrect".to_string()));
                 }
-                let rest = current.split_off(m.count);
-                let rest_infos = current_infos.split_off(m.count);
-                output.insert(m.local_id, (current.to_owned(), current_infos.to_owned()));
+                let (group, rest) = current.split_at(m.count);
+                let (group_infos, rest_infos) = current_infos.split_at(m.count);
+                output.insert(m.local_id, (group, group_infos));
                 current = rest;
                 current_infos = rest_infos;
             }
@@ -1383,27 +1396,7 @@ impl BmffHash {
     where
         F: FnMut(u32, u32) -> crate::error::Result<()>,
     {
-        self.verify_stream_hash_impl(
-            reader,
-            alg,
-            progress,
-            #[cfg(feature = "unstable_asset_io")]
-            None,
-        )
-    }
-
-    #[cfg(feature = "unstable_asset_io")]
-    pub(crate) fn verify_structure_hash_with_progress<F>(
-        &self,
-        reader: &mut dyn ReadSeek,
-        structure: &::asset_io::Structure,
-        alg: Option<&str>,
-        progress: &mut F,
-    ) -> crate::error::Result<()>
-    where
-        F: FnMut(u32, u32) -> crate::error::Result<()>,
-    {
-        self.verify_stream_hash_impl(reader, alg, progress, Some(structure))
+        self.verify_stream_hash_impl(reader, alg, progress)
     }
 
     fn verify_stream_hash_impl<F>(
@@ -1411,7 +1404,6 @@ impl BmffHash {
         reader: &mut dyn ReadSeek,
         alg: Option<&str>,
         progress: &mut F,
-        #[cfg(feature = "unstable_asset_io")] structure: Option<&::asset_io::Structure>,
     ) -> crate::error::Result<()>
     where
         F: FnMut(u32, u32) -> crate::error::Result<()>,
@@ -1430,17 +1422,6 @@ impl BmffHash {
         };
 
         // convert BMFF exclusion map to flat exclusion list
-        #[cfg(feature = "unstable_asset_io")]
-        let exclusions = match structure {
-            Some(structure) => parser::exclusions_from_structure(
-                structure,
-                reader,
-                &self.exclusions,
-                self.bmff_version > 1,
-            )?,
-            None => parser::exclusions(reader, &self.exclusions, self.bmff_version > 1)?,
-        };
-        #[cfg(not(feature = "unstable_asset_io"))]
         let exclusions = parser::exclusions(reader, &self.exclusions, self.bmff_version > 1)?;
 
         let mut step = 0u32;
@@ -1465,12 +1446,6 @@ impl BmffHash {
         // merkle hashed BMFF
         if let Some(mm_vec) = self.merkle() {
             // get merkle boxes from asset
-            #[cfg(feature = "unstable_asset_io")]
-            let c2pa_boxes = match structure {
-                Some(structure) => parser::layout_from_structure(structure, reader)?,
-                None => parser::layout(reader)?,
-            };
-            #[cfg(not(feature = "unstable_asset_io"))]
             let c2pa_boxes = parser::layout(reader)?;
             let bmff_merkle = &c2pa_boxes.bmff_merkle;
             let bmff_merkle_box_infos = &c2pa_boxes.bmff_merkle_box_infos;
@@ -2515,6 +2490,24 @@ impl BmffHash {
         reader: &mut dyn ReadSeek,
         c2pa_boxes: &BmffLayout,
     ) -> crate::Result<()> {
+        let ranges = self.mdat_hash_ranges(c2pa_boxes)?;
+        self.validate_mdat_hashes(c2pa_boxes, &ranges, |alg, range| {
+            hash_stream_by_alg(alg, reader, Some(vec![range.clone()]), false)
+        })
+    }
+
+    fn mdat_hash_ranges(&self, c2pa_boxes: &BmffLayout) -> crate::Result<Vec<Vec<HashRange>>> {
+        self.mdat_hash_ranges_with_limit(c2pa_boxes, |_| Ok(()))
+    }
+
+    fn mdat_hash_ranges_with_limit<F>(
+        &self,
+        c2pa_boxes: &BmffLayout,
+        mut reserve_leaves: F,
+    ) -> crate::Result<Vec<Vec<HashRange>>>
+    where
+        F: FnMut(u64) -> crate::Result<()>,
+    {
         let mm_vec = self
             .merkle()
             .ok_or_else(|| Error::HashMismatch("merkle property is required".to_string()))?;
@@ -2530,8 +2523,7 @@ impl BmffHash {
         }
 
         // build map of uniqueId and localId to mdat hash ranges
-        let mut mdats = c2pa_boxes.box_infos.clone();
-        mdats.retain(|bi| bi.path == "mdat");
+        let mdats = || c2pa_boxes.box_infos.iter().filter(|bi| bi.path == "mdat");
         // Positional list: `mdat_ranges[i]` holds the hash ranges for the i-th
         // mdat box, paired with the i-th signed MerkleMap. This must stay an
         // ordered Vec, never a HashMap: driving the MerkleMap-to-mdat pairing
@@ -2540,7 +2532,7 @@ impl BmffHash {
         let mut mdat_ranges: Vec<Vec<HashRange>> = Vec::new();
 
         // there should be one MerkeMap per mdat
-        if mdats.len() != mm_vec.len() {
+        if mdats().count() != mm_vec.len() {
             return Err(Error::HashMismatch(
                 "number of MerkleMaps does not match number of mdat boxes".to_string(),
             ));
@@ -2553,7 +2545,7 @@ impl BmffHash {
         const MDAT_EXCLUSION_SIZE: u64 = 16;
 
         // find the hash ranges for each mdat
-        for (box_info, merkle_map) in mdats.into_iter().zip(mm_vec) {
+        for (box_info, merkle_map) in mdats().zip(mm_vec) {
             if let Some(fixed_block_size) = merkle_map.fixed_block_size {
                 let mut block_start = box_info.start().saturating_add(MDAT_EXCLUSION_SIZE);
                 let mut bytes_left = box_info.size().saturating_sub(MDAT_EXCLUSION_SIZE);
@@ -2567,6 +2559,7 @@ impl BmffHash {
 
                 let num_leaves = bytes_left.div_ceil(fixed_block_size);
                 self.check_merkle_leaf_memory(num_leaves, merkle_map)?;
+                reserve_leaves(num_leaves)?;
 
                 let mut hash_ranges = Vec::new();
                 while bytes_left > 0 {
@@ -2582,7 +2575,14 @@ impl BmffHash {
 
                 // make sure variable_block_sizes == length of the box
                 if box_info.size().saturating_sub(MDAT_EXCLUSION_SIZE)
-                    != variable_block_sizes.iter().sum::<u64>()
+                    != variable_block_sizes
+                        .iter()
+                        .try_fold(0u64, |sum, size| sum.checked_add(*size))
+                        .ok_or_else(|| {
+                            Error::C2PAValidation(
+                                "variable block sizes does not match mdat box size".to_string(),
+                            )
+                        })?
                 {
                     return Err(Error::C2PAValidation(
                         "variable block sizes does not match mdat box size".to_string(),
@@ -2591,6 +2591,7 @@ impl BmffHash {
 
                 let num_leaves = variable_block_sizes.len() as u64;
                 self.check_merkle_leaf_memory(num_leaves, merkle_map)?;
+                reserve_leaves(num_leaves)?;
 
                 let mut hash_ranges = Vec::new();
                 for block_size in variable_block_sizes {
@@ -2600,6 +2601,7 @@ impl BmffHash {
                 mdat_ranges.push(hash_ranges);
             } else {
                 // only one leaf, so just hash the entire box
+                reserve_leaves(1)?;
                 mdat_ranges.push(vec![HashRange::new(
                     box_info.start().saturating_add(MDAT_EXCLUSION_SIZE),
                     box_info.size().saturating_sub(MDAT_EXCLUSION_SIZE),
@@ -2612,6 +2614,22 @@ impl BmffHash {
                 "number of MerkleMaps does not match number of mdat boxes".to_string(),
             ));
         }
+
+        Ok(mdat_ranges)
+    }
+
+    fn validate_mdat_hashes<F>(
+        &self,
+        c2pa_boxes: &BmffLayout,
+        mdat_ranges: &[Vec<HashRange>],
+        mut hash_range: F,
+    ) -> crate::Result<()>
+    where
+        F: FnMut(&str, &HashRange) -> crate::Result<Vec<u8>>,
+    {
+        let mm_vec = self
+            .merkle()
+            .ok_or_else(|| Error::HashMismatch("merkle property is required".to_string()))?;
 
         // if no BmffMerkleMaps try to check directly against MerkleMap
         if c2pa_boxes.bmff_merkle.is_empty() {
@@ -2638,10 +2656,7 @@ impl BmffHash {
                 if mm.hashes.len() == 1 && mm.count > 1 {
                     let leaves: Vec<MerkleNode> = ranges
                         .iter()
-                        .map(|range| {
-                            hash_stream_by_alg(alg, reader, Some(vec![range.clone()]), false)
-                                .map(MerkleNode)
-                        })
+                        .map(|range| hash_range(alg, range).map(MerkleNode))
                         .collect::<crate::Result<Vec<_>>>()?;
                     let computed_tree = C2PAMerkleTree::from_leaves(leaves, alg, false);
                     let computed_root = computed_tree
@@ -2659,8 +2674,7 @@ impl BmffHash {
                     }
                 } else {
                     for (range_index, range) in ranges.iter().enumerate() {
-                        let hash =
-                            hash_stream_by_alg(alg, reader, Some(vec![range.clone()]), false)?;
+                        let hash = hash_range(alg, range)?;
                         if !mm.check_merkle_tree(alg, &hash, range_index, &None) {
                             return Err(Error::HashMismatch(
                                 "chunk hash did not match".to_string(),
@@ -2672,10 +2686,8 @@ impl BmffHash {
         } else {
             // else case build the leaves from UUID boxes
 
-            let bmff_merkle_maps = self.split_bmff_merkle_map(
-                c2pa_boxes.bmff_merkle.clone(),
-                c2pa_boxes.bmff_merkle_box_infos.clone(),
-            )?;
+            let bmff_merkle_maps =
+                self.merkle_groups(&c2pa_boxes.bmff_merkle, &c2pa_boxes.bmff_merkle_box_infos)?;
 
             if mm_vec.len() != bmff_merkle_maps.len() {
                 return Err(Error::HashMismatch(
@@ -2720,7 +2732,7 @@ impl BmffHash {
                 // check all the ranges in this for this mdat
                 for (range_index, range) in ranges.iter().enumerate() {
                     // hash the entire fragment minus exclusions
-                    let hash = hash_stream_by_alg(alg, reader, Some(vec![range.clone()]), false)?;
+                    let hash = hash_range(alg, range)?;
 
                     // check MerkleMap for the hash
                     if !current_mm.check_merkle_tree(
@@ -2779,6 +2791,9 @@ impl AssertionBase for BmffHash {
 
 #[cfg(feature = "unstable_asset_io")]
 mod asset_io_binding;
+
+#[cfg(feature = "unstable_asset_io")]
+mod asset_io_verification;
 
 #[cfg(test)]
 mod bmff_hash_tests {
@@ -3579,6 +3594,15 @@ mod bmff_hash_tests {
     /// it with the SHA-256 root over the sample. With `with_track == false` the
     /// moov has no trak, exercising the no-tracks rejection.
     fn build_timed_media(sample: &[u8], with_track: bool) -> (Vec<u8>, Vec<u8>) {
+        build_timed_media_samples(sample, with_track, &[sample.len() as u32], false)
+    }
+
+    fn build_timed_media_samples(
+        sample: &[u8],
+        with_track: bool,
+        sizes: &[u32],
+        fixed: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
         let ftyp = tm_box(b"ftyp", b"isom\x00\x00\x00\x00isom");
 
         // C2PA merkle uuid box: uuid(16) + version/flags(4) + "merkle\0" + CBOR
@@ -3606,19 +3630,23 @@ mod bmff_hash_tests {
             let stsd = tm_fullbox(b"stsd", &stsd_p);
 
             let mut stts_p = 1u32.to_be_bytes().to_vec();
-            stts_p.extend_from_slice(&1u32.to_be_bytes());
+            stts_p.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
             stts_p.extend_from_slice(&1000u32.to_be_bytes());
             let stts = tm_fullbox(b"stts", &stts_p);
 
             let mut stsc_p = 1u32.to_be_bytes().to_vec();
             stsc_p.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
-            stsc_p.extend_from_slice(&1u32.to_be_bytes()); // samples_per_chunk
+            stsc_p.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
             stsc_p.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
             let stsc = tm_fullbox(b"stsc", &stsc_p);
 
-            let mut stsz_p = 0u32.to_be_bytes().to_vec(); // sample_size 0 => per-sample table
-            stsz_p.extend_from_slice(&1u32.to_be_bytes()); // sample_count
-            stsz_p.extend_from_slice(&(sample.len() as u32).to_be_bytes());
+            let mut stsz_p = if fixed { sizes[0] } else { 0 }.to_be_bytes().to_vec();
+            stsz_p.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+            if !fixed {
+                for size in sizes {
+                    stsz_p.extend_from_slice(&size.to_be_bytes());
+                }
+            }
             let stsz = tm_fullbox(b"stsz", &stsz_p);
 
             let mut stco_p = 1u32.to_be_bytes().to_vec();
@@ -3696,6 +3724,229 @@ mod bmff_hash_tests {
             variable_block_sizes: None,
         }]);
         bmff_hash
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    fn verify_direct(bmff_hash: &BmffHash, file: &[u8]) -> crate::Result<()> {
+        let mut reader = Cursor::new(file);
+        let structure = ::asset_io::containers::bmff::handler()
+            .parse(&mut reader)
+            .expect("parse fixture");
+        bmff_hash.verify_structure_hash(
+            &mut reader,
+            &structure,
+            Some("sha256"),
+            &crate::Context::default(),
+        )
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    #[test]
+    fn direct_timed_media_verifies_and_rejects_bad_samples_or_missing_tracks() {
+        let (mut file, root) = build_timed_media(b"hello sample data", true);
+        let hash = tm_assertion(root, 1);
+        verify_direct(&hash, &file).expect("verify sample ranges through sink");
+        *file.last_mut().expect("sample") ^= 1;
+        assert!(matches!(
+            verify_direct(&hash, &file),
+            Err(Error::HashMismatch(_))
+        ));
+        let (file, root) = build_timed_media(b"hello sample data", false);
+        assert!(matches!(
+            verify_direct(&tm_assertion(root, 1), &file),
+            Err(Error::HashMismatch(_))
+        ));
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    #[test]
+    fn direct_timed_media_hashes_fixed_and_variable_samples_in_chunk_order() {
+        for (sample, sizes, fixed) in [
+            (&b"hello sample data"[..], vec![5, 0, 12], false),
+            (&b"0123456789abcdef"[..], vec![4; 4], true),
+        ] {
+            let (file, root) = build_timed_media_samples(sample, true, &sizes, fixed);
+            verify_direct(&tm_assertion(root, 1), &file)
+                .expect("hash concatenated samples without reading payloads separately");
+        }
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    #[test]
+    fn direct_mdat_fixed_and_variable_blocks_verify_root_and_payload_order() {
+        let (mut hash, _, bytes) = bmff_merkle_reorder_fixture();
+        hash.add_exclusions(&mut vec![ExclusionsMap::new("/uuid".into())]);
+        let mut payload = vec![0; 8];
+        payload.extend_from_slice(&bytes[16..]);
+        let mut file = tm_box(b"ftyp", b"isom\x00\x00\x00\x00isom");
+        file.extend_from_slice(&tm_box(b"mdat", &payload));
+        verify_direct(&hash, &file).expect("fixed-block root");
+        let maps = hash.merkle.as_mut().expect("maps");
+        maps[0].fixed_block_size = None;
+        maps[0].variable_block_sizes = Some(vec![8, 8]);
+        verify_direct(&hash, &file).expect("variable-block root");
+        let len = file.len();
+        file[len - 16..].rotate_left(8);
+        assert!(matches!(
+            verify_direct(&hash, &file),
+            Err(Error::HashMismatch(_))
+        ));
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    #[test]
+    fn direct_mdat_rejects_aggregate_plan_before_expanding_all_leaf_ranges() {
+        let mut hash = BmffHash::new("test", "sha256", None);
+        hash.add_exclusions(&mut vec![ExclusionsMap::new("/uuid".into())]);
+        hash.set_merkle(
+            (0..2)
+                .map(|local_id| MerkleMap {
+                    unique_id: local_id,
+                    local_id,
+                    count: 20_000,
+                    alg: Some("sha256".into()),
+                    init_hash: None,
+                    hashes: VecByteBuf(vec![ByteBuf::from(vec![0; 32])]),
+                    fixed_block_size: Some(2),
+                    variable_block_sizes: None,
+                })
+                .collect(),
+        );
+        // Each map is well below the existing per-map digest limit. Their
+        // simultaneous range/span/index tables exceed the aggregate plan limit.
+        let payload = vec![0; 40_008];
+        let file = [
+            tm_box(b"ftyp", b"isom\x00\x00\x00\x00isom"),
+            tm_box(b"mdat", &payload),
+            tm_box(b"mdat", &payload),
+        ]
+        .concat();
+        let result = verify_direct(&hash, &file);
+        assert!(
+            matches!(result, Err(Error::InvalidAsset(ref message)) if message.contains("verification plan memory")),
+            "expected aggregate plan rejection before hashing: {result:?}"
+        );
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    #[test]
+    fn direct_file_hash_preserves_indexed_subset_offset_semantics() {
+        let file = [
+            tm_box(b"ftyp", b"isom\x00\x00\x00\x00isom"),
+            tm_box(b"free", &[1; 16]),
+            tm_box(b"free", &[2; 16]),
+            tm_box(b"mdat", &[3; 16]),
+        ]
+        .concat();
+        let mut hash = BmffHash::new("test", "sha256", None);
+        let mut exclusion = ExclusionsMap::new("/free[2]".into());
+        exclusion.subset = Some(vec![SubsetMap {
+            offset: 0,
+            length: 8,
+        }]);
+        hash.add_exclusions(&mut vec![exclusion]);
+        hash.gen_hash_from_stream(&mut Cursor::new(&file))
+            .expect("legacy subset hash");
+        verify_direct(&hash, &file).expect("direct subset hash matches legacy offsets");
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    fn direct_proof_box(proof: &BmffMerkleMap) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        crate::asset_handlers::bmff_io::write_c2pa_box(
+            &mut bytes,
+            &[],
+            crate::asset_handlers::bmff_io::MERKLE,
+            &c2pa_cbor::to_vec(proof).expect("proof CBOR"),
+            0,
+        )
+        .expect("proof box");
+        bytes
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    #[test]
+    fn direct_mdat_rejects_reordered_proof_boxes() {
+        let (mut hash, proofs, bytes) = bmff_merkle_reorder_fixture();
+        hash.add_exclusions(&mut vec![ExclusionsMap::new("/uuid".into())]);
+        let mut payload = vec![0; 8];
+        payload.extend_from_slice(&bytes[16..]);
+        let prefix = [
+            tm_box(b"ftyp", b"isom\x00\x00\x00\x00isom"),
+            tm_box(b"mdat", &payload),
+        ]
+        .concat();
+        let boxes: Vec<_> = proofs.iter().map(direct_proof_box).collect();
+        let honest = [prefix.clone(), boxes[0].clone(), boxes[1].clone()].concat();
+        verify_direct(&hash, &honest).expect("ordered proofs");
+        let reordered = [prefix, boxes[1].clone(), boxes[0].clone()].concat();
+        assert!(matches!(
+            verify_direct(&hash, &reordered),
+            Err(Error::HashMismatch(_))
+        ));
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    #[test]
+    fn direct_fragmented_flat_file_verifies_initialization_and_fragment() {
+        let proof = BmffMerkleMap {
+            unique_id: 0,
+            local_id: 0,
+            location: 0,
+            hashes: None,
+        };
+        let prefix = [
+            tm_box(b"ftyp", b"isom\x00\x00\x00\x00isom"),
+            direct_proof_box(&proof),
+        ]
+        .concat();
+        let start = prefix.len() as u64;
+        let mut file = [
+            prefix,
+            tm_box(b"moof", &[]),
+            tm_box(b"mdat", b"fragment payload"),
+        ]
+        .concat();
+        let mut hash = BmffHash::new("test", "sha256", None);
+        hash.add_exclusions(&mut vec![ExclusionsMap::new("/uuid".into())]);
+        let exclusions = parser::exclusions(&mut Cursor::new(&file), &hash.exclusions, true)
+            .expect("fragment exclusions");
+        let mut init_exclusions = exclusions.clone();
+        init_exclusions.push(HashRange::new(start, file.len() as u64 - start));
+        let init_hash = hash_stream_by_alg(
+            "sha256",
+            &mut Cursor::new(&file),
+            Some(init_exclusions),
+            true,
+        )
+        .expect("initialization hash");
+        let mut fragment_exclusions = exclusions;
+        fragment_exclusions.push(HashRange::new(0, start));
+        let fragment_hash = hash_stream_by_alg(
+            "sha256",
+            &mut Cursor::new(&file),
+            Some(fragment_exclusions),
+            true,
+        )
+        .expect("fragment hash");
+        hash.set_merkle(vec![MerkleMap {
+            unique_id: 0,
+            local_id: 0,
+            count: 1,
+            alg: Some("sha256".into()),
+            init_hash: Some(ByteBuf::from(init_hash)),
+            hashes: VecByteBuf(vec![ByteBuf::from(fragment_hash)]),
+            fixed_block_size: None,
+            variable_block_sizes: None,
+        }]);
+        hash.verify_stream_hash(&mut Cursor::new(&file), None)
+            .expect("legacy fragmented verification");
+        verify_direct(&hash, &file).expect("direct initialization and fragment");
+        *file.last_mut().expect("fragment byte") ^= 1;
+        assert!(matches!(
+            verify_direct(&hash, &file),
+            Err(Error::HashMismatch(_))
+        ));
     }
 
     #[test]

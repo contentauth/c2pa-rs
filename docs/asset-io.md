@@ -105,15 +105,25 @@ selectors and Merkle proof boxes used during store verification. If no embedded
 manifest is present, the remote reference is read from that structure's XMP.
 Existing manifest and signature validation still runs.
 
-This is a single container parse, not a forward-only read: building the structure,
-reading metadata, and hashing asset ranges may seek. Timed-media sample tables
-still use `BmffSampleReader`, as described below. Formats served only by legacy
-handlers retain their existing read path.
+Verification plans the binding's hash spans before reading payload bytes.
+`Structure::read` then delivers those bytes to the same `SpanHasher` sink used
+for direct saves. All box hashes, or a BMFF file hash and its Merkle leaves, are
+computed together in one read pass; excluded regions the sink does not need are
+skipped. Expected digests and Merkle proofs are checked after that pass.
+
+This is a single container parse and payload-hashing pass, not forward-only I/O:
+building the structure and reading metadata may seek. Timed-media sample tables
+still use `BmffSampleReader`, as described below, but sample payloads are hashed
+by the sink. Formats served only by legacy handlers retain their existing read
+path. Progress and cancellation are reported while the sink consumes bytes.
+
+BMFF verification rejects hash plans whose estimated storage exceeds 32 MiB,
+before expanding their leaf or chunk tables. This bounds planning allocations,
+not total parser memory or process memory.
 
 ## BMFF hashing and verification
 
-`BmffHash` (`sdk/src/assertions/bmff_hash/`) keeps its hashing, Merkle and
-verification code in one copy and reads boxes through one of two parsers:
+`BmffHash` (`sdk/src/assertions/bmff_hash/`) reads boxes through one of two parsers:
 
 - `asset_io_parser.rs`, with `unstable_asset_io`: the box tree from `Structure::walk`
   and the Merkle proof boxes from the structure's items. Exclusion selectors,
@@ -124,8 +134,8 @@ verification code in one copy and reads boxes through one of two parsers:
 
 Tests build both and require them to report the same boxes, Merkle proof
 boxes and exclusion ranges on every BMFF fixture, on assets with flat-file
-Merkle proof boxes and on signed fragments. Since everything downstream is
-shared, the two paths then produce the same hashes, proofs and results.
+Merkle proof boxes and on signed fragments. The direct-read sink and stream
+verification paths must produce the same hashes, proofs and results.
 
 Still read through `bmff_io.rs` either way, until asset-io provides them:
 timed-media sample tables (`BmffSampleReader`), and the framing of Merkle
