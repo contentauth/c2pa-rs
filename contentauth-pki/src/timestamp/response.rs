@@ -238,27 +238,25 @@ pub(crate) fn signed_data_from_time_stamp_response(
 pub(crate) fn signed_data_and_bytes_from_time_stamp_response(
     ts_resp: &[u8],
 ) -> Result<Option<(SignedData, Vec<u8>)>, VerificationErrorKind> {
-    let time_stamp_token = if let Ok(ts) = Constructed::decode(ts_resp, bcder::Mode::Der, |cons| {
-        TimeStampResp::take_from(cons)
-    })
-    .map_err(|e| VerificationErrorKind::DecodeError(e.to_string()))
-    {
-        if ts.status.status == PkiStatus::Granted || ts.status.status == PkiStatus::GrantedWithMods
-        {
-            ts.time_stamp_token
-        } else {
-            return Err(VerificationErrorKind::DecodeError(
-                "time stamp status not granted".to_string(),
-            ));
+    let response = Constructed::decode(ts_resp, bcder::Mode::Der, TimeStampResp::take_from);
+
+    let time_stamp_token = match response {
+        Ok(response) => {
+            if !matches!(
+                response.status.status,
+                PkiStatus::Granted | PkiStatus::GrantedWithMods
+            ) {
+                return Err(VerificationErrorKind::DecodeError(
+                    "time stamp status not granted".to_string(),
+                ));
+            }
+
+            response.time_stamp_token
         }
-    } else if let Ok(ts) = Constructed::decode(ts_resp, bcder::Mode::Der, |cons| {
-        TimeStampToken::take_opt_from(cons)
-    }) {
-        ts
-    } else {
-        return Err(VerificationErrorKind::DecodeError(
-            "no time stamp found".to_string(),
-        ));
+
+        // Only try a bare CMS token when the input is not a timestamp response.
+        Err(_) => Constructed::decode(ts_resp, bcder::Mode::Der, TimeStampToken::take_opt_from)
+            .map_err(|_| VerificationErrorKind::DecodeError("no time stamp found".to_string()))?,
     };
 
     let Some(token) = &time_stamp_token else {
