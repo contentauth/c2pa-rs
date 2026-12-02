@@ -282,7 +282,20 @@ pub fn verify_time_stamp(
 
 /// Extract the first TSA signer's certificate without verifying or trusting it.
 /// Supports issuer/serial and strictly decoded subject-key-identifier signer IDs.
+///
+/// Use [`contentauth_pki::timestamp::verification::signer_certificate_from_token`]
+/// for the same unverified lookup, mapping its error to host reporting as needed.
+#[deprecated(
+    since = "0.93.0",
+    note = "Use `contentauth_pki::timestamp::verification::signer_certificate_from_token()` instead; the returned certificate is unverified and not trusted. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
 pub fn tsa_signer_cert_der_from_token(ts: &[u8]) -> Result<Option<Vec<u8>>, TimeStampError> {
+    tsa_signer_cert_der_from_token_with_sdk_errors(ts)
+}
+
+pub(crate) fn tsa_signer_cert_der_from_token_with_sdk_errors(
+    ts: &[u8],
+) -> Result<Option<Vec<u8>>, TimeStampError> {
     signer_certificate_from_token(ts).map_err(Into::into)
 }
 
@@ -498,7 +511,10 @@ mod rsa_pss_ski_regression {
     fn rsa_profiles_and_ski_signers_reach_normal_tsa_trust_validation() {
         for token in [PS256, PS384, PS512, PKCS1] {
             let mut sd = decode(token);
-            let cert_der = tsa_signer_cert_der_from_token(token).unwrap().unwrap();
+            let cert_der = tsa_signer_cert_der_from_token_with_sdk_errors(token)
+                .unwrap()
+                .unwrap();
+
             let pem = pem::encode(&pem::Pem::new("CERTIFICATE", cert_der));
             let mut policy = CertificateTrustPolicy::new();
             policy
@@ -599,7 +615,10 @@ mod rsa_pss_ski_regression {
     #[test]
     fn both_signer_lookup_sites_accept_ski_and_preserve_issuer_serial() {
         let mut sd = decode(PS256);
-        let expected = tsa_signer_cert_der_from_token(PS256).unwrap().unwrap();
+        let expected = tsa_signer_cert_der_from_token_with_sdk_errors(PS256)
+            .unwrap()
+            .unwrap();
+
         assert!(verify(PS256).0.is_ok());
         let extension = certificate(&sd)
             .tbs_certificate
@@ -618,7 +637,7 @@ mod rsa_pss_ski_regression {
         sd.signer_infos = SignerInfos(vec![signer.clone()].try_into().unwrap());
         let token = encode(&sd);
         assert_eq!(
-            tsa_signer_cert_der_from_token(&token).unwrap(),
+            tsa_signer_cert_der_from_token_with_sdk_errors(&token).unwrap(),
             Some(expected)
         );
         let (result, log) = verify(&token);
@@ -647,7 +666,11 @@ mod rsa_pss_ski_regression {
                 }
             });
             let token = encode(&changed);
-            assert!(tsa_signer_cert_der_from_token(&token).unwrap().is_none());
+
+            assert!(tsa_signer_cert_der_from_token_with_sdk_errors(&token)
+                .unwrap()
+                .is_none());
+
             assert!(matches!(verify(&token).0, Err(TimeStampError::InvalidData)));
         }
 
@@ -656,7 +679,11 @@ mod rsa_pss_ski_regression {
         );
         sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
         let token = encode(&sd);
-        assert!(tsa_signer_cert_der_from_token(&token).unwrap().is_none());
+
+        assert!(tsa_signer_cert_der_from_token_with_sdk_errors(&token)
+            .unwrap()
+            .is_none());
+
         assert!(matches!(verify(&token).0, Err(TimeStampError::InvalidData)));
     }
 }
@@ -693,7 +720,7 @@ mod tests {
         ));
 
         // A non-SEQUENCE is treated as an absent optional token by lookup.
-        assert!(tsa_signer_cert_der_from_token(b"not DER")
+        assert!(tsa_signer_cert_der_from_token_with_sdk_errors(b"not DER")
             .expect("non-SEQUENCE is treated as an absent token")
             .is_none());
     }
@@ -720,7 +747,10 @@ pub(crate) mod message_imprint_regression {
     };
     use x509_cert::{der::Decode as DerDecode, time::Time, Certificate};
 
-    use super::{generalized_time_to_datetime, tsa_signer_cert_der_from_token, verify_time_stamp};
+    use super::{
+        generalized_time_to_datetime, tsa_signer_cert_der_from_token_with_sdk_errors,
+        verify_time_stamp,
+    };
     use crate::{
         crypto::{
             cose::{CertificateTrustPolicy, TrustAnchorType},
@@ -1044,7 +1074,7 @@ pub(crate) mod message_imprint_regression {
                     },
                 );
 
-                let cert_der = super::tsa_signer_cert_der_from_token(&token)
+                let cert_der = super::tsa_signer_cert_der_from_token_with_sdk_errors(&token)
                     .unwrap()
                     .unwrap();
                 let cert = Certificate::from_der(&cert_der).unwrap();
@@ -1094,7 +1124,7 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-            let certificate = super::tsa_signer_cert_der_from_token(&token)
+            let certificate = super::tsa_signer_cert_der_from_token_with_sdk_errors(&token)
                 .unwrap()
                 .unwrap();
             let (_, parsed) = x509_parser::parse_x509_certificate(&certificate).unwrap();
@@ -1216,7 +1246,8 @@ pub(crate) mod message_imprint_regression {
                 ..TokenOptions::default()
             },
         );
-        let signer_der = tsa_signer_cert_der_from_token(&token)
+
+        let signer_der = tsa_signer_cert_der_from_token_with_sdk_errors(&token)
             .unwrap()
             .expect("token carries its signer certificate");
         let signer_pem = X509::from_der(&signer_der).unwrap().to_pem().unwrap();
@@ -1270,7 +1301,8 @@ pub(crate) mod message_imprint_regression {
                 ..TokenOptions::default()
             },
         );
-        let signer_der = tsa_signer_cert_der_from_token(&token)
+
+        let signer_der = tsa_signer_cert_der_from_token_with_sdk_errors(&token)
             .unwrap()
             .expect("token carries its signer certificate");
         let signer_pem = X509::from_der(&signer_der).unwrap().to_pem().unwrap();
@@ -1500,9 +1532,11 @@ pub(crate) mod message_imprint_regression {
             TimeStampError::DecodeError(_)
         ));
         assert!(
-            super::tsa_signer_cert_der_from_token(&encode_token(&missing))
-                .unwrap()
-                .is_none()
+            crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(
+                &encode_token(&missing)
+            )
+            .unwrap()
+            .is_none()
         );
         for content in [None, Some(der::asn1::OctetString::new([0x30, 0]).unwrap())] {
             let mut broken = sd.clone();
@@ -1535,9 +1569,11 @@ pub(crate) mod message_imprint_regression {
             Err(TimeStampError::InvalidData)
         ));
         assert!(
-            super::tsa_signer_cert_der_from_token(&encode_token(&no_signers))
-                .unwrap()
-                .is_none()
+            crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(
+                &encode_token(&no_signers)
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -1637,7 +1673,11 @@ pub(crate) mod message_imprint_regression {
                 ..Default::default()
             },
         );
-        let expected = super::tsa_signer_cert_der_from_token(&token)
+
+        let expected =
+            crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(
+                &token,
+            )
             .unwrap()
             .unwrap();
         for raw_extension in [false, true] {
@@ -1673,7 +1713,10 @@ pub(crate) mod message_imprint_regression {
             sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
             let token = encode_token(&sd);
             assert_eq!(
-                super::tsa_signer_cert_der_from_token(&token).unwrap(),
+                crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(
+                    &token
+                )
+                .unwrap(),
                 if raw_extension {
                     None
                 } else {
@@ -1712,7 +1755,11 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-            let cert = super::tsa_signer_cert_der_from_token(&token)
+
+            let cert =
+                crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(
+                    &token,
+                )
                 .unwrap()
                 .unwrap();
             let pem = openssl::x509::X509::from_der(&cert)
@@ -1876,7 +1923,7 @@ pub(crate) mod message_imprint_regression {
                     },
                 );
 
-                let tsa = crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token(&token)
+                let tsa = crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(&token)
                     .unwrap()
                     .unwrap();
 
@@ -2077,7 +2124,11 @@ pub(crate) mod message_imprint_regression {
                 ..Default::default()
             },
         );
-        let cert = super::tsa_signer_cert_der_from_token(&token)
+
+        let cert =
+            crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(
+                &token,
+            )
             .unwrap()
             .unwrap();
         let pem = openssl::x509::X509::from_der(&cert)
@@ -2162,9 +2213,10 @@ pub(crate) mod message_imprint_regression {
             assert!(log.has_status(TIMESTAMP_VALIDATED));
             assert!(log.has_status(TIMESTAMP_UNTRUSTED));
             if valid_profile {
-                let cert = super::tsa_signer_cert_der_from_token(&token)
+                let cert = crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(&token)
                     .unwrap()
                     .unwrap();
+
                 let pem = openssl::x509::X509::from_der(&cert)
                     .unwrap()
                     .to_pem()
@@ -2200,9 +2252,11 @@ pub(crate) mod message_imprint_regression {
                     ..Default::default()
                 },
             );
-            assert!(super::tsa_signer_cert_der_from_token(&token)
-                .unwrap()
-                .is_some());
+            assert!(
+                super::tsa_signer_cert_der_from_token_with_sdk_errors(&token)
+                    .unwrap()
+                    .is_some()
+            );
             assert!(verify_time_stamp(
                 &token,
                 DATA,
@@ -2227,9 +2281,11 @@ pub(crate) mod message_imprint_regression {
                 };
                 id.serial_number = der::asn1::Int::new(opposite).unwrap();
                 sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
-                assert!(super::tsa_signer_cert_der_from_token(&encode_token(&sd))
-                    .unwrap()
-                    .is_none());
+                assert!(
+                    super::tsa_signer_cert_der_from_token_with_sdk_errors(&encode_token(&sd))
+                        .unwrap()
+                        .is_none()
+                );
             }
         }
     }
@@ -2249,9 +2305,15 @@ pub(crate) mod message_imprint_regression {
             }
             sd.signer_infos = SignerInfos(vec![signer].try_into().unwrap());
             let token = encode_token(&sd);
-            assert!(super::tsa_signer_cert_der_from_token(&token)
+
+            assert!(
+                crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(
+                    &token
+                )
                 .unwrap()
-                .is_none());
+                .is_none()
+            );
+
             assert!(matches!(
                 verify_time_stamp(
                     &token,
@@ -2268,7 +2330,14 @@ pub(crate) mod message_imprint_regression {
         let other = der::Any::from_der(&tlv(0xa3, &cat(&[OID_POLICY, &[0x05, 0]]))).unwrap();
         sd.certificates = Some(vec![other].try_into().unwrap());
         let token = encode_token(&sd);
-        assert!(super::tsa_signer_cert_der_from_token(&token).is_err());
+
+        assert!(
+            crate::crypto::time_stamp::verify::tsa_signer_cert_der_from_token_with_sdk_errors(
+                &token
+            )
+            .is_err()
+        );
+
         assert!(matches!(
             check_error(&token, TIMESTAMP_UNTRUSTED),
             TimeStampError::DecodeError(_)
