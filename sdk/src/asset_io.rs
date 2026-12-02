@@ -127,6 +127,14 @@ use std::{
 use tempfile::{Builder, NamedTempFile};
 
 pub use crate::read_seek::{ReadSeek, ReadWriteSeek};
+
+/// An asset already parsed with asset-io, passed along so it is not parsed again.
+#[cfg(feature = "unstable_asset_io")]
+pub(crate) type ParsedAsset = ::asset_io::Structure;
+/// Without asset-io there is never a parsed asset to pass along.
+#[cfg(not(feature = "unstable_asset_io"))]
+pub(crate) enum ParsedAsset {}
+
 use crate::{
     error::Result,
     utils::{

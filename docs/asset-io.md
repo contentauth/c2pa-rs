@@ -16,6 +16,12 @@ Pass an empty destination stream. Optional post-sign verification may reread
 the output, and container checksum repair may read manifest segments; the
 write-time hash does not require rereading the output.
 
+`Builder::sign` parses the source once and shares that `Structure`: the source's
+XMP instance ID, the auto-added parent ingredient (its XMP, embedded or remote
+manifest, and the validation of its hard binding) and the save all use it. A
+source the container can't parse is left to each step, which fails or falls back
+as it would on its own.
+
 ### Hard bindings
 
 This path preserves an explicitly supplied DataHash, BoxHash, or BMFF binding and its

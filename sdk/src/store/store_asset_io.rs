@@ -91,7 +91,7 @@ impl ContainerHandler for OpaqueHandler {
 }
 
 /// Parse `input` with `handler`.
-pub(super) fn open_structure(
+pub(crate) fn open_structure(
     handler: Arc<dyn ContainerHandler>,
     input: &mut dyn ReadSeek,
 ) -> Result<Structure> {
@@ -100,6 +100,43 @@ pub(super) fn open_structure(
 }
 
 impl Store {
+    /// [`load_jumbf_from_stream`](Self::load_jumbf_from_stream) for an asset
+    /// already parsed: its embedded store, or else the remote manifest its XMP
+    /// points to, with that URL.
+    #[async_generic(async_signature(
+        stream: &mut dyn ReadSeek,
+        structure: &Structure,
+        context: &Context,
+    ))]
+    pub(crate) fn load_jumbf_from_structure(
+        stream: &mut dyn ReadSeek,
+        structure: &Structure,
+        context: &Context,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        match read_c2pa_from_structure(structure, stream) {
+            Ok(manifest) => Ok((manifest, None)),
+            Err(Error::JumbfNotFound) => {
+                let mut input = &mut *stream;
+                let remote = structure
+                    .xmp(&mut input)
+                    .map_err(asset_io_error)?
+                    .and_then(|xmp| extract_provenance(&String::from_utf8_lossy(&xmp)));
+                match remote {
+                    Some(url) => {
+                        let manifest = if _sync {
+                            Self::handle_remote_manifest(&url, context)
+                        } else {
+                            Self::handle_remote_manifest_async(&url, context).await
+                        };
+                        manifest.map(|manifest| (manifest, Some(url)))
+                    }
+                    None => Err(Error::JumbfNotFound),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     #[async_generic(async_signature(
         format: &str,
         stream: &mut dyn ReadSeek,
@@ -114,30 +151,10 @@ impl Store {
         validation_log: &mut StatusTracker,
         context: &Context,
     ) -> Result<Self> {
-        let loaded = match read_c2pa_from_structure(structure, stream) {
-            Ok(manifest) => Ok((manifest, None)),
-            Err(Error::JumbfNotFound) => {
-                let mut input = &mut *stream;
-                let remote = structure
-                    .xmp(&mut input)
-                    .map_err(asset_io_error)
-                    .map(|xmp| {
-                        xmp.and_then(|xmp| extract_provenance(&String::from_utf8_lossy(&xmp)))
-                    });
-                match remote {
-                    Ok(Some(url)) => {
-                        let manifest = if _sync {
-                            Self::handle_remote_manifest(&url, context)
-                        } else {
-                            Self::handle_remote_manifest_async(&url, context).await
-                        };
-                        manifest.map(|manifest| (manifest, Some(url)))
-                    }
-                    Ok(None) => Err(Error::JumbfNotFound),
-                    Err(error) => Err(error),
-                }
-            }
-            Err(error) => Err(error),
+        let loaded = if _sync {
+            Self::load_jumbf_from_structure(stream, structure, context)
+        } else {
+            Self::load_jumbf_from_structure_async(stream, structure, context).await
         };
         let (manifest, remote_url) = loaded.inspect_err(|error| {
             log_item!("asset", "error loading file", "load_from_asset")
@@ -347,6 +364,35 @@ impl Store {
         signer: &dyn Signer,
         context: &Context,
     ) -> Result<Vec<u8>> {
+        if _sync {
+            self.sign_with_parsed_asset_io(format, input, None, output, signer, context)
+        } else {
+            self.sign_with_parsed_asset_io_async(format, input, None, output, signer, context)
+                .await
+        }
+    }
+
+    /// [`sign_with_asset_io`](Self::sign_with_asset_io) with `input` already
+    /// parsed by the context's container handler for `format`, if `parsed` is
+    /// given, so it is not parsed again.
+    #[async_generic(async_signature(
+        &mut self,
+        format: &str,
+        input: &mut dyn ReadSeek,
+        parsed: Option<Structure>,
+        output: &mut dyn ReadWriteSeek,
+        signer: &dyn AsyncSigner,
+        context: &Context,
+    ))]
+    pub(crate) fn sign_with_parsed_asset_io(
+        &mut self,
+        format: &str,
+        input: &mut dyn ReadSeek,
+        parsed: Option<Structure>,
+        output: &mut dyn ReadWriteSeek,
+        signer: &dyn Signer,
+        context: &Context,
+    ) -> Result<Vec<u8>> {
         let io = context.io();
         let handler = io.container_handler(format);
         if handler.is_none() && io.handler(format).is_some() {
@@ -383,8 +429,15 @@ impl Store {
         }
 
         // An asset with no container handler is copied unchanged.
-        let handler = handler.unwrap_or_else(|| Arc::new(OpaqueHandler));
-        let structure = open_structure(handler, input)?;
+        let structure = match (handler, parsed) {
+            (Some(_), Some(structure)) => {
+                input.rewind()?;
+                structure
+            }
+            (handler, _) => {
+                open_structure(handler.unwrap_or_else(|| Arc::new(OpaqueHandler)), input)?
+            }
+        };
         let manifest_only = structure.container_id() == ::asset_io::containers::c2pa::ID;
         let xmp = provenance_xmp(&structure, input, remote_url.as_deref())?;
         // Any existing store is removed, and replaced by `store` if given.
@@ -2452,6 +2505,74 @@ mod tests {
             self.parses
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Arc::clone(&self.handler).parse_async(io)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn builder_sign_parses_the_source_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bmff = bmff_fixture_with_mdats(&[4096]);
+        for (format, source) in [FIXTURES[0], FIXTURES[1], ("video/mp4", bmff.as_slice())] {
+            let parses = Arc::new(AtomicUsize::new(0));
+            let context = test_context()
+                .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
+                .unwrap()
+                .with_io_handler(CountingContainer {
+                    handler: ::asset_io::HandlerRegistry::builtin()
+                        .handler(format)
+                        .unwrap()
+                        .clone(),
+                    parses: Arc::clone(&parses),
+                })
+                .into_shared();
+            let signer = test_signer(SigningAlg::Ed25519);
+            let edit = || {
+                let mut builder = crate::Builder::from_shared_context(&context);
+                builder.set_intent(crate::BuilderIntent::Edit);
+                builder
+            };
+
+            // The first edit has no parent manifest; the second validates one.
+            let mut first = Cursor::new(Vec::new());
+            edit()
+                .sign(
+                    signer.as_ref(),
+                    format,
+                    &mut Cursor::new(source),
+                    &mut first,
+                )
+                .unwrap();
+            assert_eq!(parses.swap(0, Ordering::SeqCst), 1, "{format}");
+
+            let mut second = Cursor::new(Vec::new());
+            edit()
+                .sign_async(
+                    crate::utils::test_signer::async_test_signer(SigningAlg::Ed25519).as_ref(),
+                    format,
+                    &mut Cursor::new(first.get_ref()),
+                    &mut second,
+                )
+                .await
+                .unwrap();
+            assert_eq!(parses.swap(0, Ordering::SeqCst), 1, "{format} with parent");
+
+            let reader = Reader::from_context(test_context())
+                .with_stream(format, Cursor::new(second.get_ref()))
+                .unwrap();
+            assert_ne!(
+                reader.validation_state(),
+                ValidationState::Invalid,
+                "{format}: {:?}",
+                reader.validation_status()
+            );
+            let parent = reader.active_manifest().unwrap().ingredients()[0].clone();
+            assert_eq!(
+                parent.validation_results().map(|r| r.validation_state()),
+                Some(ValidationState::Trusted),
+                "{format}: the parent's binding validates through the shared parse"
+            );
         }
     }
 

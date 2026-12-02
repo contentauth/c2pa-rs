@@ -1377,7 +1377,7 @@ impl Store {
         context: &Context,
         embedded: bool,
     ))]
-    pub(super) fn from_manifest_data_and_asset(
+    pub(crate) fn from_manifest_data_and_asset(
         c2pa_data: &[u8],
         asset_data: &mut ClaimAssetData<'_>,
         validation_log: &mut StatusTracker,

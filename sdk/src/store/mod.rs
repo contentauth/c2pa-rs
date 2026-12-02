@@ -23,6 +23,8 @@ mod store_io;
 mod store_signature;
 mod store_verify;
 
+#[cfg(feature = "unstable_asset_io")]
+pub(crate) use self::store_asset_io::open_structure;
 pub(crate) use self::store_verify::StoreValidationInfo;
 pub use self::{invalid_claim::InvalidClaimError, store_core::Store};
 

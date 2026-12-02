@@ -2318,6 +2318,7 @@ impl Builder {
         claim: &mut Claim,
         format: &str,
         stream: &mut R,
+        parsed: Option<&crate::asset_io::ParsedAsset>,
     ) -> Result<&mut Self>
     where
         R: Read + Seek + Send,
@@ -2360,7 +2361,7 @@ impl Builder {
                 archive_ingredient.merge(&ingredient);
                 archive_ingredient
             } else {
-                ingredient.with_stream(format, stream, &self.context)?
+                ingredient.with_parsed_stream(format, stream, parsed, &self.context)?
             };
 
             let uri = ingredient.add_to_claim(
@@ -3240,13 +3241,29 @@ impl Builder {
         let mut claim = self.to_claim()?;
         claim.format = Some(format.clone());
 
-        if let Some(instance_id) =
-            XmpInfo::from_source_with_context(source, &format, &self.context).instance_id
-        {
+        // Parse the source once, for its XMP, its parent ingredient and the save. One
+        // that won't parse is left to each of them, to fail or fall back as they do.
+        #[cfg(feature = "unstable_asset_io")]
+        let parsed = self
+            .context
+            .io()
+            .container_handler(&format)
+            .and_then(|handler| crate::store::open_structure(handler, source).ok());
+        #[cfg(not(feature = "unstable_asset_io"))]
+        let parsed: Option<crate::asset_io::ParsedAsset> = None;
+
+        let xmp = match &parsed {
+            #[cfg(feature = "unstable_asset_io")]
+            Some(structure) => XmpInfo::from_xmp(
+                crate::asset_handlers::asset_io_adapter::read_xmp_from_structure(structure, source),
+            ),
+            _ => XmpInfo::from_source_with_context(source, &format, &self.context),
+        };
+        if let Some(instance_id) = xmp.instance_id {
             claim.instance_id = instance_id;
         }
 
-        self.maybe_add_parent(&mut claim, &format, source)?;
+        self.maybe_add_parent(&mut claim, &format, source, parsed.as_ref())?;
 
         // generate thumbnail if we don't already have one
         #[cfg(feature = "add_thumbnails")]
@@ -3271,10 +3288,17 @@ impl Builder {
         // sign and write our store to to the output image file
         #[cfg(feature = "unstable_asset_io")]
         let saved = if _sync {
-            store.sign_with_asset_io(&format, source, dest, signer, &self.context)
+            store.sign_with_parsed_asset_io(&format, source, parsed, dest, signer, &self.context)
         } else {
             store
-                .sign_with_asset_io_async(&format, source, dest, signer, &self.context)
+                .sign_with_parsed_asset_io_async(
+                    &format,
+                    source,
+                    parsed,
+                    dest,
+                    signer,
+                    &self.context,
+                )
                 .await
         };
         #[cfg(not(feature = "unstable_asset_io"))]

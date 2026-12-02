@@ -254,11 +254,18 @@ impl C2paReader for AssetIoAdapter {
     }
 
     fn read_xmp(&self, input_stream: &mut dyn ReadSeek) -> Option<String> {
-        let mut input = input_stream;
-        let s = self.parse(&mut *input).ok()?;
-        let xmp = s.xmp(&mut input).ok()??;
-        Some(String::from_utf8_lossy(&xmp).into_owned())
+        let s = self.parse(&mut *input_stream).ok()?;
+        read_xmp_from_structure(&s, input_stream)
     }
+}
+
+/// The XMP of the parsed asset `s`, if it has any that can be read.
+pub(crate) fn read_xmp_from_structure(
+    s: &Structure,
+    mut input: &mut dyn ReadSeek,
+) -> Option<String> {
+    let xmp = s.xmp(&mut input).ok()??;
+    Some(String::from_utf8_lossy(&xmp).into_owned())
 }
 
 pub(crate) fn read_c2pa_from_structure(
