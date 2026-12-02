@@ -743,14 +743,14 @@ mod tests {
 
         for (value, expected) in cases {
             aia.extn_value = x509_cert::der::asn1::OctetString::new(value)?;
-            certificate.tbs_certificate.extensions = Some(vec![aia.clone()].into());
+            certificate.tbs_certificate.extensions = Some(vec![aia.clone()]);
             let mut der = certificate.to_der()?;
             der.extend_from_slice(b"trailing");
             let parsed = ParsedCertificate::from_der(&der)?;
             assert_eq!(responder_uris(&parsed), expected);
         }
 
-        certificate.tbs_certificate.extensions = Some(vec![aia.clone(), aia].into());
+        certificate.tbs_certificate.extensions = Some(vec![aia.clone(), aia]);
         let der = certificate.to_der()?;
         assert_eq!(
             responder_uris(&ParsedCertificate::from_der(&der)?),
