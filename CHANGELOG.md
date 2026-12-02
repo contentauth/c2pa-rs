@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 As of December 2025 and until the 1.0.0 version is released, the CAI team will only make minor version changes (incrementing the `x` in `0.x.0`) if breaking changes are made. Features will now result in a patch version change (incrementing the `y` in `0.x.y`). This brings us into closer compliance with typical SemVer practice (and follows the default behavior of [`release-plz`](https://release-plz.dev/docs/config#the-features_always_increment_minor-field).
 
+## [0.92.4](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.3...c2pa-v0.92.4)
+_01 December 2026_
+
+### Fixed
+
+* Write `[Content_Types].xml` for proper OPC support (Office formats) (backport #3139) ([#3164](https://github.com/contentauth/c2pa-rs/pull/3164))
+* Normalize zip headers before hashing (backport #3150) ([#3163](https://github.com/contentauth/c2pa-rs/pull/3163))
+* Replacing manifest in ZIP instead of removing last file entry (backport #3129) ([#3155](https://github.com/contentauth/c2pa-rs/pull/3155))
+* Bump ed25519-dalek to 3.0 to clear RUSTSEC-2026-0620 (backport #3158) ([#3161](https://github.com/contentauth/c2pa-rs/pull/3161))
+
 ## [0.92.3](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.2...c2pa-v0.92.3)
 _25 November 2026_
 
