@@ -415,7 +415,7 @@ mod tests {
                 vec![aia]
             },
         ] {
-            leaf.tbs_certificate.extensions = Some(extensions.into());
+            leaf.tbs_certificate.extensions = Some(extensions);
             let chain = vec![leaf.to_der().unwrap(), certs[1].clone()];
             assert!(process_ocsp_responders(&chain, 0).is_none());
             let (resolver, requests) = resolver(Reply::Bytes);
