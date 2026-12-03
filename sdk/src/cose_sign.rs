@@ -250,8 +250,12 @@ impl AsyncCoseSigner for AsyncSignerWrapper<'_> {
             .map_err(|e| RawSignerError::InternalError(e.to_string()))
     }
 
-    async fn ocsp_responses(&self) -> Vec<Vec<u8>> {
-        self.0.ocsp_vals().await
+    fn reserve_size(&self) -> usize {
+        self.0.reserve_size()
+    }
+
+    async fn ocsp_responses(&self) -> std::result::Result<Vec<Vec<u8>>, RawSignerError> {
+        Ok(self.0.ocsp_vals().await)
     }
 }
 

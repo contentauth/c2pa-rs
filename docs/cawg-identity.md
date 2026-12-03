@@ -40,6 +40,84 @@ The library does not currently support the following optional fields from the CA
 * `expected_claim_generator`
 * `expected_countersigners`
 
+## Asynchronous remote X.509 signing
+
+Implement `c2pa::crypto::cose::AsyncCoseSigner` and
+`c2pa::crypto::time_stamp::AsyncTimeStampProvider`, then construct
+`AsyncX509CredentialHolder::from_async_cose_signer(Box::new(signer), context)`.
+The holder implements `AsyncCredentialHolder`, so it can sign a `SignerPayload`
+directly or be passed to `AsyncIdentityAssertionBuilder::for_credential_holder`.
+Use `async_trait` on native targets and `async_trait(?Send)` on `wasm32`.
+
+The SDK constructs detached COSE, protects the certificate chain, and converts
+ECDSA DER signatures to the fixed-width COSE encoding. The provider signs the
+supplied `Sig_structure` bytes with the declared algorithm; use a remote key
+provider's **message/raw-input** mode, or hash once with the algorithm's digest
+when its API requires a precomputed digest. Do not send an unhashed message in
+digest mode or hash a digest again.
+
+`cert_chain()` returns locally available DER certificates, end-entity first.
+`reserve_size()` reports a synchronous upper bound for the **complete encoded
+COSE result**, not just the raw signature. Include the maximum signature,
+certificate chain, timestamp token, every stapled OCSP response, and CBOR/COSE
+overhead. The holder captures this bound at construction and returns
+`IdentityBuilderError::BoxSizeTooSmall` if the result exceeds it. Optional data
+must be budgeted even when a custom timestamp client has no service URL.
+
+### Timestamp and revocation behavior
+
+- The holder awaits signing, timestamping, and OCSP acquisition. Do not perform
+  blocking network I/O in provider methods or use `block_on` bridges.
+- The default timestamp provider uses the supplied `Context`'s async HTTP
+  resolver, network policy, and timeouts. Override `send_time_stamp_request`
+  to use an existing shared client with connection pooling, authentication,
+  tracing, and custom timeout policy. It receives the same `Context`.
+- A custom timestamp provider returns `Some(Ok(response))` with an RFC 3161
+  **TimeStampResp**, `None` when disabled, and `Some(Err(error))` on failure.
+  Configured failures and malformed responses fail signing; there is no
+  untimestamped retry. The SDK extracts the token and stores assertion-local
+  **`sigTst2`**, not legacy `sigTst`.
+- `ocsp_responses()` can return cached DER responses or await acquisition.
+  Return them signing-certificate first, followed by intermediate responses.
+  Return an error if required acquisition fails; an empty vector means no
+  stapling. The SDK stores the responses in COSE `rVals.ocspVals`.
+
+This API does not change the CAWG trust model. Signing successfully does not
+establish certificate trust or prove that stapled OCSP data is valid. Configure
+CAWG and TSA trust anchors and validate the resulting assertion using the
+appropriate verification context. Omitting timestamps or OCSP can affect the
+validation result.
+
+In particular, the interim `emailProtection` rules require the applicable
+certificate policies and enforce the interim cutoff. Only a trusted, associated
+timestamp can establish historical signing time. Standalone
+`X509SignatureVerifier` calls cannot use an enclosing manifest's timestamp;
+preserve assertion-local `sigTst2` when standalone validation needs that
+evidence. Manifest-associated verification can use the supported manifest
+timestamp path. Do not silently relocate or drop timestamps during migration.
+
+### Migration and example
+
+Asynchronous remote signers no longer need an `AsyncRawSigner` implementation.
+Move asynchronous signing into the SDK-level `AsyncCoseSigner` implementation;
+`c2pa-raw-crypto` remains synchronous. The existing
+`AsyncX509CredentialHolder::from_async_raw_signer(signer, cert_chain)` constructor
+is unchanged and remains appropriate for local CPU-bound signing without
+timestamp or OCSP acquisition.
+
+[`sdk/examples/async_cawg_signing.rs`](../sdk/examples/async_cawg_signing.rs)
+demonstrates the public API with an asynchronous HTTP signing endpoint, a public
+certificate chain, a complete-signature size bound, and an optional TSA URL:
+
+```sh
+cargo run -p c2pa --example async_cawg_signing -- \
+  https://signer.example/sign es256 chain.pem payload.json 32768 signature.cose \
+  https://tsa.example/timestamp
+```
+
+The endpoint protocol is illustrative; adapt its transport to the remote key
+provider. The application never needs the private key or handwritten COSE.
+
 ## Example
 
 The code in [`sdk/examples/cawg.rs`](https://github.com/contentauth/c2pa-rs/blob/main/sdk/examples/cawg.rs) provides a minimal example of signing and verifying a claim including a CAWG identity assertion. Run it by entering the command:

@@ -485,7 +485,7 @@ fn build_unprotected_header(
     let ocsp_vals = if _sync {
         signer.ocsp_responses()
     } else {
-        signer.ocsp_responses().await
+        signer.ocsp_responses().await?
     };
 
     if !ocsp_vals.is_empty() {
