@@ -33,16 +33,12 @@ jobs:
         with:
           toolchain: nightly-2026-07-12
           components: miri
-          cache: false
 
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f # v1.26.2
 
       - name: Install cargo-nextest
         run: cargo binstall --no-confirm cargo-nextest
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Set up Miri
         run: cargo miri setup
