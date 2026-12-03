@@ -19,12 +19,14 @@ use std::{
 };
 
 use async_generic::async_generic;
+use zip::ZipArchive;
 
 #[cfg(feature = "fetch_remote_manifests")]
 use crate::settings::SettingsValidate;
 use crate::{
     assertion::AssertionBase,
     assertions::{BmffHash, BoxHash, CollectionHash, DataHash},
+    asset_handlers::zip_io::opc,
     asset_io::{ObjectLocations, ObjectType, ReadSeek, ReadWriteSeek},
     claim::{Claim, ClaimAssetData, RemoteManifest},
     context::{Context, ProgressPhase},
@@ -434,7 +436,7 @@ impl Store {
 
         // sign the claim
         let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-        let sig = self.sign_claim(pc, signer, signer.reserve_size(), context.settings())?;
+        let sig = self.sign_claim(pc, signer, signer.reserve_size(), context)?;
 
         // update the provenance claim with the signature so it gets saved in the manifest
         let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
@@ -529,9 +531,9 @@ impl Store {
 
         let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
         let sig = if _sync {
-            self.sign_claim(pc, signer, signer.reserve_size(), settings)
+            self.sign_claim(pc, signer, signer.reserve_size(), context)
         } else {
-            self.sign_claim_async(pc, signer, signer.reserve_size(), settings)
+            self.sign_claim_async(pc, signer, signer.reserve_size(), context)
                 .await
         }?;
 
@@ -839,67 +841,91 @@ impl Store {
                 ));
             }
 
-            // hash all of the existing files and embed a placeholder central directory hash.
-            // this is okay because adding new file entries does not change the hashes of existing
-            // file entries. when we insert the real manifest we can go back and hash the central directory.
-            let mut new_collection_hash = None;
-            if pc.collection_hash_assertions().is_empty() {
-                let mut placeholder_collection_hash = CollectionHash::new(pc.alg().to_owned());
-                if source_is_intermediate {
+            // declare "[Content_Types].xml" for OPC packages before hashing
+            if !remove_manifests && pc.collection_hash_assertions().is_empty() {
+                let mut added = io_utils::stream_with_fs_fallback(threshold, input_len)?;
+                let changed = if source_is_intermediate {
                     intermediate_stream.rewind()?;
-                    placeholder_collection_hash.gen_zip_uri_hashes(&mut intermediate_stream)?;
+                    let mut archive = ZipArchive::new(&mut intermediate_stream)
+                        .map_err(|err| Error::InvalidAsset(err.to_string()))?;
+                    opc::add_c2pa_content_type(&mut archive, &mut added, threshold)?
                 } else {
                     input_stream.rewind()?;
-                    placeholder_collection_hash.gen_zip_uri_hashes(input_stream)?;
+                    let mut archive = ZipArchive::new(&mut *input_stream)
+                        .map_err(|err| Error::InvalidAsset(err.to_string()))?;
+                    opc::add_c2pa_content_type(&mut archive, &mut added, threshold)?
+                };
+                if changed {
+                    intermediate_stream = added;
+                    source_is_intermediate = true;
                 }
+            }
 
-                placeholder_collection_hash.set_placeholder_zip_central_directory_hash()?;
-                pc.add_assertion(&placeholder_collection_hash)?;
+            // the zip2 crate does not preserve the original file headers when doing raw copies, so
+            // writing the manifest may change the bytes.
+            // see https://github.com/zip-rs/zip2/issues/1346.
+            //
+            // to work around this, we do a first pass with an empty manifest using zip2, hash
+            // all of the files, use placeholder central directory hash, then insert the manifest
+            // and hash the central directory.
+            let needs_hash = pc.collection_hash_assertions().is_empty();
+            if needs_hash && !remove_manifests {
+                let mut rebuilt = io_utils::stream_with_fs_fallback(threshold, input_len)?;
+                let manifest_writer = io_handler
+                    .and_then(|handler| handler.get_writer(format))
+                    .ok_or(Error::UnsupportedType)?;
+                if source_is_intermediate {
+                    intermediate_stream.rewind()?;
+                    manifest_writer.remove_c2pa(&mut intermediate_stream, &mut rebuilt)?;
+                } else {
+                    input_stream.rewind()?;
+                    manifest_writer.remove_c2pa(input_stream, &mut rebuilt)?;
+                }
+                intermediate_stream = rebuilt;
+                source_is_intermediate = true;
+            }
 
-                new_collection_hash = Some(placeholder_collection_hash);
+            let mut new_collection_hash = None;
+            if needs_hash {
+                let mut collection_hash = CollectionHash::new(pc.alg().to_owned());
+                if source_is_intermediate {
+                    intermediate_stream.rewind()?;
+                    collection_hash.gen_zip_uri_hashes(&mut intermediate_stream)?;
+                } else {
+                    input_stream.rewind()?;
+                    collection_hash.gen_zip_uri_hashes(input_stream)?;
+                }
+                collection_hash.set_placeholder_zip_central_directory_hash()?;
+                pc.add_assertion(&collection_hash)?;
+                new_collection_hash = Some(collection_hash);
             }
 
             data = self.to_jumbf_internal(reserve_size)?;
             jumbf_size = data.len();
 
-            // we only need to compute the central directory hash here because everything else is
-            // already hashed in the previous step.
-            if let Some(mut collection_hash) = new_collection_hash {
-                if !remove_manifests {
-                    let mut scratch = io_utils::stream_with_fs_fallback(threshold, input_len)?;
-                    if source_is_intermediate {
-                        intermediate_stream.rewind()?;
-                        io.write_c2pa(format, &mut intermediate_stream, &mut scratch, &data)?;
-                    } else {
-                        input_stream.rewind()?;
-                        io.write_c2pa(format, input_stream, &mut scratch, &data)?;
-                    }
-
-                    scratch.rewind()?;
-                    collection_hash.gen_zip_central_directory_hash(&mut scratch)?;
+            if !remove_manifests {
+                if source_is_intermediate {
+                    intermediate_stream.rewind()?;
+                    io.write_c2pa(format, &mut intermediate_stream, output_stream, &data)?;
                 } else {
-                    if source_is_intermediate {
-                        intermediate_stream.rewind()?;
-                        collection_hash.gen_zip_central_directory_hash(&mut intermediate_stream)?;
-                    } else {
-                        input_stream.rewind()?;
-                        collection_hash.gen_zip_central_directory_hash(input_stream)?;
-                    }
+                    input_stream.rewind()?;
+                    io.write_c2pa(format, input_stream, output_stream, &data)?;
                 }
-
-                let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
-                pc.replace_assertion(collection_hash.to_assertion()?)?;
-            }
-
-            if source_is_intermediate {
+            } else {
                 intermediate_stream.rewind()?;
                 std::io::copy(&mut intermediate_stream, output_stream)?;
-            } else {
-                input_stream.rewind()?;
-                std::io::copy(input_stream, output_stream)?;
             }
 
             context.check_progress(ProgressPhase::Writing, 2, 2)?;
+
+            if let Some(mut collection_hash) = new_collection_hash {
+                let claim = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
+
+                output_stream.rewind()?;
+                collection_hash.gen_zip_central_directory_hash(output_stream)?;
+
+                claim.replace_assertion(collection_hash.to_assertion()?)?;
+            }
         } else {
             // we will not do automatic hashing if we detect a box hash present
             let mut needs_hashing = false;
@@ -1065,7 +1091,9 @@ impl Store {
         let max_response_size = context.settings().verify.max_manifest_response_size;
         context.check_progress(ProgressPhase::FetchingRemoteManifest, 1, 1)?;
 
-        let request = http::Request::get(url).body(Vec::new())?;
+        let request = http::Request::get(url)
+            .extension(crate::http::MaxResponseBodySize(max_response_size))
+            .body(Vec::new())?;
         let response = if _sync {
             context.resolver().http_resolve(request)
         } else {
@@ -1126,6 +1154,12 @@ impl Store {
                         response.status().as_str()
                     )))
                 }
+            }
+            Err(crate::http::HttpResolverError::Cancelled) => Err(Error::OperationCancelled),
+            Err(crate::http::HttpResolverError::ResponseTooLarge) => {
+                Err(Error::RemoteManifestFetch(format!(
+                    "remote manifest exceeds the {max_response_size} byte response size limit"
+                )))
             }
             Err(err) => Err(Error::RemoteManifestFetch(err.to_string())),
         }
