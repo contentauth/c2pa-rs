@@ -186,6 +186,14 @@ still apply host policy beyond the extracted primitives.
 These three compatibility APIs are deprecated since 0.93.0 and will be removed
 in 0.94.0, scheduled for mid-March 2027.
 
+`CertificateTrustPolicy::check_certificate_trust` and
+`check_certificate_trust_for`, including their async variants, are not replaced
+by the chain APIs below and are not deprecated. They still select eligible
+anchor sets, apply passthrough and private-credential policy, and return SDK
+trust-list associations. Trust-anchor and EKU configuration APIs, `CertificateInfo`,
+and `CertificateProfileError` likewise remain SDK contracts, not relocated
+mechanics to replace with a chain result.
+
 `x509::chain::verify_chain_signatures` checks certificate signatures only.
 `validate_chain_to_anchors` checks the existing backend's chain/CA-authorization
 and validity mechanics against exactly one supplied anchor set. The SDK filters
