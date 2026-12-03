@@ -38,7 +38,7 @@ jobs:
         uses: cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f # v1.26.2
 
       - name: Install cargo-nextest
-        run: cargo binstall --no-confirm cargo-nextest
+        run: cargo binstall --no-confirm --locked cargo-nextest@0.9.152
 
       - name: Set up Miri
         run: cargo miri setup
