@@ -11,7 +11,7 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Signing abstractions used internally by the COSE layer.
+//! Signing abstractions used by the COSE layer.
 //!
 //! Unlike [`RawSigner`](crate::RawSigner), which produces only a raw signature,
 //! a [`CoseSigner`] bundles the raw signature with the time stamp and OCSP
@@ -47,22 +47,58 @@ pub(crate) trait CoseSigner: TimeStampProvider {
     }
 }
 
-/// Asynchronous counterpart to [`CoseSigner`].
+/// An asynchronous signature provider with certificates, timestamps, and OCSP
+/// responses for SDK-owned COSE construction.
+///
+/// Use with
+/// [`AsyncX509CredentialHolder::from_async_cose_signer`](crate::identity::x509::AsyncX509CredentialHolder::from_async_cose_signer)
+/// for remote CAWG X.509 signing. Unlike [`RawSigner`](crate::RawSigner), this
+/// interface can await network I/O without adding asynchronous behavior to the
+/// raw-cryptography crate. Implementations must not perform blocking network
+/// I/O in these methods.
+///
+/// Implement this trait and [`AsyncTimeStampProvider`] with `async_trait`,
+/// using `async_trait(?Send)` on `wasm32` and `async_trait` elsewhere.
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-pub(crate) trait AsyncCoseSigner: AsyncTimeStampProvider + MaybeSync + MaybeSend {
-    /// Return a raw signature over `data`.
+pub trait AsyncCoseSigner: AsyncTimeStampProvider + MaybeSync + MaybeSend {
+    /// Return a raw signature over the supplied COSE `Sig_structure` bytes.
+    ///
+    /// Sign `data` using [`Self::alg`], including the hashing required by that
+    /// algorithm. Do not construct COSE or encode the payload here. ECDSA
+    /// signatures may be ASN.1 DER or IEEE P1363 encoded; the SDK converts DER
+    /// signatures to the fixed-width COSE representation.
     async fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, RawSignerError>;
 
     /// Return the algorithm implemented by this signer.
     fn alg(&self) -> SigningAlg;
 
     /// Return the signing certificate chain, end-entity first, each in DER form.
+    ///
+    /// This is synchronous metadata access and must not perform network I/O.
     fn cert_chain(&self) -> Result<Vec<Vec<u8>>, RawSignerError>;
 
-    /// Return pre-queried OCSP responses for the signing certificate chain, if any.
-    async fn ocsp_responses(&self) -> Vec<Vec<u8>> {
-        Vec::new()
+    /// Return an upper bound for the complete encoded COSE signature in bytes.
+    ///
+    /// Include the raw signature, certificate chain, COSE framing, and the
+    /// maximum configured timestamp and all OCSP responses, including their
+    /// encoding overhead. This is not just the raw cryptographic signature
+    /// size. Custom timestamp providers must reserve space even when
+    /// [`AsyncTimeStampProvider::time_stamp_service_url`] returns `None`.
+    ///
+    /// This method must not perform network I/O. The credential holder rejects
+    /// a signature larger than this bound with
+    /// [`IdentityBuilderError::BoxSizeTooSmall`](crate::identity::builder::IdentityBuilderError::BoxSizeTooSmall).
+    fn reserve_size(&self) -> usize;
+
+    /// Return DER-encoded OCSP responses to staple, signing certificate first.
+    ///
+    /// Responses may be cached or acquired asynchronously. Return an empty
+    /// vector only when stapling is disabled or no response is required.
+    /// Acquisition failures can be returned as errors rather than silently
+    /// dropping required revocation information.
+    async fn ocsp_responses(&self) -> Result<Vec<Vec<u8>>, RawSignerError> {
+        Ok(Vec::new())
     }
 }
 
@@ -196,8 +232,17 @@ pub(super) mod tests {
             CoseSigner::cert_chain(self)
         }
 
-        async fn ocsp_responses(&self) -> Vec<Vec<u8>> {
-            self.ocsp.clone().into_iter().collect()
+        fn reserve_size(&self) -> usize {
+            crate::crypto::cose::cose_reserve_size(
+                512,
+                &self.certs,
+                self.timestamp.is_some(),
+                self.ocsp.as_deref(),
+            )
+        }
+
+        async fn ocsp_responses(&self) -> Result<Vec<Vec<u8>>, RawSignerError> {
+            Ok(self.ocsp.clone().into_iter().collect())
         }
     }
 
@@ -251,8 +296,12 @@ pub(super) mod tests {
             fn cert_chain(&self) -> Result<Vec<Vec<u8>>, RawSignerError> {
                 Ok(Vec::new())
             }
+
+            fn reserve_size(&self) -> usize {
+                1024
+            }
         }
 
-        assert!(DefaultOcsp.ocsp_responses().await.is_empty());
+        assert!(DefaultOcsp.ocsp_responses().await.unwrap().is_empty());
     }
 }
