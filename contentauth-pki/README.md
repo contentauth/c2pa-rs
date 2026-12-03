@@ -26,6 +26,40 @@ with a customized DER request. Drive `Workflow::advance`, inspect its
 `Step::Complete`, `finish` returns `UnverifiedTimeStampResponse`. No task or
 network operation starts merely by constructing a workflow.
 
+Both constructors accept `http::Uri` and `http::HeaderMap`, so malformed URI
+and header text is rejected at the host boundary. Repeated header values are
+preserved. Standard requests accept `timestamp::acquisition::Nonce::new(value)`;
+the host supplies the random value. This type makes the input explicit without
+claiming freshness or attaching a clock. Custom DER nonces retain their
+original ASN.1 representation, including absence and values wider than 64 bits.
+Hosts can keep acquisition times or other metadata alongside their workflow;
+neither a nonce nor its reflection establishes timestamp validity.
+
+The workflow is useful even for this single POST: it separates deterministic
+request/response processing from transport and scheduling, so blocking, async,
+browser, and WASI drivers share the same protocol checks without an executor
+dependency. A host may stop driving it to cancel. Later multi-operation PKI
+workflows can use the same host loop, but no future complexity is required to
+justify this boundary.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Constructed: acquire / acquire_with_body
+    Constructed --> RequestingTimestamp: advance
+    RequestingTimestamp --> AwaitHost: yield HttpPost
+    AwaitHost --> CheckingTimestampResponse: fulfill response, then advance
+    AwaitHost --> Failed: fulfill transport failure, then advance
+    CheckingTimestampResponse --> Failed: HTTP envelope, size, DER, or nonce error
+    CheckingTimestampResponse --> Complete: return original unverified bytes
+    Complete --> [*]: finish
+    Failed --> [*]: report error
+```
+
+These are conceptual states; `RequestingTimestamp` and
+`CheckingTimestampResponse` are the workflow's one-word phase labels.
+Constructors can fail before a workflow exists. `Complete` means acquired, not
+cryptographically verified.
+
 The workflow preserves the SDK's decode/re-encode treatment of custom request
 bodies, additional headers, HTTP 200 requirement, and exact
 `application/timestamp-reply` content type (parameters are not accepted).
@@ -35,8 +69,9 @@ missing tokens are deliberately passed to the existing SDK verifier rather
 than mistaken for verified results. Original response bytes are retained;
 signed CMS data is not re-encoded for return to the verifier.
 
-Hosts **must bound response reads to 1,000,001 bytes**, never reserve memory
-from an untrusted `Content-Length`, and retain typed transport/body-read errors
+Hosts **must bound response reads to `MAX_RESPONSE_BYTES + 1` (1,000,001 bytes)**,
+using the exported `timestamp::acquisition::MAX_RESPONSE_BYTES` constant.
+Never reserve memory from an untrusted `Content-Length`, and retain typed transport/body-read errors
 where their host API supports them. Acquisition rejects bodies larger than
 1,000,000 bytes explicitly. This replaces the SDK's historical silent truncation.
 The SDK adapter does not read error bodies, preserving HTTP-error precedence.
@@ -51,6 +86,19 @@ through the generic workflow transport-error path.
 The SDK also supplies the host request scheduler with a limit of 1,000,001 bytes,
 so scheduler buffering is bounded while acquisition can detect one-byte overflow.
 Any stricter host-selected scheduler limit still takes precedence.
+
+`AcquisitionError::HttpErrorResponse` retains the HTTP status and original
+headers through its `status()` and `headers()` accessors, including `Retry-After`.
+The workflow does not interpret delay-seconds or HTTP dates or schedule retries.
+The SDK adapter deliberately preserves its existing error variant and
+settings-based backoff; this layer does not change its retry policy.
+
+Request/reply debug output omits URI, headers, body contents, and transport
+diagnostics; acquired-response debug output reports only its byte count.
+HTTP failure metadata omits headers from both debug and display output.
+Accessing or logging the raw data is an explicit host action: sanitize any
+headers or transport diagnostics before displaying them. In particular,
+`AcquisitionError::Transport` retains the host-provided diagnostic string.
 
 Provider and signer customization APIs are unchanged. In particular, the
 historical behavior that suppresses a provider request-body failure as `None`

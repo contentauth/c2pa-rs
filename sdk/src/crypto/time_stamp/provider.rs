@@ -136,8 +136,9 @@ pub fn default_rfc3161_message(data: &[u8]) -> Result<Vec<u8>, TimeStampError> {
     let mut random = [0u8; 8];
     rand::rng().fill(&mut random);
 
-    contentauth_pki::timestamp::acquisition::request_body(data, u64::from_le_bytes(random))
-        .map_err(Into::into)
+    let nonce = contentauth_pki::timestamp::acquisition::Nonce::new(u64::from_le_bytes(random));
+
+    contentauth_pki::timestamp::acquisition::request_body(data, nonce).map_err(Into::into)
 }
 
 #[cfg(test)]

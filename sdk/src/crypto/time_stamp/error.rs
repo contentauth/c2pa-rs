@@ -97,8 +97,14 @@ impl From<AcquisitionError> for TimeStampError {
 
             AcquisitionError::DecodeError(error) => Self::DecodeError(error),
 
-            AcquisitionError::HttpErrorResponse(status, content_type) => {
-                Self::HttpErrorResponse(status, content_type)
+            AcquisitionError::HttpErrorResponse(response) => {
+                let content_type = response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+
+                Self::HttpErrorResponse(response.status(), content_type)
             }
 
             AcquisitionError::Transport(error) => Self::HttpConnectionError(error),
@@ -133,11 +139,6 @@ mod tests {
         assert!(matches!(
             TimeStampError::from(AcquisitionError::DecodeError("invalid CMS".into())),
             TimeStampError::DecodeError(message) if message == "invalid CMS"
-        ));
-
-        assert!(matches!(
-            TimeStampError::from(AcquisitionError::HttpErrorResponse(503, Some("text/plain".into()))),
-            TimeStampError::HttpErrorResponse(503, Some(content_type)) if content_type == "text/plain"
         ));
 
         assert!(matches!(

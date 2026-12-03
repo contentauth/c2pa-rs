@@ -153,7 +153,18 @@ fn time_stamp_request_http(
         .encode_ref()
         .write_encoded(bcder::Mode::Der, &mut body)?;
 
-    let mut workflow = acquire_with_body(url, headers.unwrap_or_default(), &body)?;
+    let mut request = http::Request::post(url);
+
+    for (name, value) in headers.unwrap_or_default() {
+        request = request.header(name, value);
+    }
+
+    let (parts, ()) = request
+        .body(())
+        .map_err(HttpResolverError::Http)?
+        .into_parts();
+
+    let mut workflow = acquire_with_body(parts.uri, parts.headers, &body)?;
 
     loop {
         match workflow.advance()? {
@@ -374,11 +385,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[c2pa_macros::c2pa_test_async]
     async fn scheduler_bounds_timestamp_response_and_retains_typed_errors() {
-        for length in [
-            MAX_RESPONSE_BYTES,
-            MAX_RESPONSE_BYTES + 1,
-            MAX_RESPONSE_BYTES + 2,
-        ] {
+        for extra in 0..=2 {
+            let length = MAX_RESPONSE_BYTES + extra;
             let resolver = FixtureResolver::new(vec![0; length]);
             let scheduler =
                 crate::http::RequestScheduler::new(std::num::NonZeroUsize::MIN).unwrap();
@@ -397,20 +405,48 @@ mod tests {
             .await;
 
             for result in [sync_result, async_result] {
-                match length {
-                    MAX_RESPONSE_BYTES => {
+                match extra {
+                    0 => {
                         assert!(matches!(result, Err(TimeStampError::DecodeError(_))))
                     }
-                    length if length == MAX_RESPONSE_BYTES + 1 => {
+                    1 => {
                         assert!(matches!(result, Err(TimeStampError::ResponseTooLarge)));
                     }
-                    _ => assert!(matches!(
-                        result,
-                        Err(TimeStampError::HttpResolverError(
-                            HttpResolverError::ResponseTooLarge
-                        ))
-                    )),
+                    _ => {
+                        assert_eq!(extra, 2);
+                        assert!(matches!(
+                            result,
+                            Err(TimeStampError::HttpResolverError(
+                                HttpResolverError::ResponseTooLarge
+                            ))
+                        ));
+                    }
                 }
+            }
+        }
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn malformed_uri_and_headers_keep_typed_errors() {
+        let context = FixtureResolver::new(Vec::new()).context();
+
+        for (url, headers) in [
+            ("bad\nuri", headers()),
+            (
+                "https://tsa.example/",
+                Some(vec![("bad\nheader".into(), "value".into())]),
+            ),
+        ] {
+            for result in [
+                time_stamp_request_http(url, headers.clone(), &request(), &context),
+                time_stamp_request_http_async(url, headers, &request(), &context).await,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(TimeStampError::HttpResolverError(HttpResolverError::Http(
+                        _
+                    )))
+                ));
             }
         }
     }
