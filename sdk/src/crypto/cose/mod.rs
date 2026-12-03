@@ -55,9 +55,11 @@ pub use sign1::{
 };
 
 mod sigtst;
+#[allow(deprecated, unused_imports)]
+pub(crate) use sigtst::timestamptoken_from_timestamprsp;
 pub(crate) use sigtst::{
     add_sigtst_header, add_sigtst_header_async, get_cose_tst_info,
-    timestamp_token_bytes_from_sign1, timestamptoken_from_timestamprsp, validate_cose_tst_info,
+    timestamp_token_bytes_from_sign1, timestamp_token_from_response, validate_cose_tst_info,
     validate_cose_tst_info_async,
 };
 

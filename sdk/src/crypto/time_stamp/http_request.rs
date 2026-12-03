@@ -247,7 +247,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        crypto::time_stamp::{default_rfc3161_message, response_der},
+        crypto::time_stamp::{default_timestamp_request_body, response_der},
         http::{AsyncHttpResolver, SyncHttpResolver},
     };
 
@@ -371,7 +371,7 @@ mod tests {
 
     fn request() -> TimeStampReq {
         Constructed::decode(
-            default_rfc3161_message(b"data").unwrap().as_slice(),
+            default_timestamp_request_body(b"data").unwrap().as_slice(),
             bcder::Mode::Der,
             TimeStampReq::take_from,
         )

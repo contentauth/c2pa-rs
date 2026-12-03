@@ -75,7 +75,7 @@ pub trait Signer {
     }
 
     fn timestamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>> {
-        crate::crypto::time_stamp::default_rfc3161_message(message).map_err(|e| e.into())
+        crate::crypto::time_stamp::default_timestamp_request_body(message).map_err(|e| e.into())
     }
 
     /// Request RFC 3161 timestamp to be included in the manifest data
@@ -194,7 +194,7 @@ pub trait AsyncSigner: MaybeSend + MaybeSync {
     }
 
     fn timestamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>> {
-        crate::crypto::time_stamp::default_rfc3161_message(message).map_err(|e| e.into())
+        crate::crypto::time_stamp::default_timestamp_request_body(message).map_err(|e| e.into())
     }
 
     /// Request RFC 3161 timestamp to be included in the manifest data

@@ -3702,14 +3702,14 @@ fn test_no_alg() {
 /*fn send_timestamp_request(message: &[u8]) -> Result<Vec<u8>> {
     let url = "http://timestamp.digicert.com";
 
-    let body = crate::crypto::time_stamp::default_rfc3161_message(message)?;
+    let body = crate::crypto::time_stamp::default_timestamp_request_body(message)?;
     let headers = None;
 
     let bytes =
         crate::crypto::time_stamp::default_rfc3161_request(url, headers, &body, message)
             .map_err(|_e| Error::OtherError("timestamp token not found".into()))?;
 
-    let token = crate::crypto::cose::timestamptoken_from_timestamprsp(&bytes)
+    let token = crate::crypto::cose::timestamp_token_from_response(&bytes)
         .ok_or(Error::OtherError("timestamp token not found".into()))?;
 
     Ok(token)

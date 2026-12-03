@@ -38,7 +38,7 @@ pub trait TimeStampProvider {
     /// Generate the request body for the HTTPS request to the time stamp
     /// service.
     fn time_stamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>, TimeStampError> {
-        default_rfc3161_message(message)
+        default_timestamp_request_body(message)
     }
 
     /// Request a [RFC 3161] time stamp over an arbitrary data packet.
@@ -97,7 +97,7 @@ pub trait AsyncTimeStampProvider: MaybeSync {
     /// Generate the request body for the HTTPS request to the time stamp
     /// service.
     fn time_stamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>, TimeStampError> {
-        default_rfc3161_message(message)
+        default_timestamp_request_body(message)
     }
 
     /// Request a [RFC 3161] time stamp over an arbitrary data packet.
@@ -132,7 +132,15 @@ pub trait AsyncTimeStampProvider: MaybeSync {
 /// Create an [RFC 3161] time stamp request message for a given piece of data.
 ///
 /// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
+#[deprecated(
+    since = "0.93.0",
+    note = "Use contentauth_pki::timestamp::acquisition::request_body with a fresh host-supplied nonce instead. Scheduled for removal in 0.94.0 (mid-March)."
+)]
 pub fn default_rfc3161_message(data: &[u8]) -> Result<Vec<u8>, TimeStampError> {
+    default_timestamp_request_body(data)
+}
+
+pub(crate) fn default_timestamp_request_body(data: &[u8]) -> Result<Vec<u8>, TimeStampError> {
     let mut random = [0u8; 8];
     rand::rng().fill(&mut random);
 
@@ -154,9 +162,13 @@ mod tests {
     use crate::crypto::asn1::rfc3161::TimeStampReq;
 
     #[test]
+    #[expect(
+        deprecated,
+        reason = "Exercise the legacy request-message API until its removal."
+    )]
     fn default_request_has_sha256_imprint_nonce_and_certificate_request() {
         for data in [b"".as_slice(), b"payload"] {
-            let encoded = default_rfc3161_message(data).unwrap();
+            let encoded = crate::crypto::time_stamp::default_rfc3161_message(data).unwrap();
 
             let request = Constructed::decode(
                 encoded.as_slice(),
