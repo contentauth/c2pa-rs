@@ -427,6 +427,14 @@ impl Store {
         if update && claim_binding.is_some() {
             return Err(Error::UpdateManifestInvalid);
         }
+        // An update manifest must leave everything the parent's hard binding covers
+        // as it was (C2PA 11.3.3). Moving the store out of the asset (sidecar or
+        // remote) shifts the bytes after it, which breaks a positional binding such
+        // as a data hash. Only an embedded update is supported until that is
+        // checked against the binding of the manifest being updated.
+        if update && !embed {
+            return Err(Error::UpdateManifestInvalid);
+        }
 
         // An asset with no container handler is copied unchanged.
         let structure = match (handler, parsed) {
@@ -1231,6 +1239,8 @@ mod tests {
             "multiple",
             "collection",
             "update_with_binding",
+            "update_sidecar",
+            "update_remote",
             "pdf",
         ] {
             let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
@@ -1269,6 +1279,18 @@ mod tests {
                         .add_assertion(&DataHash::new("one", "sha256"))
                         .unwrap();
                 }
+                // Only an embedded update leaves the bytes the parent's binding
+                // covers where they were.
+                "update_sidecar" => {
+                    claim.set_update_manifest(true);
+                    claim.set_external_manifest();
+                }
+                "update_remote" => {
+                    claim.set_update_manifest(true);
+                    claim
+                        .set_remote_manifest("https://example.com/manifest.c2pa")
+                        .unwrap();
+                }
                 _ => {}
             }
             let (format, source): (&str, &[u8]) = match kind {
@@ -1304,8 +1326,11 @@ mod tests {
                 "pdf" => assert!(matches!(error, Error::UnsupportedType), "{kind}: {error}"),
                 "unknown_remote" => assert!(matches!(error, Error::XmpNotSupported), "{error}"),
                 "multiple" => assert!(matches!(error, Error::BadParam(_)), "{error}"),
-                "update_with_binding" => {
-                    assert!(matches!(error, Error::UpdateManifestInvalid), "{error}")
+                "update_with_binding" | "update_sidecar" | "update_remote" => {
+                    assert!(
+                        matches!(error, Error::UpdateManifestInvalid),
+                        "{kind}: {error}"
+                    )
                 }
                 _ => assert!(matches!(error, Error::NotImplemented(_)), "{kind}: {error}"),
             }
@@ -1580,6 +1605,238 @@ mod tests {
                 assert_eq!(media_boxes(&updated), media_boxes(&signed), "{format}");
             }
         }
+    }
+
+    /// Which save path signs: the direct one under test, or the legacy
+    /// `save_to_stream`, as a baseline.
+    #[derive(Clone, Copy)]
+    enum SavePath {
+        Direct,
+        Legacy,
+    }
+
+    /// Sign `source`, then add an update manifest to the result, both with `path`,
+    /// reading each result back with validation. The error names the step that
+    /// failed.
+    fn sign_then_update(
+        path: SavePath,
+        format: &str,
+        source: &[u8],
+        context: &Context,
+    ) -> Result<(), String> {
+        let signer = test_signer(SigningAlg::Ed25519);
+        let save = |mut store: Store, source: &[u8]| -> Result<Vec<u8>, String> {
+            let mut output = Cursor::new(Vec::new());
+            let saved = match path {
+                SavePath::Direct => store
+                    .save_to_stream_asset_io(format, &mut Cursor::new(source), &mut output, context)
+                    .map(|_| ()),
+                SavePath::Legacy => store
+                    .save_to_stream(
+                        format,
+                        &mut Cursor::new(source),
+                        &mut output,
+                        signer.as_ref(),
+                        context,
+                    )
+                    .map(|_| ()),
+            };
+            saved.map_err(|error| error.to_string())?;
+            Ok(output.into_inner())
+        };
+        let read = |bytes: &[u8]| -> Result<Store, String> {
+            let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+            let store =
+                Store::from_stream(format, Cursor::new(bytes), &mut report, &test_context())
+                    .map_err(|error| error.to_string())?;
+            if report.has_any_error() {
+                return Err(format!("{report:?}"));
+            }
+            Ok(store)
+        };
+
+        let signed = save(unsigned_store(context), source).map_err(|e| format!("sign: {e}"))?;
+        let parent_store = read(&signed).map_err(|e| format!("read signed: {e}"))?;
+        let parent = parent_store
+            .provenance_claim()
+            .ok_or("no provenance claim")?;
+
+        let mut claim = Claim::new("direct asset-io", Some("update_manifest"), 1);
+        let (jumbf, _) = Store::load_jumbf_from_stream(format, &mut Cursor::new(&signed), context)
+            .map_err(|e| format!("load parent: {e}"))?;
+        let mut update = Store::load_ingredient_to_claim(&mut claim, &jumbf, None, context)
+            .map_err(|e| format!("load ingredient: {e}"))?;
+        let hashes = update.get_manifest_box_hashes(parent);
+        let parent_uri = HashedUri::new(
+            parent_store.provenance_path().ok_or("no provenance path")?,
+            Some(parent.alg().to_string()),
+            &hashes.manifest_box_hash,
+        );
+        let ingredient = Ingredient::new_v2("parent", format)
+            .set_parent()
+            .set_c2pa_manifest_from_hashed_uri(Some(parent_uri));
+        claim
+            .add_assertion(&ingredient)
+            .map_err(|e| format!("add ingredient: {e}"))?;
+        update
+            .commit_update_manifest(claim)
+            .map_err(|e| format!("commit update: {e}"))?;
+
+        let updated = save(update, &signed).map_err(|e| format!("update: {e}"))?;
+        let read_back = read(&updated).map_err(|e| format!("read updated: {e}"))?;
+        let active = read_back
+            .provenance_claim()
+            .ok_or("no provenance claim after update")?;
+        if !active.update_manifest() {
+            return Err("the active manifest is not an update manifest".into());
+        }
+        Ok(())
+    }
+
+    /// Embedded update manifests across the containers: sign, add an update, and
+    /// validate, by the direct path and by the legacy path.
+    ///
+    /// The table is what works today, and it is the same for both paths: a container
+    /// the direct path cannot update is one the legacy path cannot either, so the
+    /// limit is in how its hard binding survives a larger store, not in this path.
+    /// A change either way fails the test, so a container that gains support is a
+    /// reason to mark it `true` here, and one that loses it is a regression. Run with
+    /// `--nocapture` to see each outcome.
+    ///
+    /// The ones that do not work fail in one of two ways.
+    ///
+    /// TIFF, DNG and PDF fail the check that the parent's exclusion matches where
+    /// the store is: the store is no longer where the parent's binding says. For PDF
+    /// the legacy writer rewrites the whole file when the store changes length.
+    ///
+    /// WebP, WAV, AVI and MP3 pass that check, so the store keeps its offset, but
+    /// bytes outside the store changed. For RIFF that is the size field at offset
+    /// 4, which the legacy handler's exclusions do not cover (C2PA 16.3.1.6 says
+    /// they should). The MP3 cause is likely the ID3 tag size but has not been
+    /// checked.
+    #[test]
+    fn direct_asset_io_update_manifests_across_containers() {
+        let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
+        let bmff = bmff_fixture();
+        // (name, format, source, whether an update manifest works)
+        let cases: &[(&str, &str, &[u8], bool)] = &[
+            ("jpeg", "image/jpeg", FIXTURES[0].1, true),
+            ("png", "image/png", FIXTURES[1].1, true),
+            ("bmff", "video/mp4", bmff.as_slice(), true),
+            (
+                "mp4",
+                "video/mp4",
+                include_bytes!("../../tests/fixtures/video1_no_manifest.mp4"),
+                true,
+            ),
+            ("svg", "image/svg+xml", FIXTURES[2].1, true),
+            (
+                "gif",
+                "image/gif",
+                include_bytes!("../../tests/fixtures/sample1.gif"),
+                true,
+            ),
+            (
+                "jxl",
+                "image/jxl",
+                include_bytes!("../../tests/fixtures/sample1.jxl"),
+                true,
+            ),
+            (
+                "m4a",
+                "audio/mp4",
+                include_bytes!("../../tests/fixtures/sample1.m4a"),
+                true,
+            ),
+            (
+                "avif",
+                "image/avif",
+                include_bytes!("../../tests/fixtures/sample1.avif"),
+                true,
+            ),
+            (
+                "heic",
+                "image/heic",
+                include_bytes!("../../tests/fixtures/sample1.heic"),
+                true,
+            ),
+            (
+                "heif",
+                "image/heif",
+                include_bytes!("../../tests/fixtures/sample1.heif"),
+                true,
+            ),
+            (
+                "mov",
+                "video/quicktime",
+                include_bytes!("../../tests/fixtures/c.mov"),
+                true,
+            ),
+            (
+                "pdf",
+                "application/pdf",
+                include_bytes!("../../tests/fixtures/basic.pdf"),
+                false,
+            ),
+            ("tiff", "image/tiff", FIXTURES[3].1, false),
+            (
+                "dng",
+                "image/x-adobe-dng",
+                include_bytes!("../../tests/fixtures/Foo.dng"),
+                false,
+            ),
+            (
+                "webp",
+                "image/webp",
+                include_bytes!("../../tests/fixtures/sample1.webp"),
+                false,
+            ),
+            (
+                "wav",
+                "audio/wav",
+                include_bytes!("../../tests/fixtures/sample1.wav"),
+                false,
+            ),
+            (
+                "avi",
+                "video/avi",
+                include_bytes!("../../tests/fixtures/test.avi"),
+                false,
+            ),
+            (
+                "mp3",
+                "audio/mpeg",
+                include_bytes!("../../tests/fixtures/sample1.mp3"),
+                false,
+            ),
+        ];
+
+        let describe = |result: &Result<(), String>| match result {
+            Ok(()) => "ok".to_string(),
+            Err(error) => {
+                let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("FAILS ({})", error.chars().take(110).collect::<String>())
+            }
+        };
+        let mut mismatches = Vec::new();
+        for &(name, format, source, works) in cases {
+            let direct = sign_then_update(SavePath::Direct, format, source, &context);
+            let legacy = sign_then_update(SavePath::Legacy, format, source, &context);
+            eprintln!(
+                "update manifest {name:<5} direct: {} legacy: {}",
+                describe(&direct),
+                describe(&legacy)
+            );
+            if direct.is_ok() != works || legacy.is_ok() != works {
+                mismatches.push(format!(
+                    "{name}: expected {}, direct {}, legacy {}",
+                    if works { "ok" } else { "to fail" },
+                    describe(&direct),
+                    describe(&legacy)
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     /// A signer's dynamic assertions are reserved before the manifest is sized,
