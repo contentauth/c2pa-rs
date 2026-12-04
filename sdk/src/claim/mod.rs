@@ -18,12 +18,12 @@ mod claim_verify;
 
 #[cfg(test)]
 pub(crate) use self::claim_core::AssertionStoreJsonFormat;
-pub(crate) use self::claim_verify::ALLOWED_UPDATE_MANIFEST_ACTIONS;
 pub use self::{
     claim_assertion::{ClaimAssertion, ClaimAssertionType},
     claim_core::{Claim, RemoteManifest},
     claim_verify::ClaimAssetData,
 };
+pub(crate) use self::{claim_core::BUILD_HASH_ALG, claim_verify::ALLOWED_UPDATE_MANIFEST_ACTIONS};
 
 #[cfg(test)]
 pub mod claim_test;

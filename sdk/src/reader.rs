@@ -1128,7 +1128,18 @@ impl Reader {
                 builder.definition.thumbnail = manifest.thumbnail_ref().cloned();
                 builder.definition.redactions = manifest.redactions.take();
                 let ingredients = std::mem::take(&mut manifest.ingredients);
-                let mut ingredient_ids: HashMap<String, String> = HashMap::new();
+                // Keep the restored claim's salts so unchanged assertions hash as they did.
+                if let Some(claim) = self.store.get_claim(label) {
+                    builder.salt_hints = claim
+                        .claim_assertion_store()
+                        .iter()
+                        .map(|ca| (ca.label(), ca.salt().clone()))
+                        .collect();
+                    // Only a non-default algorithm is recorded, as the default is implied.
+                    if claim.alg() != crate::claim::BUILD_HASH_ALG {
+                        builder.definition.hash_alg = Some(claim.alg().to_string());
+                    }
+                }
                 for mut ingredient in ingredients {
                     ingredient.set_store_resolver(Arc::clone(&self.store));
                     add_reader_validation(
@@ -1137,12 +1148,6 @@ impl Reader {
                         Some(label),
                         &self.store,
                     );
-                    if let Some(ingredient_label) = ingredient.label() {
-                        ingredient_ids.insert(
-                            ingredient_label.to_string(),
-                            ingredient.effective_id_internal(),
-                        );
-                    }
                     builder.add_ingredient(ingredient);
                 }
 
@@ -1156,24 +1161,13 @@ impl Reader {
                     // Archive bookkeeping, not part of the manifest being edited.
                     if assertion_label.starts_with(crate::assertions::labels::ARCHIVE_METADATA) {
                         continue;
-                    } else if assertion_label.starts_with(crate::assertions::Actions::LABEL) {
-                        // Rewrite action ingredient references to use the current ingredient ids.
-                        let mut value = assertion.value()?.clone();
-                        action_ingredient_refs_to_ids(&mut value, label, &ingredient_ids);
-                        builder.add_assertion_impl(
-                            assertion_label,
-                            &value,
-                            kind,
-                            assertion.created(),
-                        )?;
-                    } else {
-                        builder.add_assertion_impl(
-                            assertion_label,
-                            assertion.value()?,
-                            kind,
-                            assertion.created(),
-                        )?;
                     }
+                    builder.add_assertion_impl(
+                        assertion_label,
+                        assertion.value()?,
+                        kind,
+                        assertion.created(),
+                    )?;
                 }
             }
         }
@@ -1232,55 +1226,6 @@ fn add_reader_validation(
         if let Some(uri) = assertion_uri {
             ingredient.add_current_validation(current, store, &uri);
         }
-    }
-}
-
-/// Replaces the hashed-URI ingredient references (`parameters.ingredient` / `parameters.ingredients`)
-/// of every action in an actions assertion `value` with `parameters.ingredientIds`, so the
-/// [`Builder`](crate::Builder) regenerates them with the new claim's hashes at sign time.
-///
-/// `ingredient_ids` maps ingredient assertion labels to the ids the Builder knows them by. An
-/// action is left untouched unless all of its references can be resolved this way, since a
-/// partial rewrite would drop the ones that cannot.
-fn action_ingredient_refs_to_ids(
-    value: &mut Value,
-    manifest_label: &str,
-    ingredient_ids: &HashMap<String, String>,
-) {
-    let Some(actions) = value.get_mut("actions").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for params in actions
-        .iter_mut()
-        .filter_map(|action| action.get_mut("parameters")?.as_object_mut())
-    {
-        let references = params.get("ingredient").into_iter().chain(
-            params
-                .get("ingredients")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten(),
-        );
-        let ids: Option<Vec<Value>> = references
-            .map(|reference| {
-                let url = reference.get("url")?.as_str()?;
-                if manifest_label_from_uri(url).is_some_and(|label| label != manifest_label) {
-                    return None;
-                }
-                let label = crate::jumbf::labels::assertion_label_from_uri(url)?;
-                Some(Value::String(ingredient_ids.get(label.as_str())?.clone()))
-            })
-            .collect();
-
-        let Some(mut ids) = ids.filter(|ids| !ids.is_empty()) else {
-            continue;
-        };
-        params.remove("ingredient");
-        params.remove("ingredients");
-        if let Some(Value::Array(existing)) = params.remove("ingredientIds") {
-            ids.splice(0..0, existing);
-        }
-        params.insert("ingredientIds".to_string(), Value::Array(ids));
     }
 }
 

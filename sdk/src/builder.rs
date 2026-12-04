@@ -462,6 +462,11 @@ pub struct Builder {
     // Accumulator to assist with hashing mdat bytes for BmffHash assertions.
     #[serde(skip)]
     bmff_hasher: MerkleAccumulator,
+
+    // Salts of the assertions of the claim this builder was restored from, by assertion label.
+    // Unchanged assertions then hash as they did before, keeping references to them valid.
+    #[serde(skip)]
+    pub(crate) salt_hints: HashMap<String, Option<Vec<u8>>>,
 }
 
 impl AsRef<Builder> for Builder {
@@ -1635,7 +1640,8 @@ impl Builder {
                 self.claim_version().into(),
             ),
         }
-        .with_context(self.context.clone());
+        .with_context(self.context.clone())
+        .with_salt_hints(self.salt_hints.clone());
 
         // add claim generator info to claim and resolve icons
         for info in &claim_generator_info {
@@ -1793,8 +1799,49 @@ impl Builder {
     ) -> Result<Actions> {
         let mut actions: Actions = assertion_def.to_assertion()?;
 
+        // Ingredient assertions as they are in this claim, by assertion label. An action restored
+        // from an earlier claim still holds the references it was signed with, which are stale
+        // for any ingredient that has changed since.
+        let claim_label = claim.label().to_owned();
+        let current_refs: HashMap<String, &HashedUri> = ingredient_map
+            .values()
+            .filter_map(|(_, uri)| {
+                Some((
+                    crate::jumbf::labels::assertion_label_from_uri(&uri.url())?,
+                    uri,
+                ))
+            })
+            .collect();
+        let current_ref = |stale: &HashedUri| -> Option<HashedUri> {
+            let url = stale.url();
+            if manifest_label_from_uri(&url).is_some_and(|label| label != claim_label) {
+                return None;
+            }
+            let current =
+                *current_refs.get(&crate::jumbf::labels::assertion_label_from_uri(&url)?)?;
+            (current.hash() != stale.hash() || current.alg() != stale.alg())
+                .then(|| current.clone())
+        };
+
         let mut updates = Vec::new();
         for (index, action) in actions.actions_mut().iter_mut().enumerate() {
+            if let Some(params) = action.parameters() {
+                let singular = params.ingredient.as_ref().and_then(current_ref);
+                let plural = params.ingredients.as_ref().and_then(|refs| {
+                    let current: Vec<HashedUri> = refs
+                        .iter()
+                        .map(|r| current_ref(r).unwrap_or_else(|| r.clone()))
+                        .collect();
+                    (&current != refs).then_some(current)
+                });
+                if let Some(uri) = singular {
+                    *action = std::mem::take(action).set_parameter("ingredient", uri)?;
+                }
+                if let Some(uris) = plural {
+                    *action = std::mem::take(action).set_parameter("ingredients", uris)?;
+                }
+            }
+
             // find and remove the temporary ingredientIds parameter
             let ids = action.extract_ingredient_ids();
 
@@ -13954,6 +14001,64 @@ mod tests {
         let restored = Builder::from_shared_context(&context)
             .with_archive(archive)
             .unwrap();
+        sign_and_check(&context, restored).unwrap();
+        Ok(())
+    }
+
+    // A non-default claim hash algorithm is restored into the definition; the default is not.
+    #[test]
+    fn test_restored_builder_keeps_non_default_hash_alg() -> Result<()> {
+        let context = archive_context()?;
+
+        for hash_alg in [None, Some("sha384")] {
+            let mut builder = Builder::from_shared_context(&context);
+            builder.definition.hash_alg = hash_alg.map(str::to_string);
+            builder
+                .add_ingredient_from_stream(
+                    parent_ingredient_json(),
+                    "image/jpeg",
+                    &mut Cursor::new(TEST_IMAGE_CLEAN),
+                )
+                .unwrap();
+            builder.add_action(opened_by_id("i"))?;
+
+            let mut archive = Cursor::new(Vec::new());
+            builder.to_archive(&mut archive).unwrap();
+            archive.rewind()?;
+
+            let restored = Builder::from_shared_context(&context)
+                .with_archive(archive)
+                .unwrap();
+            assert_eq!(restored.definition.hash_alg.as_deref(), hash_alg);
+            sign_and_check(&context, restored).unwrap();
+        }
+        Ok(())
+    }
+
+    // An ingredient edited after the restore gets a new hash, so the action that references it
+    // must be re-pointed at the changed ingredient assertion.
+    #[test]
+    fn test_action_hashes_after_restored_ingredient_changes() -> Result<()> {
+        let context = archive_context()?;
+
+        let mut builder = Builder::from_shared_context(&context);
+        builder
+            .add_ingredient_from_stream(
+                parent_ingredient_json(),
+                "image/jpeg",
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+            )
+            .unwrap();
+        builder.add_action(opened_by_id("i"))?;
+
+        let mut archive = Cursor::new(Vec::new());
+        builder.to_archive(&mut archive).unwrap();
+        archive.rewind()?;
+
+        let mut restored = Builder::from_shared_context(&context)
+            .with_archive(archive)
+            .unwrap();
+        restored.definition.ingredients[0].set_title("edited after restore");
         sign_and_check(&context, restored).unwrap();
         Ok(())
     }
