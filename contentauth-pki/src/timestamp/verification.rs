@@ -45,7 +45,7 @@
 //! # }
 //! ```
 
-use std::str::FromStr;
+use std::{collections::HashSet, str::FromStr};
 
 use bcder::{decode::Constructed, OctetString};
 use c2pa_raw_crypto::validator_for_sig_and_hash_algs;
@@ -166,6 +166,10 @@ pub struct ParsedTimestamp {
 
 impl ParsedTimestamp {
     /// Parse a timestamp envelope without establishing authenticity.
+    ///
+    /// The host must bound input size before calling this method, including for
+    /// tokens not obtained through the bounded acquisition workflow. Parsing
+    /// allocates decoded CMS values and copies embedded certificates.
     pub fn parse(token: &[u8]) -> Result<Self, VerificationError> {
         let (signed_data, signed_data_bytes) =
             signed_data_and_bytes_from_time_stamp_response(token)
@@ -282,36 +286,7 @@ impl ParsedTimestamp {
 
         verify_attribute_digest(signer, &self.signed_data)?;
 
-        let malformed = |kind, diagnostic| {
-            VerificationError::new(VerificationStage::SignedAttributes, kind, diagnostic)
-        };
-
-        let tbs = match signed_attributes_digested_content(signer).map_err(|_| {
-            malformed(
-                VerificationErrorKind::DecodeError("timestamp signer info malformed".into()),
-                "timestamp signer attributes malformed",
-            )
-        })? {
-            Some(encoded) => raw
-                .and_then(|entries| received_signed_attributes(entries, signer))
-                .unwrap_or(encoded),
-
-            None => self
-                .signed_data
-                .encap_content_info
-                .econtent
-                .as_ref()
-                .ok_or_else(|| {
-                    malformed(
-                        VerificationErrorKind::DecodeError(
-                            "time stamp does not contain digested content".into(),
-                        ),
-                        "timestamp no message digest",
-                    )
-                })?
-                .as_bytes()
-                .to_vec(),
-        };
+        let tbs = signature_input(signer, &self.signed_data, raw)?;
 
         let hash_alg = bcder::Oid::from_str(&signer.digest_alg.oid.to_string()).map_err(|_| {
             VerificationError::new(
@@ -491,9 +466,7 @@ pub fn signer_certificate_from_token(token: &[u8]) -> Result<Option<Vec<u8>>, Ve
         return Ok(None);
     };
 
-    let signers = sd.signer_infos.0.iter().collect::<Vec<_>>();
-
-    let Some(signer) = signers.first() else {
+    let Some(signer) = sd.signer_infos.0.iter().next() else {
         return Ok(None);
     };
 
@@ -585,9 +558,7 @@ fn verify_attribute_digest(signer: &SignerInfo, sd: &SignedData) -> Result<(), V
         ));
     }
 
-    let values = digest.values.iter().collect::<Vec<_>>();
-
-    let value = values.first().ok_or_else(|| {
+    let value = digest.values.iter().next().ok_or_else(|| {
         invalid(
             VerificationErrorKind::DecodeError("unable to decode message digest".into()),
             "timestamp bad message digest",
@@ -633,6 +604,43 @@ fn verify_attribute_digest(signer: &SignerInfo, sd: &SignedData) -> Result<(), V
 
 // When signed attributes are present, the digest is the DER
 // encoding of the SignerInfo SignedAttributes.
+fn signature_input(
+    signer: &SignerInfo,
+    signed_data: &SignedData,
+    raw: Option<&[AnyRef<'_>]>,
+) -> Result<Vec<u8>, VerificationError> {
+    let malformed = |kind, diagnostic| {
+        VerificationError::new(VerificationStage::SignedAttributes, kind, diagnostic)
+    };
+
+    match signed_attributes_digested_content(signer).map_err(|_| {
+        malformed(
+            VerificationErrorKind::DecodeError("timestamp signer info malformed".into()),
+            "timestamp signer attributes malformed",
+        )
+    })? {
+        // Received bytes support legacy unsorted SETs. If they cannot be matched,
+        // use canonical DER; the cryptographic signature must still verify it.
+        Some(encoded) => Ok(raw
+            .and_then(|entries| received_signed_attributes(entries, signer))
+            .unwrap_or(encoded)),
+
+        None => signed_data
+            .encap_content_info
+            .econtent
+            .as_ref()
+            .map(|content| content.as_bytes().to_vec())
+            .ok_or_else(|| {
+                malformed(
+                    VerificationErrorKind::DecodeError(
+                        "time stamp does not contain digested content".into(),
+                    ),
+                    "timestamp no message digest",
+                )
+            }),
+    }
+}
+
 fn signed_attributes_digested_content(
     signer_info: &SignerInfo,
 ) -> Result<Option<Vec<u8>>, der::Error> {
@@ -686,7 +694,7 @@ fn raw_signature<'a>(signer_info: &AnyRef<'a>) -> Option<&'a [u8]> {
 // A signature value must identify exactly one SignerInfo. Check the decoded
 // entries and, when available, the raw entries, without relying on SET OF decoding.
 fn has_duplicate_signatures(sd: &SignedData, raw_signer_infos: Option<&[AnyRef<'_>]>) -> bool {
-    let mut decoded = std::collections::HashSet::new();
+    let mut decoded = HashSet::new();
 
     if !sd
         .signer_infos
@@ -697,7 +705,7 @@ fn has_duplicate_signatures(sd: &SignedData, raw_signer_infos: Option<&[AnyRef<'
         return true;
     }
 
-    let mut raw = std::collections::HashSet::new();
+    let mut raw = HashSet::new();
 
     raw_signer_infos.is_some_and(|entries| {
         !entries
@@ -1051,11 +1059,7 @@ impl TryFrom<&bcder::Oid> for DigestAlgorithm {
     type Error = ();
 
     fn try_from(oid: &bcder::Oid) -> Result<Self, Self::Error> {
-        // Use der::asn1 instead of OIDs defined in oid.rs because it is faster
-        // and we intend to remove x509_parser eventually.
-        // Convert bcder::Oid to a string, then parse as ObjectIdentifier for comparison.
-        let oid_str = oid.to_string();
-        let const_oid = ObjectIdentifier::new(&oid_str).map_err(|_| ())?;
+        let const_oid = ObjectIdentifier::from_bytes(oid.as_ref()).map_err(|_| ())?;
 
         // The SHA-1 OID is 1.3.14.3.2.26.
         const SHA1_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
@@ -1151,6 +1155,9 @@ impl AsRef<[u8]> for HasherOutput {
 }
 
 /// Interpret the bcder integer bytes as a non-negative, big-endian value.
+///
+/// This preserves the SDK's legacy accuracy interpretation, including zero for
+/// values wider than eight bytes; a signed `TryFrom` would change that behavior.
 fn integer_to_i64(int: &bcder::Integer) -> i64 {
     let bytes = int.as_slice();
 
@@ -1454,6 +1461,155 @@ mod rsa_pss_ski_regression {
         })??;
 
         signed.verify_message_imprint(DATA)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn envelope_and_certificate_failures_have_distinct_stages() -> TestResult {
+        for token in [b"invalid DER".as_slice(), &[0x30, 5, 0x30, 3, 2, 1, 0]] {
+            let error = ParsedTimestamp::parse(token).err().required()?;
+
+            assert_eq!(error.stage, VerificationStage::Envelope);
+            assert!(matches!(error.kind, VerificationErrorKind::DecodeError(_)));
+        }
+
+        let mut sd = decode(PS256)?;
+        sd.certificates = None;
+
+        let error = ParsedTimestamp::parse(&encode(&sd)?).err().required()?;
+
+        assert_eq!(error.stage, VerificationStage::Certificates);
+        assert!(matches!(error.kind, VerificationErrorKind::DecodeError(_)));
+        assert!(signer_certificate_from_token(&encode(&sd)?)?.is_none());
+
+        sd.certificates = Some(vec![Any::from_der(&[0x30, 0])?].try_into()?);
+
+        let error = ParsedTimestamp::parse(&encode(&sd)?).err().required()?;
+
+        assert_eq!(error.stage, VerificationStage::Certificates);
+
+        let mut sd = decode(PS256)?;
+        sd.signer_infos = crate::timestamp::response::SignerInfos(Vec::new().try_into()?);
+        let token = encode(&sd)?;
+        let parsed = ParsedTimestamp::parse(&token)?;
+
+        assert!(parsed.verify_signatures().next().is_none());
+        assert!(signer_certificate_from_token(&token)?.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_malformed_timestamp_info_precedes_signature_verification() -> TestResult {
+        for content in [None, Some(DerOctetString::new(vec![0])?)] {
+            let mut sd = decode(PS256)?;
+            sd.encap_content_info.econtent = content;
+
+            let error = verify(&encode(&sd)?).err().required()?;
+
+            assert_eq!(error.stage, VerificationStage::TimestampInfo);
+            assert_eq!(error.kind, VerificationErrorKind::InvalidData);
+        }
+
+        let mut sd = decode(PS256)?;
+        sd.encap_content_info.econtent_type = ObjectIdentifier::new("1.2.3")?;
+
+        assert_eq!(
+            verify(&encode(&sd)?).err().required()?.stage,
+            VerificationStage::TimestampInfo
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn signed_digest_cardinality_encoding_and_mismatch_are_rejected() -> TestResult {
+        for variant in 0..4 {
+            let mut sd = decode(PS256)?;
+            let mut signer = sd.signer_infos.0.iter().next().required()?.clone();
+            let mut attributes: Vec<_> = signer
+                .signed_attrs
+                .as_ref()
+                .required()?
+                .iter()
+                .cloned()
+                .collect();
+            let index = attributes
+                .iter()
+                .position(|attribute| {
+                    attribute.oid == ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4")
+                })
+                .required()?;
+
+            match variant {
+                0 => {
+                    attributes.remove(index);
+                }
+
+                1 => {
+                    attributes[index].values =
+                        vec![Any::from_der(&[0x04, 1, 0])?, Any::from_der(&[0x04, 1, 1])?]
+                            .try_into()?
+                }
+
+                2 => attributes[index].values = vec![Any::from_der(&[0x05, 0])?].try_into()?,
+
+                _ => attributes[index].values = vec![Any::from_der(&[0x04, 1, 0])?].try_into()?,
+            }
+
+            signer.signed_attrs = Some(attributes.try_into()?);
+            sd.signer_infos = crate::timestamp::response::SignerInfos(vec![signer].try_into()?);
+            let error = verify(&encode(&sd)?).err().required()?;
+
+            assert_eq!(error.stage, VerificationStage::SignedAttributes);
+
+            if variant == 3 {
+                assert_eq!(error.kind, VerificationErrorKind::InvalidData);
+            } else {
+                assert!(matches!(error.kind, VerificationErrorKind::DecodeError(_)));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_signature_input_fallback_still_requires_valid_signature() -> TestResult {
+        let parsed = ParsedTimestamp::parse(PS256)?;
+        let signer = parsed.signed_data.signer_infos.0.iter().next().required()?;
+
+        parsed.verify_signature(signer, None)?;
+
+        let unsorted = ParsedTimestamp::parse(include_bytes!(
+            "../../tests/fixtures/time_stamp/unsorted_signed_attrs.tst"
+        ))?;
+        let signer = unsorted
+            .signed_data
+            .signer_infos
+            .0
+            .iter()
+            .next()
+            .required()?;
+        let error = unsorted.verify_signature(signer, None).err().required()?;
+
+        assert_eq!(error.stage, VerificationStage::Signature);
+        assert_eq!(error.kind, VerificationErrorKind::SignatureMismatch);
+
+        Ok(())
+    }
+
+    #[test]
+    fn imprint_algorithm_failures_remain_distinct_from_signature_failures() -> TestResult {
+        let parsed = ParsedTimestamp::parse(PS256)?;
+        let mut signed = parsed.verify_signatures().next().required()??;
+
+        signed.tst.message_imprint.hash_algorithm.algorithm = "1.3.14.3.2.26".parse()?;
+
+        let error = signed.verify_message_imprint(DATA).err().required()?;
+
+        assert_eq!(error.stage, VerificationStage::MessageImprint);
+        assert_eq!(error.kind, VerificationErrorKind::UnsupportedAlgorithm);
 
         Ok(())
     }

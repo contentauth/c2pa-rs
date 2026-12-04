@@ -12,6 +12,7 @@
 // each license.
 
 use bcder::{decode::Constructed, encode::Values, Integer};
+pub(crate) use cms::content_info::ContentInfo;
 use der::{
     asn1::{Any, Int, SetOfVec},
     Decode, DerOrd, Encode, ValueOrd,
@@ -19,10 +20,10 @@ use der::{
 
 use crate::{
     asn1::{
-        rfc3161::{PkiStatus, TimeStampResp, TstInfo},
+        rfc3161::{PkiStatus, TimeStampResp, TimeStampToken, TstInfo},
         rfc5652::OID_ID_SIGNED_DATA,
     },
-    timestamp::acquisition::AcquisitionError,
+    timestamp::{acquisition::AcquisitionError, verification::VerificationErrorKind},
 };
 
 /// CMS signed data retaining opaque certificates, including pre-1970 dates.
@@ -221,10 +222,6 @@ impl TimeStampResponse {
         Ok(None)
     }
 }
-
-pub(crate) use cms::content_info::ContentInfo;
-
-use crate::{asn1::rfc3161::TimeStampToken, timestamp::verification::VerificationErrorKind};
 
 pub(crate) fn signed_data_from_time_stamp_response(
     ts_resp: &[u8],
