@@ -226,6 +226,7 @@ impl ProfilePolicy<'_> {
                     return Err(CertificateProfileError::InvalidCertificate);
                 }
             } else {
+                report("certificate missing EC curve parameters");
                 return Err(CertificateProfileError::InvalidCertificate);
             }
         }
