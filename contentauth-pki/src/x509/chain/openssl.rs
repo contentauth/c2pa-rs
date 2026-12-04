@@ -52,7 +52,7 @@ pub(crate) fn check_certificate_trust(
 
     builder.set_param(&verify_param)?;
 
-    // add trust anchors.
+    // Add trust anchors.
     for der in anchor_ders {
         let root_cert = X509::from_der(der)?;
         builder.add_cert(root_cert)?;
@@ -60,7 +60,7 @@ pub(crate) fn check_certificate_trust(
 
     let store = builder.build();
 
-    // try trust anchors
+    // Try trust anchors.
     let mut store_ctx = X509StoreContext::new()?;
 
     if store_ctx.init(&store, cert.as_ref(), &cert_chain, |f| {
