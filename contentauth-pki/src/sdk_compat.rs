@@ -31,7 +31,7 @@ pub fn canonical_name_der(encoded: &[u8]) -> Result<Vec<u8>, der::Error> {
     cms::x509_cert::name::Name::from_der(encoded)?.to_der()
 }
 
-/// Timestamp structures still consumed by SDK profile, trust, OCSP, and acquisition adapters.
+/// Timestamp structures still consumed by SDK timestamp, OCSP, and acquisition adapters.
 pub mod rfc3161 {
     pub use crate::asn1::rfc3161::{Accuracy, MessageImprint, TimeStampReq, TstInfo};
 }
