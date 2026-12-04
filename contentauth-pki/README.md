@@ -492,9 +492,17 @@ Unprotected headers are not authenticated, even after payload verification.
 Timestamps and OCSP claims still require their own checks. The SDK retains role/
 EKU selection, trust/profile/time policy, CAWG acceptance, timestamp and OCSP
 orchestration, settings/context, I/O, and C2PA/CAWG status reporting. Its public
-`coset` helpers remain compatible through a feature-gated structural bridge;
-there is no new SDK deprecation. Its previous error/status mappings and check
-ordering remain in the SDK adapter.
+`coset` helpers remain compatible through a feature-gated structural bridge.
+The public `signing_alg_from_sign1` and `cert_chain_from_sign1` mechanics wrappers
+are deprecated since 0.93.0 and will be removed in 0.94.0 (scheduled for mid-March
+2027). Parse the original tagged bytes with `ParsedSign1::from_tagged_slice`,
+then use `signing_algorithm` or `certificate_chain` with
+`CertificateHeaderPolicy::C2pa`; decoded values remain unverified. SDK-internal
+consumers use private helpers with unchanged typed errors and owned chain bytes.
+`parse_cose_sign1` retains SDK reporting and detached-payload restoration;
+`signing_time_from_sign1` and its async counterpart retain timestamp policy.
+Those APIs, `Verifier`, and trust/status orchestration are not deprecated.
+Previous error/status mappings and check ordering remain in the SDK adapter.
 
 COSE verification errors are non-exhaustive: downstream matches must retain an
 unknown-error arm. The SDK preserves every known category and reports future

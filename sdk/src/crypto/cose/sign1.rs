@@ -52,7 +52,20 @@ pub fn parse_cose_sign1(
 }
 
 /// Decode the protected signing algorithm without authenticating the signature.
+///
+/// Use [`contentauth_pki::cose::ParsedSign1::signing_algorithm`] after parsing
+/// the original tagged bytes. Neither operation authenticates the algorithm.
+#[deprecated(
+    since = "0.93.0",
+    note = "Use contentauth_pki::cose::ParsedSign1::signing_algorithm instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
 pub fn signing_alg_from_sign1(sign1: &coset::CoseSign1) -> Result<SigningAlg, CoseError> {
+    signing_algorithm_from_sign1_for_sdk(sign1)
+}
+
+pub(crate) fn signing_algorithm_from_sign1_for_sdk(
+    sign1: &coset::CoseSign1,
+) -> Result<SigningAlg, CoseError> {
     pki_cose::signing_algorithm(sign1).map_err(Into::into)
 }
 
@@ -60,7 +73,21 @@ pub fn signing_alg_from_sign1(sign1: &coset::CoseSign1) -> Result<SigningAlg, Co
 ///
 /// C2PA 2.5 section 13.5 treats the two labels as one credential, but rejects
 /// the same label appearing in both protected and unprotected headers.
+///
+/// Use [`contentauth_pki::cose::ParsedSign1::certificate_chain`] with
+/// [`CertificateHeaderPolicy::C2pa`] after parsing the original tagged bytes.
+/// The returned certificate bytes remain unverified.
+#[deprecated(
+    since = "0.93.0",
+    note = "Use contentauth_pki::cose::ParsedSign1::certificate_chain with CertificateHeaderPolicy::C2pa instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
 pub fn cert_chain_from_sign1(sign1: &coset::CoseSign1) -> Result<Vec<Vec<u8>>, CoseError> {
+    certificate_chain_from_sign1_for_sdk(sign1)
+}
+
+pub(crate) fn certificate_chain_from_sign1_for_sdk(
+    sign1: &coset::CoseSign1,
+) -> Result<Vec<Vec<u8>>, CoseError> {
     Ok(
         pki_cose::certificate_chain(sign1, CertificateHeaderPolicy::C2pa)?
             .into_iter()
@@ -112,6 +139,42 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(
+        deprecated,
+        reason = "Exercise the retained public compatibility wrappers."
+    )]
+    fn deprecated_mechanics_preserve_results_and_typed_failures() {
+        let mut sign1 = CoseSign1::default();
+        sign1.protected.header.alg = Some(RegisteredLabelWithPrivate::Assigned(Algorithm::ES256));
+        sign1
+            .unprotected
+            .rest
+            .push((Label::Int(33), Value::Bytes(b"leaf".to_vec())));
+
+        assert_eq!(signing_alg_from_sign1(&sign1).unwrap(), SigningAlg::Es256);
+        assert_eq!(
+            cert_chain_from_sign1(&sign1).unwrap(),
+            vec![b"leaf".to_vec()]
+        );
+
+        sign1.protected.header.alg = None;
+        sign1
+            .protected
+            .header
+            .rest
+            .push((Label::Int(33), Value::Null));
+
+        assert!(matches!(
+            signing_alg_from_sign1(&sign1),
+            Err(CoseError::UnsupportedSigningAlgorithm)
+        ));
+        assert!(matches!(
+            cert_chain_from_sign1(&sign1),
+            Err(CoseError::MultipleSigningCertificateChains)
+        ));
+    }
+
+    #[test]
     fn algorithms_accept_assigned_and_legacy_private_labels_only() {
         for (assigned, private, expected) in [
             (Algorithm::PS512, -39, SigningAlg::Ps512),
@@ -128,7 +191,10 @@ mod tests {
             ] {
                 let mut sign1 = CoseSign1::default();
                 sign1.protected.header.alg = Some(label);
-                assert_eq!(signing_alg_from_sign1(&sign1).unwrap(), expected);
+                assert_eq!(
+                    signing_algorithm_from_sign1_for_sdk(&sign1).unwrap(),
+                    expected
+                );
             }
         }
 
@@ -141,7 +207,7 @@ mod tests {
             let mut sign1 = CoseSign1::default();
             sign1.protected.header.alg = alg;
             assert!(matches!(
-                signing_alg_from_sign1(&sign1),
+                signing_algorithm_from_sign1_for_sdk(&sign1),
                 Err(CoseError::UnsupportedSigningAlgorithm)
             ));
         }
@@ -164,7 +230,10 @@ mod tests {
             ] {
                 let mut sign1 = CoseSign1::default();
                 sign1.protected.header.rest.push((label.clone(), value));
-                assert_eq!(cert_chain_from_sign1(&sign1).unwrap(), expected);
+                assert_eq!(
+                    certificate_chain_from_sign1_for_sdk(&sign1).unwrap(),
+                    expected
+                );
             }
         }
 
@@ -173,18 +242,24 @@ mod tests {
             .unprotected
             .rest
             .push((Label::Text("x5chain".into()), Value::Bytes(cert.clone())));
-        assert_eq!(cert_chain_from_sign1(&legacy).unwrap(), vec![cert.clone()]);
+        assert_eq!(
+            certificate_chain_from_sign1_for_sdk(&legacy).unwrap(),
+            vec![cert.clone()]
+        );
         legacy.protected.header.rest.push((
             Label::Int(iana::HeaderParameter::X5Chain.to_i64()),
             Value::Bytes(cert.clone()),
         ));
-        assert_eq!(cert_chain_from_sign1(&legacy).unwrap(), vec![cert]);
+        assert_eq!(
+            certificate_chain_from_sign1_for_sdk(&legacy).unwrap(),
+            vec![cert]
+        );
     }
 
     #[test]
     fn absent_and_malformed_chains_are_not_certificates() {
         assert!(matches!(
-            cert_chain_from_sign1(&CoseSign1::default()),
+            certificate_chain_from_sign1_for_sdk(&CoseSign1::default()),
             Err(CoseError::MissingSigningCertificateChain)
         ));
         for value in [
@@ -202,7 +277,7 @@ mod tests {
                 .push((Label::Int(33), value));
 
             assert!(matches!(
-                cert_chain_from_sign1(&malformed),
+                certificate_chain_from_sign1_for_sdk(&malformed),
                 Err(CoseError::MissingSigningCertificateChain)
             ));
         }
@@ -213,7 +288,10 @@ mod tests {
             Value::Bytes(vec![1]),
         ));
         // Either label is recognized in legacy unprotected headers.
-        assert_eq!(cert_chain_from_sign1(&sign1).unwrap(), vec![vec![1]]);
+        assert_eq!(
+            certificate_chain_from_sign1_for_sdk(&sign1).unwrap(),
+            vec![vec![1]]
+        );
     }
 
     #[test]
@@ -266,7 +344,7 @@ mod tests {
             .build();
 
         assert_eq!(
-            cert_chain_from_sign1(&sign1).unwrap(),
+            certificate_chain_from_sign1_for_sdk(&sign1).unwrap(),
             vec![b"leaf".to_vec()]
         );
     }
@@ -285,7 +363,7 @@ mod tests {
                     sign1.unprotected.rest.push((label.clone(), unprotected));
 
                     assert!(matches!(
-                        cert_chain_from_sign1(&sign1),
+                        certificate_chain_from_sign1_for_sdk(&sign1),
                         Err(CoseError::MultipleSigningCertificateChains)
                     ));
                 }
@@ -326,7 +404,7 @@ mod tests {
                         }
 
                         assert_eq!(
-                            cert_chain_from_sign1(&sign1).unwrap(),
+                            certificate_chain_from_sign1_for_sdk(&sign1).unwrap(),
                             vec![b"leaf".to_vec(), b"ca".to_vec()]
                         );
                     }
@@ -358,7 +436,7 @@ mod tests {
                     }
 
                     assert!(matches!(
-                        cert_chain_from_sign1(&sign1),
+                        certificate_chain_from_sign1_for_sdk(&sign1),
                         Err(CoseError::MissingSigningCertificateChain)
                     ));
                 }
@@ -377,7 +455,7 @@ mod tests {
             .build();
 
         assert!(matches!(
-            cert_chain_from_sign1(&sign1),
+            certificate_chain_from_sign1_for_sdk(&sign1),
             Err(CoseError::MissingSigningCertificateChain)
         ));
     }
@@ -393,7 +471,7 @@ mod tests {
             .build();
 
         assert_eq!(
-            cert_chain_from_sign1(&sign1).unwrap(),
+            certificate_chain_from_sign1_for_sdk(&sign1).unwrap(),
             vec![b"leaf".to_vec(), b"intermediate".to_vec()]
         );
     }
