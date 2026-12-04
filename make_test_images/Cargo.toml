@@ -6,10 +6,13 @@ license = "MIT OR Apache-2.0"
 edition = "2021"
 rust-version = "1.96.0"
 
+[features]
+default = ["c2pa/openssl"]
+rust_native_crypto = ["c2pa/rust_native_crypto"]
+
 [dependencies]
 anyhow = "1.0.103"
 c2pa = { workspace = true, features = [
-    "openssl",
 	"fetch_remote_manifests",
 	"file_io",
 	"add_thumbnails",
@@ -23,7 +26,6 @@ image = { version = "0.25.10", default-features = false, features = [
 	"png",
 ] }
 memchr = "2.8.1"
-nom = "7.1.3"
 regex = "1.12.3"
 serde = "1.0.228"
 serde_json = { version = "1.0.150", features = ["preserve_order"] }

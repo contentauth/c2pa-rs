@@ -265,6 +265,9 @@ pub(crate) enum SigningAlgSchema {
     Ps512,
     Ed25519,
 }
+#[cfg(feature = "unstable_asset_io")]
+#[doc(inline)]
+pub use asset_io::HandlerRegistry;
 pub use error::{Error, Result};
 #[doc(hidden)]
 pub use external_manifest::ManifestPatchCallback;
@@ -312,6 +315,8 @@ pub(crate) mod reader;
 pub(crate) mod resource_store;
 pub(crate) mod salt;
 pub(crate) mod signer;
+#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
+mod spawn_blocking;
 pub(crate) mod spec_versions;
 pub(crate) mod store;
 

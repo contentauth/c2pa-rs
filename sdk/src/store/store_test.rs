@@ -35,6 +35,7 @@ use serde::Serialize;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 use wasm_bindgen_test::wasm_bindgen_test;
 use x509_parser::extensions::ExtendedKeyUsage;
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use super::store_core::MAX_INGREDIENT_DEPTH;
 #[cfg(feature = "file_io")]
@@ -58,14 +59,14 @@ use crate::{
     asset_io::ReadWriteSeek,
     claim::{AssertionStoreJsonFormat, Claim, ClaimAssertion, ClaimAssetData},
     context::Context,
-    crypto::cose::CertificateTrustPolicy,
+    crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
     dynamic_assertion::{
         AsyncDynamicAssertion, DynamicAssertion, DynamicAssertionContent, PartialClaim,
     },
     error::{Error, Result},
     jumbf::{boxes::C2PA_REDACTION_UUID, labels::to_assertion_uri},
     jumbf_io::load_jumbf_from_stream,
-    settings::{Settings, SettingsValidate},
+    settings::{Settings, SettingsValidate, TrustAnchor, TrustListKind},
     status_tracker::{ErrorBehavior, LogItem, StatusTracker},
     store::{InvalidClaimError, Store, StoreValidationInfo},
     utils::{
@@ -4400,7 +4401,7 @@ async fn test_boxhash_embeddable_manifest_async() {
 
     let cai_loc = ol.iter().find(|o| o.htype == ObjectType::C2pa).unwrap();
 
-    // remove any existing manifest
+    // the asset has a manifest, which the new one replaces
     jpeg_io.get_reader().read_c2pa(&mut input_file).unwrap();
 
     // build new asset in memory inserting new manifest
@@ -4416,7 +4417,12 @@ async fn test_boxhash_embeddable_manifest_async() {
     // write composed bytes
     out_stream.write_all(&cm).unwrap();
 
-    // write bytes after
+    // skip the old manifest, then write bytes after
+    input_file
+        .seek(std::io::SeekFrom::Current(
+            i64::try_from(cai_loc.length).unwrap(),
+        ))
+        .unwrap();
     let mut after_buf = Vec::new();
     input_file.read_to_end(&mut after_buf).unwrap();
     out_stream.write_all(&after_buf).unwrap();
@@ -4476,7 +4482,7 @@ fn test_boxhash_embeddable_manifest() {
 
     let cai_loc = ol.iter().find(|o| o.htype == ObjectType::C2pa).unwrap();
 
-    // remove any existing manifest
+    // the asset has a manifest, which the new one replaces
     jpeg_io.get_reader().read_c2pa(&mut input_file).unwrap();
 
     // build new asset in memory inserting new manifest
@@ -4492,7 +4498,12 @@ fn test_boxhash_embeddable_manifest() {
     // write composed bytes
     out_stream.write_all(&cm).unwrap();
 
-    // write bytes after
+    // skip the old manifest, then write bytes after
+    input_file
+        .seek(std::io::SeekFrom::Current(
+            i64::try_from(cai_loc.length).unwrap(),
+        ))
+        .unwrap();
     let mut after_buf = Vec::new();
     input_file.read_to_end(&mut after_buf).unwrap();
     out_stream.write_all(&after_buf).unwrap();
@@ -5856,6 +5867,119 @@ fn test_sign_zip_generates_valid_collection_hash() {
 }
 
 #[test]
+fn test_sign_zip_twice_generates_valid_collection_hash() {
+    let mut context = Context::new();
+    context.settings_mut().verify.verify_after_sign = false;
+    let signer = test_signer(SigningAlg::Ps256);
+
+    // the first sign appends the manifest, the second replaces it
+    let mut input = Cursor::new(COLLECTION_ZIP.to_vec());
+    for _ in 0..2 {
+        let mut store = Store::from_context(&context);
+        store.commit_claim(create_test_claim().unwrap()).unwrap();
+
+        let mut output = Cursor::new(Vec::new());
+        input.rewind().unwrap();
+        store
+            .save_to_stream("zip", &mut input, &mut output, signer.as_ref(), &context)
+            .unwrap();
+
+        let mut report = StatusTracker::default();
+        output.rewind().unwrap();
+        Store::from_stream("zip", &mut output, &mut report, &context).unwrap();
+
+        assert!(
+            report.has_status(validation_status::ASSERTION_COLLECTIONHASH_MATCH),
+            "the generated collection hash should verify against the signed ZIP"
+        );
+        assert!(!report.has_status(validation_status::ASSERTION_COLLECTIONHASH_MISMATCH));
+
+        input = output;
+    }
+}
+
+// ensures that even if the original zip has headers in some of the files that aren't
+// preserved, the hashes are still matched
+// see https://github.com/zip-rs/zip2/issues/1346
+#[test]
+fn test_sign_zip_with_existing_manifest_and_nonstandard_headers() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::DEFAULT.compression_method(CompressionMethod::Stored);
+    writer.start_file("first.txt", stored).unwrap();
+    writer.write_all(b"first").unwrap();
+    writer
+        .start_file("META-INF/content_credential.c2pa", stored)
+        .unwrap();
+    writer.write_all(&[9, 9, 9]).unwrap();
+    writer.start_file("last.txt", stored).unwrap();
+    writer.write_all(b"last").unwrap();
+    let mut zip = writer.finish().unwrap().into_inner();
+    zip[4..6].copy_from_slice(&0x030a_u16.to_le_bytes());
+
+    let mut context = Context::new();
+    context.settings_mut().verify.verify_after_sign = false;
+    let signer = test_signer(SigningAlg::Ps256);
+
+    let mut input = Cursor::new(zip);
+    for _ in 0..2 {
+        let mut store = Store::from_context(&context);
+        store.commit_claim(create_test_claim().unwrap()).unwrap();
+
+        let mut output = Cursor::new(Vec::new());
+        input.rewind().unwrap();
+        store
+            .save_to_stream("zip", &mut input, &mut output, signer.as_ref(), &context)
+            .unwrap();
+
+        let mut report = StatusTracker::default();
+        output.rewind().unwrap();
+        Store::from_stream("zip", &mut output, &mut report, &context).unwrap();
+        assert!(
+            report.has_status(validation_status::ASSERTION_COLLECTIONHASH_MATCH),
+            "the collection hash should verify against the signed ZIP"
+        );
+        assert!(!report.has_status(validation_status::ASSERTION_COLLECTIONHASH_MISMATCH));
+
+        input = output;
+    }
+}
+
+#[test]
+fn test_sign_opc_adds_c2pa_content_type() {
+    let mut context = Context::new();
+    context.settings_mut().verify.verify_after_sign = false;
+
+    let mut store = Store::from_context(&context);
+    store.commit_claim(create_test_claim().unwrap()).unwrap();
+
+    let signer = test_signer(SigningAlg::Ps256);
+    let mut input = Cursor::new(include_bytes!("../../tests/fixtures/sample1.docx").to_vec());
+    let mut output = Cursor::new(Vec::new());
+    store
+        .save_to_stream("docx", &mut input, &mut output, signer.as_ref(), &context)
+        .unwrap();
+
+    let mut report = StatusTracker::default();
+    output.rewind().unwrap();
+    Store::from_stream("docx", &mut output, &mut report, &context).unwrap();
+
+    assert!(report.has_status(validation_status::ASSERTION_COLLECTIONHASH_MATCH));
+    assert!(!report.has_any_error());
+
+    output.rewind().unwrap();
+    let mut archive = zip::ZipArchive::new(&mut output).unwrap();
+    let mut content_types = String::new();
+    archive
+        .by_name("[Content_Types].xml")
+        .unwrap()
+        .read_to_string(&mut content_types)
+        .unwrap();
+    assert!(content_types.contains(
+        r#"<Override PartName="/META-INF/content_credential.c2pa" ContentType="application/c2pa"/>"#
+    ));
+}
+
+#[test]
 fn test_sign_zip_update_manifest_is_unsupported() {
     let mut context = Context::new();
     context.settings_mut().verify.verify_after_sign = false;
@@ -5884,12 +6008,13 @@ mod remote_manifest_response_tests {
     use super::*;
     use crate::{
         http::{AsyncHttpResolver, HttpResolverError, SyncHttpResolver},
-        settings::DEFAULT_MAX_MANIFEST_RESPONSE_SIZE,
+        settings::{DEFAULT_HTTP_REQUEST_TIMEOUT_IN_MS, DEFAULT_MAX_MANIFEST_RESPONSE_SIZE},
     };
 
     const TEST_RESPONSE_SIZE: u64 = 16;
 
     struct Resolver {
+        expected_timeout_in_ms: u64,
         content_length: Option<&'static str>,
         body_length: u64,
         error_after: Option<u64>,
@@ -5937,8 +6062,14 @@ mod remote_manifest_response_tests {
     impl SyncHttpResolver for Resolver {
         fn http_resolve(
             &self,
-            _request: http::Request<Vec<u8>>,
+            request: http::Request<Vec<u8>>,
         ) -> std::result::Result<http::Response<Box<dyn Read>>, HttpResolverError> {
+            assert_eq!(
+                request.extensions().get::<crate::http::RequestTimeout>(),
+                Some(&crate::http::RequestTimeout(
+                    std::time::Duration::from_millis(self.expected_timeout_in_ms,)
+                ))
+            );
             let mut response = http::Response::builder().status(200);
             if let Some(len) = self.content_length {
                 response = response.header(http::header::CONTENT_LENGTH, len);
@@ -5987,6 +6118,7 @@ mod remote_manifest_response_tests {
     ) -> (Result<Vec<u8>>, usize) {
         let bytes_read = Arc::new(AtomicUsize::new(0));
         let resolver = Arc::new(Resolver {
+            expected_timeout_in_ms: context.settings().core.http_request_timeout_in_ms,
             content_length,
             body_length,
             error_after,
@@ -6012,11 +6144,82 @@ mod remote_manifest_response_tests {
     }
 
     #[c2pa_test_async]
+    async fn test_remote_manifest_request_timeout_reaches_custom_resolvers() {
+        for use_async in [false, true] {
+            for timeout_in_ms in [1, 250, 10_000] {
+                let context = Context::new()
+                    .with_settings_value("core.http_request_timeout_in_ms", timeout_in_ms)
+                    .unwrap();
+                let (result, bytes_read) =
+                    fetch_with_context(context, None, 3, None, use_async).await;
+                assert_eq!(result.unwrap(), b"xxx");
+                assert_eq!(bytes_read, 3);
+            }
+        }
+    }
+
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(feature = "http_ureq", feature = "http_reqwest_blocking")
+    ))]
+    #[test]
+    fn test_remote_manifest_sync_timeout_bounds_headers_and_body() {
+        use std::time::{Duration, Instant};
+
+        let context = Context::new()
+            .with_settings_value("core.http_request_timeout_in_ms", 100u64)
+            .unwrap();
+        // Exclude lazy HTTP client initialization from the request timeout measurement.
+        let _resolver = context.resolver();
+
+        for delay_body in [false, true] {
+            let (url, server) = crate::http::tests::slow_server(delay_body);
+            let started = Instant::now();
+            let result = Store::fetch_remote_manifest(&url, &context);
+            let elapsed = started.elapsed();
+            server.join().unwrap();
+            assert!(
+                matches!(result, Err(Error::RemoteManifestFetch(_))),
+                "{result:?}"
+            );
+            assert!(elapsed >= Duration::from_millis(70), "{elapsed:?}");
+            assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "http_reqwest"))]
+    #[tokio::test]
+    async fn test_remote_manifest_async_timeout_bounds_headers_and_body() {
+        use std::time::{Duration, Instant};
+
+        let context = Context::new()
+            .with_settings_value("core.http_request_timeout_in_ms", 100u64)
+            .unwrap();
+        // Exclude lazy HTTP client initialization from the request timeout measurement.
+        let _resolver = context.resolver_async();
+
+        for delay_body in [false, true] {
+            let (url, server) = crate::http::tests::slow_server(delay_body);
+            let started = Instant::now();
+            let result = Store::fetch_remote_manifest_async(&url, &context).await;
+            let elapsed = started.elapsed();
+            server.join().unwrap();
+            assert!(
+                matches!(result, Err(Error::RemoteManifestFetch(_))),
+                "{result:?}"
+            );
+            assert!(elapsed >= Duration::from_millis(70), "{elapsed:?}");
+            assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        }
+    }
+
+    #[c2pa_test_async]
     async fn test_remote_manifest_overflow_probe_retries_interrupted() {
         for use_async in [false, true] {
             for body_length in [TEST_RESPONSE_SIZE, TEST_RESPONSE_SIZE + 1] {
                 let bytes_read = Arc::new(AtomicUsize::new(0));
                 let resolver = Arc::new(Resolver {
+                    expected_timeout_in_ms: DEFAULT_HTTP_REQUEST_TIMEOUT_IN_MS,
                     content_length: None,
                     body_length,
                     error_after: None,
@@ -6055,6 +6258,29 @@ mod remote_manifest_response_tests {
                 assert_size_error(result);
                 assert_eq!(bytes_read, 0);
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_remote_manifest_size_limit_holds_on_the_request_scheduler() {
+        let scheduler = crate::http::RequestScheduler::new(std::num::NonZeroUsize::MIN).unwrap();
+        for (header, expected_read) in [
+            (None, TEST_RESPONSE_SIZE + 1),
+            (Some("1"), TEST_RESPONSE_SIZE + 1),
+            (Some("1000"), 0),
+        ] {
+            let context = Context::new()
+                .with_settings_value("verify.max_manifest_response_size", TEST_RESPONSE_SIZE)
+                .unwrap()
+                .with_request_scheduler(scheduler.clone());
+            let (result, bytes_read) =
+                fetch_with_context(context, header, 64 * 1024 * 1024, None, false).await;
+            assert_size_error(result);
+            assert_eq!(
+                bytes_read as u64, expected_read,
+                "Content-Length {header:?}"
+            );
         }
     }
 
@@ -6202,6 +6428,47 @@ mod remote_manifest_response_tests {
                 );
                 assert_eq!(bytes_read, 0);
             }
+        }
+    }
+
+    #[c2pa_test_async]
+    async fn test_remote_manifest_cancelled_request_reports_cancellation() {
+        struct Cancelled;
+
+        impl SyncHttpResolver for Cancelled {
+            fn http_resolve(
+                &self,
+                _request: http::Request<Vec<u8>>,
+            ) -> std::result::Result<http::Response<Box<dyn Read>>, HttpResolverError> {
+                Err(HttpResolverError::Cancelled)
+            }
+        }
+
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        impl AsyncHttpResolver for Cancelled {
+            async fn http_resolve_async(
+                &self,
+                request: http::Request<Vec<u8>>,
+            ) -> std::result::Result<http::Response<Box<dyn Read>>, HttpResolverError> {
+                self.http_resolve(request)
+            }
+        }
+
+        let context = Context::new()
+            .with_resolver(Cancelled)
+            .with_resolver_async(Cancelled);
+        for use_async in [false, true] {
+            let result = if use_async {
+                Store::fetch_remote_manifest_async("https://example.com/manifest.c2pa", &context)
+                    .await
+            } else {
+                Store::fetch_remote_manifest("https://example.com/manifest.c2pa", &context)
+            };
+            assert!(
+                matches!(result, Err(Error::OperationCancelled)),
+                "expected cancellation, got {result:?}"
+            );
         }
     }
 }
@@ -6728,6 +6995,102 @@ fn test_from_context_without_default_ekus() {
         .ctp
         .has_allowed_eku(&eku(c2pa_claim_signing))
         .is_none());
+}
+
+#[test]
+fn test_from_context_allowed_list_is_manifest_only() {
+    // C2PA 2.5 13.4.3: only the private credential store, a manifest entry's allowed list,
+    // trusts a claim signer directly.
+    let claim_signer_chain_pem = include_bytes!("../../tests/fixtures/certs/es256.pub");
+    let claim_signer_chain_der =
+        crate::crypto::cert_chain_pem_to_der(claim_signer_chain_pem).unwrap();
+    let allowed_list_with_claim_signer =
+        String::from_utf8(claim_signer_chain_pem.to_vec()).unwrap();
+
+    // The store's only trust entry has the given kind, no anchors, and the claim signer on allow list.
+    let allowed_list_trusts_claim_signer = |kind: TrustListKind| {
+        let mut settings = Settings::default();
+        settings.trust.anchors = Some(vec![TrustAnchor {
+            trust_anchors: String::new(),
+            trust_uri: None,
+            trust_kind: kind,
+            trust_config: None,
+            allowed_list: Some(allowed_list_with_claim_signer.clone()),
+            trusted_ica_issuers: None,
+        }]);
+        let store = Store::from_context(&Context::new().with_settings(settings).unwrap());
+
+        store
+            .ctp
+            .check_certificate_trust_for(
+                Some(TrustAnchorType::Manifest),
+                &claim_signer_chain_der[1..],
+                &claim_signer_chain_der[0],
+                None,
+            )
+            .is_ok()
+    };
+
+    for kind in [
+        TrustListKind::Manifest,
+        TrustListKind::TSA,
+        TrustListKind::CAWG,
+    ] {
+        let expected = match kind {
+            TrustListKind::Manifest => true,
+            TrustListKind::TSA | TrustListKind::CAWG => false,
+        };
+        assert_eq!(
+            allowed_list_trusts_claim_signer(kind.clone()),
+            expected,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn test_from_context_allowed_list_authorizes_ocsp_responder_for_manifest_only() {
+    // An allowed-list hit is an explicitly trusted responder (RFC 6960 section 3.2 case 2),
+    // which `delegated_response_authorized` checks with an untyped trust check.
+    let responder_pem = include_bytes!("../../tests/fixtures/crypto/ocsp/ocsp_responder.pem");
+    let responder_der = crate::crypto::cert_chain_pem_to_der(responder_pem)
+        .unwrap()
+        .remove(0);
+    let allowed_list_with_responder = String::from_utf8(responder_pem.to_vec()).unwrap();
+
+    for kind in [
+        TrustListKind::Manifest,
+        TrustListKind::TSA,
+        TrustListKind::CAWG,
+    ] {
+        let expected = match kind {
+            TrustListKind::Manifest => true,
+            TrustListKind::TSA | TrustListKind::CAWG => false,
+        };
+
+        // The store's only trust entry has this kind, no anchors, and the responder on allow list.
+        let mut settings = Settings::default();
+        settings.trust.anchors = Some(vec![TrustAnchor {
+            trust_anchors: String::new(),
+            trust_uri: None,
+            trust_kind: kind.clone(),
+            trust_config: None,
+            allowed_list: Some(allowed_list_with_responder.clone()),
+            trusted_ica_issuers: None,
+        }]);
+        let store = Store::from_context(&Context::new().with_settings(settings).unwrap());
+
+        let result = store.ctp.check_certificate_trust(
+            std::slice::from_ref(&responder_der),
+            &responder_der,
+            None,
+        );
+        assert_eq!(
+            matches!(result, Ok((TrustAnchorType::EndEntity, _))),
+            expected,
+            "{kind:?}: {result:?}"
+        );
+    }
 }
 
 #[test]

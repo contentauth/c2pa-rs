@@ -27,7 +27,10 @@ use crate::{
     context::{Context, ProgressPhase},
     crypto::{
         asn1::rfc3161::TstInfo,
-        cose::{cert_chain_from_sign1, CertificateTrustPolicy},
+        cose::{
+            cert_chain_from_sign1, trusted_cawg_timestamp, trusted_cawg_timestamp_token,
+            CertificateTrustPolicy, Verifier,
+        },
         ocsp::OcspResponse,
         time_stamp::verify_time_stamp,
     },
@@ -52,8 +55,8 @@ pub(crate) struct StoreValidationInfo<'a> {
     pub timestamps: HashMap<String, TstInfo>,     // list of timestamp assertions for each claim
     pub update_manifest_label: Option<String>,    // label of the update manifest if it exists
     pub manifest_store_range: Option<HashRange>, // range of the manifest store in the asset for data hash exclusions
+    pub manifest_location_error: Option<String>, // why the manifest store could not be located in the asset, if the lookup failed
     pub certificate_statuses: HashMap<String, Vec<Vec<u8>>>, // list of certificate status assertions for each serial
-    pub is_embedded: bool, // whether the manifest was read out of the asset being validated, vs. supplied separately (sidecar/remote)
 }
 
 impl Store {
@@ -63,8 +66,6 @@ impl Store {
         assertion_label: &str,
         validation_log: &mut StatusTracker,
     ) -> Result<Option<TstInfo>> {
-        use crate::crypto::cose::{trusted_cawg_timestamp, trusted_cawg_timestamp_token, Verifier};
-
         let Some((signed_uri, _)) = claim.assertion_hashed_uri_from_label(assertion_label) else {
             return Ok(None);
         };
@@ -433,10 +434,7 @@ impl Store {
         context: &Context,
     ) -> Result<StoreValidationInfo<'a>> {
         let io = context.io();
-        let mut svi = StoreValidationInfo {
-            is_embedded: self.embedded,
-            ..Default::default()
-        };
+        let mut svi = StoreValidationInfo::default();
         Store::get_claim_referenced_manifests(claim, self, &mut svi, true, validation_log)?;
 
         // find the manifest with the hash binding
@@ -488,11 +486,18 @@ impl Store {
                 }
             };
 
-            if let Ok(locations) = locations {
-                if let Some(manifest_loc) = locations.iter().find(|o| o.htype == ObjectType::C2pa) {
-                    svi.manifest_store_range =
-                        Some(HashRange::new(manifest_loc.offset, manifest_loc.length));
+            // A failed lookup leaves no range, so a data hash exclusion fails its
+            // check (fail closed); the reason is kept for the validation log.
+            match locations {
+                Ok(locations) => {
+                    if let Some(manifest_loc) =
+                        locations.iter().find(|o| o.htype == ObjectType::C2pa)
+                    {
+                        svi.manifest_store_range =
+                            Some(HashRange::new(manifest_loc.offset, manifest_loc.length));
+                    }
                 }
+                Err(error) => svi.manifest_location_error = Some(error.to_string()),
             }
         }
 
@@ -699,6 +704,10 @@ mod ocsp_reporting_tests {
     use coset::{cbor::value::Value, CoseSign1, Label, TaggedCborSerializable};
 
     use super::*;
+    #[cfg(feature = "openssl")]
+    use crate::crypto::internal;
+    #[cfg(feature = "openssl")]
+    use crate::crypto::ocsp::test_responder::{ocsp_time, TestResponder};
     use crate::{
         assertions::DataHash,
         cose_validator::{check_ocsp_status, check_ocsp_status_async, get_signing_cert_serial_num},
@@ -920,7 +929,7 @@ mod ocsp_reporting_tests {
         let mut tampered = good_basic_response();
         tampered.tbs_response_data.responses[0]
             .cert_id
-            .serial_number = 1.into();
+            .serial_number = der::asn1::Int::new(&[1]).unwrap();
         let store = store(vec![vec![0], encode_response(&tampered)], None, &context);
         let claim = store.provenance_claim().unwrap();
         let mut log = StatusTracker::default();
@@ -994,19 +1003,15 @@ mod ocsp_reporting_tests {
     #[cfg(feature = "openssl")]
     #[test]
     fn fresh_good_reports_once_after_collection() {
-        use chrono::{DateTime, Duration, Utc};
-
-        use crate::crypto::ocsp::test_responder::TestResponder;
-
         let context = context(true);
         let responder = TestResponder::new();
         let mut basic = good_basic_response();
-        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
-        basic.tbs_response_data.produced_at = (now - Duration::hours(1)).fixed_offset();
+        let now = internal::time::utc_now().replace_nanosecond(0).unwrap();
+        basic.tbs_response_data.produced_at = ocsp_time(now - time::Duration::hours(1));
         basic.tbs_response_data.responses[0].this_update =
-            (now - Duration::hours(1)).fixed_offset();
+            ocsp_time(now - time::Duration::hours(1));
         basic.tbs_response_data.responses[0].next_update =
-            Some((now + Duration::hours(24)).fixed_offset());
+            Some(ocsp_time(now + time::Duration::hours(24)));
         let mut store = store(vec![responder.sign(basic)], None, &context);
         store
             .ctp
