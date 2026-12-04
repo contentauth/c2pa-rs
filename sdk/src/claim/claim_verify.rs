@@ -588,27 +588,28 @@ impl Claim {
                         .iter()
                         .chain(params.ingredients.iter().flatten())
                     {
+                        // A reference into another manifest, such as a c2pa.deleted action
+                        // naming an ingredient added in a previous manifest, is not one of
+                        // this claim's hashed URIs, so there is nothing here to compare it to.
                         let uri = to_absolute_uri(claim.label(), &reference.url());
-                        let claim_reference = claim.assertions().iter().find(|candidate| {
-                            to_absolute_uri(claim.label(), &candidate.url()) == uri
-                                && claim.ingredient_assertions().iter().any(|ingredient| {
-                                    to_assertion_uri(claim.label(), &ingredient.label()) == uri
-                                })
-                        });
-                        let mismatch = match claim_reference {
-                            Some(candidate)
-                                if !vec_compare(&reference.hash(), &candidate.hash())
-                                    || reference.alg().as_deref().unwrap_or(claim.alg())
-                                        != candidate.alg().as_deref().unwrap_or(claim.alg()) =>
-                            {
-                                Some("hash or algorithm mismatch")
-                            }
-                            None => Some("not referenced as an ingredient in the claim"),
-                            _ => None,
+                        if manifest_label_from_uri(&uri).is_some_and(|m| m != claim.label()) {
+                            continue;
+                        }
+                        // A reference that does not resolve is left to the ingredient checks
+                        // below, which apply to the actions that require one.
+                        let Some(claim_reference) = claim
+                            .assertions()
+                            .iter()
+                            .find(|c| to_absolute_uri(claim.label(), &c.url()) == uri)
+                        else {
+                            continue;
                         };
-                        if let Some(reason) = mismatch {
+                        if !vec_compare(&reference.hash(), &claim_reference.hash())
+                            || reference.alg().as_deref().unwrap_or(claim.alg())
+                                != claim_reference.alg().as_deref().unwrap_or(claim.alg())
+                        {
                             let msg = format!(
-                                "action[{action_index}] ('{}') ingredient '{}' does not match the claim's hashed URI: {reason}",
+                                "action[{action_index}] ('{}') ingredient '{}' does not match the claim's hashed URI: hash or algorithm mismatch",
                                 action.action(),
                                 reference.url(),
                             );

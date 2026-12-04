@@ -1361,32 +1361,45 @@ fn test_verify_action_ingredient_reference_rejects_stale_hash() {
 }
 
 #[test]
-fn test_verify_action_ingredient_reference_rejects_wrong_algorithm_or_manifest() {
+fn test_verify_action_ingredient_reference_rejects_wrong_algorithm() {
     for parameter in ["ingredient", "ingredients"] {
-        for wrong_manifest in [false, true] {
-            let log = verify_action_ingredient_reference(
-                c2pa_action::OPENED,
-                parameter,
-                |references, _claim| {
-                    let reference = &references[0];
-                    let url = if wrong_manifest {
-                        crate::jumbf::labels::to_absolute_uri("other-manifest", &reference.url())
-                    } else {
-                        reference.url()
-                    };
-                    let algorithm = if wrong_manifest {
-                        reference.alg()
-                    } else {
-                        Some("sha512".to_string())
-                    };
-                    references[0] = HashedUri::new(url, algorithm, &reference.hash());
-                },
-            );
-            assert!(
-                log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
-                "{parameter}, wrong_manifest={wrong_manifest}: {log:?}"
-            );
-        }
+        let log = verify_action_ingredient_reference(
+            c2pa_action::OPENED,
+            parameter,
+            |references, _claim| {
+                let reference = &references[0];
+                references[0] = HashedUri::new(
+                    reference.url(),
+                    Some("sha512".to_string()),
+                    &reference.hash(),
+                );
+            },
+        );
+        assert!(
+            log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            "{parameter}: {log:?}"
+        );
+    }
+}
+
+// A c2pa.deleted action may name an ingredient added in a previous manifest, which this
+// claim holds no hashed URI for.
+#[test]
+fn test_verify_action_ingredient_reference_ignores_other_manifest() {
+    for parameter in ["ingredient", "ingredients"] {
+        let log =
+            verify_action_ingredient_reference("c2pa.deleted", parameter, |references, _claim| {
+                let reference = &references[0];
+                references[0] = HashedUri::new(
+                    crate::jumbf::labels::to_absolute_uri("other-manifest", &reference.url()),
+                    reference.alg(),
+                    &[0u8; 32],
+                );
+            });
+        assert!(
+            !log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            "{parameter}: {log:?}"
+        );
     }
 }
 
