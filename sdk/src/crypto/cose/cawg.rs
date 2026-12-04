@@ -20,14 +20,14 @@ use x509_parser::{
     prelude::X509Certificate,
 };
 
-use super::{
-    cert_chain_from_sign1, get_cose_tst_info, parse_cose_sign1, validate_cose_tst_info,
-    CertificateInfo, CertificateTrustError, CertificateTrustPolicy, CoseError, TimeStampStorage,
-    Verifier,
-};
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
+        cose::{
+            certificate_chain_from_sign1_for_sdk, get_cose_tst_info, parse_cose_sign1,
+            validate_cose_tst_info, CertificateInfo, CertificateTrustError, CertificateTrustPolicy,
+            CoseError, TimeStampStorage, Verifier,
+        },
         internal,
         time_stamp::{verify_time_stamp, TimeStampError},
     },
@@ -304,7 +304,7 @@ impl Verifier<'_> {
         };
 
         if let Self::VerifyTrustPolicy(policy) | Self::VerifyTrustPolicyFor(policy, _) = self {
-            let certificates = cert_chain_from_sign1(&sign1)?;
+            let certificates = certificate_chain_from_sign1_for_sdk(&sign1)?;
             let mut effective_policy = policy.clone();
 
             let anchor_type = match self {
@@ -772,7 +772,9 @@ mod tests {
             (b"20270401000000Z".as_slice(), false),
         ] {
             let (mut sign1, tsa) = timestamped_sign1(time);
-            let leaf = cert_chain_from_sign1(&sign1).unwrap().remove(0);
+            let leaf = certificate_chain_from_sign1_for_sdk(&sign1)
+                .unwrap()
+                .remove(0);
             for kind in [
                 TrustAnchorType::Manifest,
                 TrustAnchorType::CAWG,

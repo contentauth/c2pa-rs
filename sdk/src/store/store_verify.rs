@@ -28,8 +28,8 @@ use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{
-            cert_chain_from_sign1, trusted_cawg_timestamp, trusted_cawg_timestamp_token,
-            CertificateTrustPolicy, Verifier,
+            certificate_chain_from_sign1_for_sdk, trusted_cawg_timestamp,
+            trusted_cawg_timestamp_token, CertificateTrustPolicy, Verifier,
         },
         ocsp::OcspResponse,
         time_stamp::verify_time_stamp,
@@ -544,7 +544,7 @@ impl Store {
                 let signing_cert_chain = found_claim
                     .cose_sign1()
                     .ok()
-                    .and_then(|sign1| cert_chain_from_sign1(&sign1).ok())
+                    .and_then(|sign1| certificate_chain_from_sign1_for_sdk(&sign1).ok())
                     .unwrap_or_default();
 
                 // save the ocsp_ders stored in the StoreValidationInfo

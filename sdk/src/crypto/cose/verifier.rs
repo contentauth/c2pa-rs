@@ -27,8 +27,9 @@ use crate::{
         asn1::rfc3161::TstInfo,
         base64::encode,
         cose::{
-            cert_chain_from_sign1, check_end_entity_certificate_profile_with_sdk_policy,
-            parse_cose_sign1, signing_alg_from_sign1, CertificateInfo, CertificateRole,
+            certificate_chain_from_sign1_for_sdk,
+            check_end_entity_certificate_profile_with_sdk_policy, parse_cose_sign1,
+            signing_algorithm_from_sign1_for_sdk, CertificateInfo, CertificateRole,
             CertificateTrustError, CertificateTrustPolicy, CoseError, TrustAnchorType,
         },
     },
@@ -114,7 +115,7 @@ impl Verifier<'_> {
     ) -> Result<CertificateInfo, CoseError> {
         if !matches!(self, Self::IgnoreProfileAndTrustPolicy) {
             let sign1 = parse_cose_sign1(cose_sign1, data, validation_log)?;
-            let certificates = cert_chain_from_sign1(&sign1)?;
+            let certificates = certificate_chain_from_sign1_for_sdk(&sign1)?;
             role.check_purpose(&certificates[0], validation_log)?;
         }
 
@@ -138,7 +139,7 @@ impl Verifier<'_> {
     ) -> Result<CertificateInfo, CoseError> {
         let sign1 = parse_cose_sign1(cose_sign1, data, validation_log)?;
 
-        let Ok(alg) = signing_alg_from_sign1(&sign1) else {
+        let Ok(alg) = signing_algorithm_from_sign1_for_sdk(&sign1) else {
             log_item!(
                 "Cose_Sign1",
                 "unsupported or missing Cose algorithm",
@@ -208,7 +209,7 @@ impl Verifier<'_> {
             validation_log.remove_status_since(trust_log_start, SIGNING_CREDENTIAL_TRUSTED);
         }
 
-        let certs = cert_chain_from_sign1(&sign1)?;
+        let certs = certificate_chain_from_sign1_for_sdk(&sign1)?;
         let verified = pki_cose::verify_signature(
             &sign1,
             data,
@@ -267,7 +268,7 @@ impl Verifier<'_> {
             }
         };
 
-        let certs = cert_chain_from_sign1(sign1)?;
+        let certs = certificate_chain_from_sign1_for_sdk(sign1)?;
         let end_entity_cert_der = &certs[0];
 
         if let Some(ekus) = additional_ekus {
@@ -315,7 +316,7 @@ impl Verifier<'_> {
             }
         };
 
-        let certs = cert_chain_from_sign1(sign1)?;
+        let certs = certificate_chain_from_sign1_for_sdk(sign1)?;
         let end_entity_cert_der = &certs[0];
         let chain_der = &certs[1..];
 

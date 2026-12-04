@@ -138,7 +138,8 @@ mod tests {
         cose_sign::{cose_sign, sign_claim},
         cose_validator::verify_cose,
         crypto::cose::{
-            cert_chain_from_sign1, parse_cose_sign1, CertificateTrustPolicy, TimeStampStorage,
+            certificate_chain_from_sign1_for_sdk, parse_cose_sign1, CertificateTrustPolicy,
+            TimeStampStorage,
         },
         settings::Settings,
         status_tracker::StatusTracker,
@@ -146,7 +147,7 @@ mod tests {
     };
 
     /// Diagnostic: produce COSE bytes with EphemeralSigner (no verify), then
-    /// inspect the parsed protected header to see why cert_chain_from_sign1
+    /// inspect the parsed protected header to see why certificate-chain extraction
     /// fails.
     #[test]
     fn ephemeral_signer_protected_header_inspection() {
@@ -219,7 +220,7 @@ mod tests {
 
         let mut log = StatusTracker::default();
         let sign1 = parse_cose_sign1(&cose_bytes, &claim_bytes, &mut log).expect("parse COSE");
-        let _chain = cert_chain_from_sign1(&sign1)
+        let _chain = certificate_chain_from_sign1_for_sdk(&sign1)
             .expect("cert_chain_from_sign1 on same bytes as inspection test");
 
         let mut validation_log = StatusTracker::default();
@@ -323,7 +324,7 @@ mod tests {
         let sign1 = parse_cose_sign1(&cose_bytes, &claim_bytes, &mut validation_log)
             .expect("parse COSE produced by EphemeralSigner");
 
-        let chain = cert_chain_from_sign1(&sign1)
+        let chain = certificate_chain_from_sign1_for_sdk(&sign1)
             .expect("cert chain must be present in COSE signed by EphemeralSigner");
 
         assert_eq!(
