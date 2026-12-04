@@ -26,6 +26,11 @@ use time::OffsetDateTime;
 
 // Common ASN.1 types shared across multiple RFCs.
 
+/// Canonicalize an issuer name using the upstream CMS name representation.
+pub fn canonical_name_der(encoded: &[u8]) -> Result<Vec<u8>, der::Error> {
+    cms::x509_cert::name::Name::from_der(encoded)?.to_der()
+}
+
 /// Reconstruct the DER encoding from primitive content
 /// (tag, length, and content bytes).
 ///
