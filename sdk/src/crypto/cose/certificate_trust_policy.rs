@@ -2099,4 +2099,114 @@ zGxQnM2hCA==
         };
         assert!(ctp.verify_mandatory_ekus(&eku));
     }
+
+    #[test]
+    fn test_cross_signed_root_partial_chain_short_circuit() {
+        let root_v02 =
+            include_bytes!("../../../tests/fixtures/crypto/cose/cross_signed_root_v02.pub");
+        let root_v03 =
+            include_bytes!("../../../tests/fixtures/crypto/cose/cross_signed_root_v03.pub");
+        let chain = cert_ders_from_pem(include_bytes!(
+            "../../../tests/fixtures/crypto/cose/cross_signed_chain.pub"
+        ));
+        let leaf = &chain[0];
+        let intermediates = &chain[1..]; // [ICA, v0.3 root cross-signed by v0.2 (expires 2027-01-01)]
+
+        let during_overlap = Some(1_790_812_800); // 2026-10-01T00:00:00Z (all certs valid)
+        let after_cross_expiry = Some(1_803_859_200); // 2027-03-01T00:00:00Z (cross-cert expired)
+        let after_leaf_expiry = Some(1_822_348_800); // 2027-10-01T00:00:00Z (leaf expired)
+
+        let policy_with = |anchors: &[(&[u8], &str)]| {
+            let mut ctp = CertificateTrustPolicy::new();
+            ctp.add_valid_ekus(b"1.3.6.1.4.1.62558.2.1");
+            for (pem, uri) in anchors {
+                ctp.add_trust_anchors(pem, *uri, TrustAnchorType::Manifest, None)
+                    .unwrap();
+            }
+            ctp
+        };
+
+        let old_only = policy_with(&[(root_v02, "urn:test:v02")]);
+        let new_only = policy_with(&[(root_v03, "urn:test:v03")]);
+        let old_then_new = policy_with(&[(root_v02, "urn:test:v02"), (root_v03, "urn:test:v03")]);
+
+        // During overlap: both old and new anchors succeed.
+        assert_eq!(
+            old_only.check_certificate_trust(intermediates, leaf, during_overlap),
+            Ok((TrustAnchorType::Manifest, "urn:test:v02".to_string()))
+        );
+        assert_eq!(
+            new_only.check_certificate_trust(intermediates, leaf, during_overlap),
+            Ok((TrustAnchorType::Manifest, "urn:test:v03".to_string()))
+        );
+
+        // After cross-cert expiry: old anchor fails; new anchor short-circuits past it.
+        assert_eq!(
+            old_only.check_certificate_trust(intermediates, leaf, after_cross_expiry),
+            Err(CertificateTrustError::CaCertificateOutsideValidity)
+        );
+        assert_eq!(
+            new_only.check_certificate_trust(intermediates, leaf, after_cross_expiry),
+            Ok((TrustAnchorType::Manifest, "urn:test:v03".to_string()))
+        );
+        // Earlier anchor set failing on expired cross-cert must not shadow a valid later anchor set.
+        assert_eq!(
+            old_then_new.check_certificate_trust(intermediates, leaf, after_cross_expiry),
+            Ok((TrustAnchorType::Manifest, "urn:test:v03".to_string()))
+        );
+
+        // After leaf expiry: fails even when new root is trusted.
+        assert_eq!(
+            new_only.check_certificate_trust(intermediates, leaf, after_leaf_expiry),
+            Err(CertificateTrustError::CertificateNotTrusted)
+        );
+
+        // Malformed DER in an unused tail entry must still be rejected.
+        let mut with_malformed_tail = intermediates.to_vec();
+        with_malformed_tail.push(vec![0x00]);
+        assert!(new_only
+            .check_certificate_trust(&with_malformed_tail, leaf, after_cross_expiry)
+            .is_err());
+
+        // Configured partial-chain anchors must still satisfy CA authorization constraints.
+        let non_ca_chain = cert_ders_from_pem(include_bytes!(
+            "../../../tests/fixtures/crypto/cose/ca_authorization_non_ca_intermediate.pub"
+        ));
+        let mut non_ca_anchor_pem = Vec::new();
+        non_ca_anchor_pem.extend_from_slice(
+            pem::encode(&pem::Pem::new("CERTIFICATE", non_ca_chain[1].clone())).as_bytes(),
+        );
+        let mut non_ca_policy = CertificateTrustPolicy::new();
+        non_ca_policy
+            .add_trust_anchors(
+                &non_ca_anchor_pem,
+                "urn:test:non-ca",
+                TrustAnchorType::Manifest,
+                None,
+            )
+            .unwrap();
+        assert!(non_ca_policy
+            .check_certificate_trust(&non_ca_chain[1..], &non_ca_chain[0], None)
+            .is_err());
+
+        let pathlen_chain = cert_ders_from_pem(include_bytes!(
+            "../../../tests/fixtures/crypto/cose/ca_authorization_pathlen_violation.pub"
+        ));
+        let mut pathlen_anchor_pem = Vec::new();
+        pathlen_anchor_pem.extend_from_slice(
+            pem::encode(&pem::Pem::new("CERTIFICATE", pathlen_chain[2].clone())).as_bytes(),
+        );
+        let mut pathlen_policy = CertificateTrustPolicy::new();
+        pathlen_policy
+            .add_trust_anchors(
+                &pathlen_anchor_pem,
+                "urn:test:pathlen0",
+                TrustAnchorType::Manifest,
+                None,
+            )
+            .unwrap();
+        assert!(pathlen_policy
+            .check_certificate_trust(&pathlen_chain[1..], &pathlen_chain[0], None)
+            .is_err());
+    }
 }
