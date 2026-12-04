@@ -26,10 +26,9 @@ use coset::{
 use serde_bytes::ByteBuf;
 use x509_parser::prelude::X509Certificate;
 
-use super::cert_chain_from_sign1;
 use crate::crypto::cose::{
-    add_sigtst_header, add_sigtst_header_async, AsyncCoseSigner, CoseError, CoseSigner,
-    TimeStampStorage,
+    add_sigtst_header, add_sigtst_header_async, certificate_chain_from_sign1_for_sdk,
+    AsyncCoseSigner, CoseError, CoseSigner, TimeStampStorage,
 };
 
 /// Given an arbitrary block of data and a [`CoseSigner`] or [`AsyncCoseSigner`]
@@ -168,7 +167,7 @@ pub(crate) fn sign_v1(
         SigningAlg::Es256 | SigningAlg::Es384 | SigningAlg::Es512 => {
             if parse_ec_der_sig(&signature).is_some() {
                 // Fix up DER signature to be in P1363 format.
-                let certs = cert_chain_from_sign1(&sign1)?;
+                let certs = certificate_chain_from_sign1_for_sdk(&sign1)?;
 
                 let signing_cert = certs.first().ok_or(CoseError::CborGenerationError(
                     "bad certificate chain".to_string(),
@@ -361,7 +360,7 @@ pub(crate) fn sign_v2_embedded(
         SigningAlg::Es256 | SigningAlg::Es384 | SigningAlg::Es512 => {
             if parse_ec_der_sig(&signature).is_some() {
                 // Fix up DER signature to be in P1363 format.
-                let certs = cert_chain_from_sign1(&sign1)?;
+                let certs = certificate_chain_from_sign1_for_sdk(&sign1)?;
 
                 let signing_cert = certs.first().ok_or(CoseError::CborGenerationError(
                     "bad certificate chain".to_string(),
@@ -623,7 +622,8 @@ mod tests {
     use super::*;
     use crate::{
         crypto::cose::{
-            cose_signer::tests::TestSigner, get_ocsp_der, signing_alg_from_sign1, Verifier,
+            cose_signer::tests::TestSigner, get_ocsp_der, signing_algorithm_from_sign1_for_sdk,
+            Verifier,
         },
         status_tracker::StatusTracker,
     };
@@ -632,8 +632,8 @@ mod tests {
 
     fn assert_signature(encoded: &[u8], alg: SigningAlg, certs: &[Vec<u8>], embedded: bool) {
         let sign1 = CoseSign1::from_tagged_slice(encoded).unwrap();
-        assert_eq!(signing_alg_from_sign1(&sign1).unwrap(), alg);
-        assert_eq!(cert_chain_from_sign1(&sign1).unwrap(), certs);
+        assert_eq!(signing_algorithm_from_sign1_for_sdk(&sign1).unwrap(), alg);
+        assert_eq!(certificate_chain_from_sign1_for_sdk(&sign1).unwrap(), certs);
         assert_eq!(sign1.payload.as_deref(), embedded.then_some(DATA));
         let verified = Verifier::IgnoreProfileAndTrustPolicy
             .verify_signature(encoded, DATA, b"", None, &mut StatusTracker::default())
