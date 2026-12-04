@@ -33,12 +33,11 @@ pub use certificate_trust_policy::{
 
 mod certificate_profile;
 #[allow(deprecated)]
-pub use certificate_profile::{
-    check_certificate_profile, check_end_entity_certificate_profile, CertificateProfileError,
-};
+pub use certificate_profile::{check_certificate_profile, check_end_entity_certificate_profile};
 pub(crate) use certificate_profile::{
     check_end_entity_certificate_profile_with_sdk_policy, CertificateRole,
 };
+pub use contentauth_pki::x509::profile::CertificateProfileError;
 
 mod error;
 pub use error::CoseError;

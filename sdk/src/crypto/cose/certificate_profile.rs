@@ -13,8 +13,10 @@
 
 use std::borrow::Cow;
 
-pub use contentauth_pki::x509::profile::CertificateProfileError;
-use contentauth_pki::x509::{profile::ProfilePolicy, ParsedCertificate};
+use contentauth_pki::x509::{
+    profile::{CertificateProfileError, ProfilePolicy},
+    ParsedCertificate,
+};
 use web_time::SystemTime;
 
 use crate::{
@@ -23,6 +25,9 @@ use crate::{
     status_tracker::StatusTracker,
     validation_results::validation_codes::*,
 };
+
+const TIMESTAMP_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.8";
+const OCSP_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.9";
 
 /// The use of a certificate, independent of its trust-anchor association.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,8 +62,8 @@ impl CertificateRole {
                 policy.clear_ekus();
 
                 policy.add_mandatory_ekus(match self {
-                    Self::TimestampSigner => b"1.3.6.1.5.5.7.3.8",
-                    _ => b"1.3.6.1.5.5.7.3.9",
+                    Self::TimestampSigner => TIMESTAMP_SIGNING_EKU.as_bytes(),
+                    _ => OCSP_SIGNING_EKU.as_bytes(),
                 });
             }
         }
@@ -100,7 +105,7 @@ fn check_claim_signing_eku<'a>(
     let result = ParsedCertificate::from_der(certificate_der)
         .map_err(|error| error.kind)
         .and_then(|certificate| {
-            certificate.check_disallowed_ekus(&["1.3.6.1.5.5.7.3.8", "1.3.6.1.5.5.7.3.9"])?;
+            certificate.check_disallowed_ekus(&[TIMESTAMP_SIGNING_EKU, OCSP_SIGNING_EKU])?;
 
             Ok(certificate)
         });
@@ -248,7 +253,10 @@ mod tests {
     };
     use x509_parser::{extensions::ParsedExtension, pem::Pem, prelude::FromDer};
 
-    use super::check_end_entity_certificate_profile_with_sdk_policy as check_end_entity_certificate_profile;
+    use super::{
+        check_end_entity_certificate_profile_with_sdk_policy as check_end_entity_certificate_profile,
+        OCSP_SIGNING_EKU, TIMESTAMP_SIGNING_EKU,
+    };
     use crate::{
         crypto::cose::CertificateTrustPolicy,
         status_tracker::StatusTracker,
@@ -257,6 +265,8 @@ mod tests {
             SIGNING_CREDENTIAL_EXPIRED, SIGNING_CREDENTIAL_INVALID,
         },
     };
+
+    const DOCUMENT_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.36";
 
     #[test]
     #[cfg_attr(
@@ -775,7 +785,7 @@ mod tests {
     #[test]
     fn mandatory_ekus_are_reported_and_ca_is_not_an_end_entity() {
         let mut ctp = CertificateTrustPolicy::default();
-        ctp.add_mandatory_ekus(b"1.3.6.1.5.5.7.3.8");
+        ctp.add_mandatory_ekus(TIMESTAMP_SIGNING_EKU.as_bytes());
 
         let cert = profile_cert();
         let mut log = StatusTracker::default();
@@ -893,6 +903,7 @@ mod tests {
 
     #[test]
     fn role_eku_matrix() {
+        let specialty_ekus = format!("{TIMESTAMP_SIGNING_EKU}\n{OCSP_SIGNING_EKU}");
         let email = oid(&[1, 3, 6, 1, 5, 5, 7, 3, 4]);
         let document = oid(&[1, 3, 6, 1, 5, 5, 7, 3, 36]);
         let microsoft = oid(&[1, 3, 6, 1, 4, 1, 311, 76, 59, 1, 9]);
@@ -927,8 +938,8 @@ mod tests {
                 for configured in [
                     None,
                     Some(""),
-                    Some("1.3.6.1.5.5.7.3.36"),
-                    Some("1.3.6.1.5.5.7.3.8\n1.3.6.1.5.5.7.3.9"),
+                    Some(DOCUMENT_SIGNING_EKU),
+                    Some(specialty_ekus.as_str()),
                 ] {
                     let mut policy = CertificateTrustPolicy::new();
 
@@ -953,7 +964,7 @@ mod tests {
                         && (use_defaults
                             || (configured.unwrap_or_default().is_empty()
                                 && purposes.contains(&email))
-                            || (configured == Some("1.3.6.1.5.5.7.3.36")
+                            || (configured == Some(DOCUMENT_SIGNING_EKU)
                                 && purposes.contains(&document)));
 
                     assert_eq!(
