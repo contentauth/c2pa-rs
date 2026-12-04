@@ -103,7 +103,7 @@ impl TimeStamp {
         message: &[u8],
         context: &Context,
     ) -> Result<Vec<u8>> {
-        let body = crate::crypto::time_stamp::default_rfc3161_message(message)?;
+        let body = crate::crypto::time_stamp::default_timestamp_request_body(message)?;
 
         let bytes = if _sync {
             crate::crypto::time_stamp::default_rfc3161_request(
@@ -140,10 +140,9 @@ impl TimeStamp {
             .await?;
         }
 
-        let token =
-            crate::crypto::cose::timestamptoken_from_timestamprsp(&bytes).map_err(|err| {
-                Error::OtherError(format!("timestamp token not found: {err:?}").into())
-            })?;
+        let token = crate::crypto::cose::timestamp_token_from_response(&bytes).map_err(|err| {
+            Error::OtherError(format!("timestamp token not found: {err:?}").into())
+        })?;
 
         Ok(token)
     }

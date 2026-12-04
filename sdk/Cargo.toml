@@ -52,9 +52,10 @@ json_schema = ["dep:schemars", "c2pa_http/json_schema"]
 openssl = [
     "dep:openssl",
     "c2pa_raw_crypto/openssl",
+    "contentauth-pki/openssl",
 ]
 pdf = ["dep:lopdf"]
-rust_native_crypto = ["c2pa_raw_crypto/rust_native_crypto"]
+rust_native_crypto = ["c2pa_raw_crypto/rust_native_crypto", "contentauth-pki/rust_native_crypto"]
 # Native structured-text asset handler (C2PA A.9 ASCII-armour comment block). Experimental
 # feature: exempt from the crate's usual semantic-versioning stability guarantees and may change
 # or be removed in any release. See docs/experimental-features.md.
@@ -129,7 +130,7 @@ c2pa_http = { workspace = true }
 c2pa_raw_crypto = { version = "0.3.0", default-features = false, features = ["serde"] }
 coset = "0.4.2"
 cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
-contentauth-pki = { path = "../contentauth-pki", features = ["sdk-compat"] }
+contentauth-pki = { path = "../contentauth-pki", default-features = false, features = ["sdk-compat"] }
 contentauth-sans-io-core = "0.2.0"
 der = { version = "0.8.3", features = ["alloc", "std", "oid", "derive"] }
 extfmt = "0.2.0"

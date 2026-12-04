@@ -38,7 +38,6 @@ use time::OffsetDateTime;
 /// - The tag value is invalid for DER encoding.
 /// - The content length exceeds the maximum supported by DER encoding.
 /// - The header cannot be encoded.
-#[cfg(any(test, feature = "sdk-compat"))]
 pub fn reconstruct_der_bytes(tag: u8, content: &[u8]) -> Result<Vec<u8>, der::Error> {
     // Use the der crate's Header which handles both short-form and long-form length encoding.
     let der_tag = der::Tag::from_der(&[tag])?;
@@ -106,7 +105,7 @@ impl AlgorithmIdentifier {
     }
 
     /// Decode an optional algorithm identifier, retaining only its OID.
-    #[cfg(any(test, feature = "sdk-compat"))]
+    #[cfg(test)]
     pub(crate) fn take_opt_from<S: Source>(
         cons: &mut Constructed<S>,
     ) -> Result<Option<Self>, DecodeError<S::Error>> {
@@ -502,7 +501,7 @@ impl TryFrom<OffsetDateTime> for GeneralizedTime {
 }
 
 pub(crate) mod rfc3161;
-#[cfg(any(test, feature = "sdk-compat"))]
+#[cfg(test)]
 mod rfc3281;
 mod rfc4210;
 pub(crate) mod rfc5652;

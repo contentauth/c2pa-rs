@@ -363,7 +363,7 @@ mod tests {
 
         fn timestamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>> {
             *self.1.lock().unwrap() += 1;
-            crate::crypto::time_stamp::default_rfc3161_message(message).map_err(Into::into)
+            crate::crypto::time_stamp::default_timestamp_request_body(message).map_err(Into::into)
         }
     }
 

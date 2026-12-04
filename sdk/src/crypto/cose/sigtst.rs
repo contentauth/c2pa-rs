@@ -12,21 +12,17 @@
 // each license.
 
 use async_generic::async_generic;
-use bcder::decode::Constructed;
 use coset::{
     cbor::value::Value, sig_structure_data, HeaderBuilder, Label, ProtectedHeader, SignatureContext,
 };
-use der::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
 use crate::{
     crypto::{
-        asn1::rfc3161::{TimeStampResp, TstInfo},
+        asn1::rfc3161::TstInfo,
         cose::{AsyncCoseSigner, CertificateTrustPolicy, CoseError, CoseSigner, TimeStampStorage},
-        time_stamp::{
-            verify_time_stamp, verify_time_stamp_async, TimeStampError, TimeStampResponse,
-        },
+        time_stamp::{verify_time_stamp, verify_time_stamp_async, TimeStampError},
     },
     log_item,
     status_tracker::StatusTracker,
@@ -146,7 +142,7 @@ pub(crate) fn parse_and_validate_sigtst(
 
     let mut tstinfos: Vec<TstInfo> = vec![];
 
-    // only a single value is allowed in tstTokens
+    // Only a single value is allowed in tstTokens.
     if tst_container.tst_tokens.len() > 1 {
         log_item!(
             "",
@@ -250,9 +246,8 @@ pub(crate) fn add_sigtst_header(
         let mut cts = cts?;
 
         if tss == TimeStampStorage::V2_sigTst2_CTT {
-            // In `sigTst2`, we use only the `TimeStampToken` and not `TimeStampRsp` for
-            // sigTst2
-            cts = timestamptoken_from_timestamprsp(&cts).map_err(|err| {
+            // Use only the `TimeStampToken`, not `TimeStampRsp`, in `sigTst2`.
+            cts = timestamp_token_from_response(&cts).map_err(|err| {
                 TimeStampError::DecodeError(format!(
                     "unable to parse time stamp token from timestamp response: {err:?}"
                 ))
@@ -294,47 +289,39 @@ fn make_cose_timestamp(ts_data: &[u8]) -> TstContainer {
 }
 
 /// Return DER encoded TimeStampToken used by sigTst2 from TimeStampResponse.
+#[deprecated(
+    since = "0.93.0",
+    note = "Use contentauth_pki::timestamp::verification::token_from_response instead. Scheduled for removal in 0.94.0 (mid-March)."
+)]
+#[allow(
+    dead_code,
+    reason = "Retained legacy wrapper in a crate-private module until 0.94.0."
+)]
 pub fn timestamptoken_from_timestamprsp(ts: &[u8]) -> Result<Vec<u8>> {
-    let ts_resp = TimeStampResponse(
-        Constructed::decode(ts, bcder::Mode::Der, TimeStampResp::take_from).map_err(|err| {
-            CoseError::InternalError(format!("invalid timestamp response: {err:?}"))
-        })?,
-    );
+    timestamp_token_from_response(ts)
+}
 
-    let tst = ts_resp
-        .0
-        .time_stamp_token
-        .ok_or_else(|| CoseError::InternalError("invalid timestamp token".to_string()))?;
+pub(crate) fn timestamp_token_from_response(ts: &[u8]) -> Result<Vec<u8>> {
+    contentauth_pki::timestamp::verification::token_from_response(ts).map_err(|error| {
+        use contentauth_pki::timestamp::verification::VerificationErrorKind;
 
-    let token = cms::content_info::ContentInfo {
-        content_type: der::asn1::ObjectIdentifier::new(&tst.content_type.to_string()).map_err(
-            |err| CoseError::InternalError(format!("invalid timestamp content type: {err}")),
-        )?,
-        content: der::asn1::Any::from_der(tst.content.as_ref())
-            .map_err(|err| CoseError::InternalError(format!("invalid timestamp content: {err}")))?,
-    };
+        match error {
+            VerificationErrorKind::DecodeError(message) => CoseError::InternalError(message).into(),
 
-    Ok(token.to_der().map_err(|err| {
-        CoseError::InternalError(format!("failed to encode timestamp token: {err:?}"))
-    })?)
+            other => CoseError::InternalError(other.to_string()).into(),
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
-    use openssl::hash::MessageDigest;
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
     use crate::crypto::cose::cose_signer::tests::TestSigner;
-    #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
-    use crate::crypto::{
-        cose::{signing_time_from_sign1, signing_time_from_sign1_async},
-        time_stamp::verify::message_imprint_regression::{build_token, OID_SHA256},
-    };
 
     fn timestamp_value(tokens: &[&[u8]]) -> Value {
         Value::Map(vec![(
@@ -473,12 +460,26 @@ mod tests {
             .await,
             Err(CoseError::TimeStampError(TimeStampError::DecodeError(_)))
         ));
-        assert!(timestamptoken_from_timestamprsp(&[0x30, 5, 0x30, 3, 2, 1, 0]).is_err());
+        #[expect(
+            deprecated,
+            reason = "Exercise the legacy token-extraction API until its removal."
+        )]
+        let legacy_result =
+            crate::crypto::cose::timestamptoken_from_timestamprsp(&[0x30, 5, 0x30, 3, 2, 1, 0]);
+
+        assert!(legacy_result.is_err());
     }
 
     #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
     #[c2pa_macros::c2pa_test_async]
     async fn locally_signed_timestamps_round_trip_both_versions_and_apis() {
+        use openssl::hash::MessageDigest;
+
+        use crate::crypto::{
+            cose::{signing_time_from_sign1, signing_time_from_sign1_async},
+            time_stamp::verify::message_imprint_regression::{build_token, OID_SHA256},
+        };
+
         let protected = ProtectedHeader::default();
         let policy = CertificateTrustPolicy::passthrough();
         for version in [
@@ -502,7 +503,7 @@ mod tests {
             );
             signer.timestamp = Some(crate::crypto::time_stamp::response_der(0, Some(&token)));
             assert_eq!(
-                timestamptoken_from_timestamprsp(signer.timestamp.as_ref().unwrap()).unwrap(),
+                timestamp_token_from_response(signer.timestamp.as_ref().unwrap()).unwrap(),
                 token
             );
             let sync = add_sigtst_header(
