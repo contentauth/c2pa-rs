@@ -1253,6 +1253,143 @@ fn test_verify_cloud_data_zero_size_rejected() {
     );
 }
 
+fn verify_action_ingredient_reference(
+    action_name: &str,
+    parameter: &str,
+    alter_references: impl FnOnce(&mut Vec<HashedUri>, &Claim),
+) -> StatusTracker {
+    let mut claim = Claim::new("test", Some("test"), 2);
+    let relationship = if action_name == c2pa_action::PLACED || action_name == c2pa_action::REMOVED
+    {
+        Relationship::ComponentOf
+    } else {
+        Relationship::ParentOf
+    };
+    let reference = claim
+        .add_assertion(&Ingredient::new_v3(relationship))
+        .expect("add ingredient");
+    let mut references = vec![reference];
+    alter_references(&mut references, &claim);
+    let action = if parameter == "ingredient" {
+        Action::new(action_name)
+            .set_parameter(parameter, references[0].clone())
+            .expect("set ingredient")
+    } else {
+        Action::new(action_name)
+            .set_parameter(parameter, references)
+            .expect("set ingredients")
+    };
+    let actions = if action_name == c2pa_action::OPENED {
+        Actions::new()
+    } else {
+        Actions::new().add_action(
+            Action::new(c2pa_action::CREATED).set_source_type(DigitalSourceType::AlgorithmicMedia),
+        )
+    }
+    .add_action(action);
+    claim.add_assertion(&actions).expect("add actions");
+
+    let mut log = StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+    Claim::verify_actions(
+        &claim,
+        &StoreValidationInfo::default(),
+        &mut log,
+        &Settings::default(),
+    )
+    .expect("verify actions");
+    log
+}
+
+#[test]
+fn test_verify_action_ingredient_reference_matches_claim() {
+    for parameter in ["ingredient", "ingredients"] {
+        for absolute in [false, true] {
+            for explicit_algorithm in [false, true] {
+                let log = verify_action_ingredient_reference(
+                    c2pa_action::OPENED,
+                    parameter,
+                    |references, claim| {
+                        let reference = &references[0];
+                        let url = if absolute {
+                            crate::jumbf::labels::to_absolute_uri(claim.label(), &reference.url())
+                        } else {
+                            reference.url()
+                        };
+                        let algorithm = explicit_algorithm.then(|| claim.alg().to_string());
+                        references[0] = HashedUri::new(url, algorithm, &reference.hash());
+                    },
+                );
+                assert!(!log.has_any_error(), "{log:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_verify_action_ingredient_reference_rejects_stale_hash() {
+    for action in [
+        c2pa_action::OPENED,
+        c2pa_action::PLACED,
+        c2pa_action::REMOVED,
+        c2pa_action::TRANSCODED,
+        c2pa_action::REPACKAGED,
+        c2pa_action::EDITED,
+    ] {
+        for parameter in ["ingredient", "ingredients"] {
+            for invalid_first in [false, true] {
+                let log =
+                    verify_action_ingredient_reference(action, parameter, |references, _claim| {
+                        let valid = references[0].clone();
+                        let mut hash = valid.hash();
+                        hash[0] ^= 1;
+                        references[0] = HashedUri::new(valid.url(), valid.alg(), &hash);
+                        if parameter == "ingredients" {
+                            if invalid_first {
+                                references.push(valid);
+                            } else {
+                                references.insert(0, valid);
+                            }
+                        }
+                    });
+                assert!(
+                    log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                    "{action}, {parameter}, invalid_first={invalid_first}: {log:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_verify_action_ingredient_reference_rejects_wrong_algorithm_or_manifest() {
+    for parameter in ["ingredient", "ingredients"] {
+        for wrong_manifest in [false, true] {
+            let log = verify_action_ingredient_reference(
+                c2pa_action::OPENED,
+                parameter,
+                |references, _claim| {
+                    let reference = &references[0];
+                    let url = if wrong_manifest {
+                        crate::jumbf::labels::to_absolute_uri("other-manifest", &reference.url())
+                    } else {
+                        reference.url()
+                    };
+                    let algorithm = if wrong_manifest {
+                        reference.alg()
+                    } else {
+                        Some("sha512".to_string())
+                    };
+                    references[0] = HashedUri::new(url, algorithm, &reference.hash());
+                },
+            );
+            assert!(
+                log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                "{parameter}, wrong_manifest={wrong_manifest}: {log:?}"
+            );
+        }
+    }
+}
+
 // Builds a v2 claim whose created assertions contain a valid c2pa.created
 // action followed by the given c2pa.translated action, runs verify_actions,
 // and returns the validation log for status-code checks.

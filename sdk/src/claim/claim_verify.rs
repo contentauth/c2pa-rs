@@ -361,9 +361,8 @@ impl Claim {
         )
     }
 
-    // Perform 2.x action validation check, hashed URI references are only checked
-    // to be present and to be valild references an actual manifest store object.
-    //The hashed uri's hashes are are validated as part of the Claim assertions check.
+    // Validate action ingredient references against the claim's hashed URIs,
+    // whose hashes are validated against assertion contents separately.
     pub(super) fn verify_actions(
         claim: &Claim,
         svi: &StoreValidationInfo<'_>,
@@ -581,6 +580,45 @@ impl Claim {
                         validation_log,
                         Error::ValidationRule("created or opened must be first action".into()),
                     )?;
+                }
+
+                if let Some(params) = action.parameters() {
+                    for reference in params
+                        .ingredient
+                        .iter()
+                        .chain(params.ingredients.iter().flatten())
+                    {
+                        let uri = to_absolute_uri(claim.label(), &reference.url());
+                        let claim_reference = claim.assertions().iter().find(|candidate| {
+                            to_absolute_uri(claim.label(), &candidate.url()) == uri
+                                && claim.ingredient_assertions().iter().any(|ingredient| {
+                                    to_assertion_uri(claim.label(), &ingredient.label()) == uri
+                                })
+                        });
+                        let mismatch = match claim_reference {
+                            Some(candidate)
+                                if !vec_compare(&reference.hash(), &candidate.hash())
+                                    || reference.alg().as_deref().unwrap_or(claim.alg())
+                                        != candidate.alg().as_deref().unwrap_or(claim.alg()) =>
+                            {
+                                Some("hash or algorithm mismatch")
+                            }
+                            None => Some("not referenced as an ingredient in the claim"),
+                            _ => None,
+                        };
+                        if let Some(reason) = mismatch {
+                            let msg = format!(
+                                "action[{action_index}] ('{}') ingredient '{}' does not match the claim's hashed URI: {reason}",
+                                action.action(),
+                                reference.url(),
+                            );
+                            log_item!(label.clone(), msg.clone(), "verify_actions")
+                                .validation_status(
+                                    validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH,
+                                )
+                                .failure_no_throw(validation_log, Error::ValidationRule(msg));
+                        }
+                    }
                 }
 
                 // 2.b rules

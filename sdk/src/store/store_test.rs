@@ -2499,7 +2499,6 @@ fn add_ingredient_assertion_to_claim(
     claim: &mut Claim,
     action: &str,
     relationship: Relationship,
-    instance: Option<usize>,
 ) -> Result<()> {
     use crate::{hashed_uri::HashedUri, jumbf::labels::to_signature_uri, ValidationResults};
 
@@ -2530,14 +2529,15 @@ fn add_ingredient_assertion_to_claim(
 
     claim.add_assertion(&ingredient).unwrap();
 
-    // create mandatory opened action (optional for update manifest)
-    let ingredient = claim.ingredient_assertions()[0];
-    let mut ingredient_uri = to_assertion_uri(claim.label(), &ingredient.label());
-    if let Some(instance) = instance {
-        ingredient_uri.push_str(&format!("__{instance}"));
-    }
+    // create mandatory opened action (optional for update manifest), referencing the
+    // ingredient assertion just added with that assertion's own label and hash
+    let ingredient = claim
+        .ingredient_assertions()
+        .last()
+        .copied()
+        .expect("ingredient assertion was just added");
     let ingredient_hashed_uri = HashedUri::new(
-        ingredient_uri,
+        to_assertion_uri(claim.label(), &ingredient.label()),
         Some(claim.alg().to_owned()),
         ingredient.hash(),
     );
@@ -2886,7 +2886,6 @@ fn test_ingredient_conflict_with_current_manifest() {
         &mut new_claim,
         "c2pa.opened",
         Relationship::ParentOf,
-        None,
     )
     .unwrap();
 
@@ -2912,7 +2911,6 @@ fn test_ingredient_conflict_with_current_manifest() {
         &mut new_claim,
         "c2pa.placed",
         Relationship::ComponentOf,
-        Some(1),
     )
     .unwrap();
 

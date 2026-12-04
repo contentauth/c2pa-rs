@@ -13732,4 +13732,266 @@ mod tests {
         assert!(!has(results.success(), SIGNING_CREDENTIAL_TRUSTED));
         assert!(!has(results.success(), CLAIM_SIGNATURE_VALIDATED));
     }
+
+    // Paste into `mod tests` in sdk/src/builder.rs, next to the PR's
+    // `test_action_ingredient_references_check_hashes`.
+    //
+    // Not compiled or run: written from reading builder.rs, reader.rs and crjson.rs on `main`.
+    //
+    // `crjson_action_ref_hash_check` works on the crJSON `Value` only (public API:
+    // `Reader::to_crjson_value`), independent of the validator, so it detects stale hashes on
+    // `main` as well as on the PR branch. It has no crate-internal dependencies and can move to an
+    // integration test (sdk/tests/) unchanged.
+    //
+    // crJSON shape relied on (from crjson.rs):
+    //   manifests[].label
+    //   manifests[]."claim.v2".{created_assertions,gathered_assertions}[] = {url, hash: "b64'..'"}
+    //   manifests[]."claim".assertions[]                                    (v1 claims)
+    //   manifests[].assertions{ "<label>[__N]": <value> }
+    //   action assertion value: { actions: [ { parameters: { ingredient | ingredients[] } } ] }
+    //   with each reference = {url, hash: "b64'..'"}
+    //
+    // To answer "do new-style archives leave stale action hashes?":
+    //   - `ingredient_archive` fails  -> write/add_ingredient_from_archive path is affected
+    //   - `builder_archive` fails     -> to_archive/with_archive path is affected
+    //   - `reader_into_builder` fails only with the reader.rs hunk reverted
+    //                                 -> that hunk is what keeps this path correct
+
+    // Returns (references checked, problems). A problem is an action reference into this manifest
+    // whose hash differs from the claim's hash for that assertion, or that has no claim entry.
+    fn crjson_action_ref_hash_check(doc: &serde_json::Value) -> (usize, Vec<String>) {
+        use std::collections::HashMap;
+
+        use serde_json::Value;
+
+        // Assertion label (with any __N suffix) named by a hashed-URI url, or None when the url
+        // points into a different manifest. Handles `self#jumbf=c2pa.assertions/<label>` and the
+        // absolute `self#jumbf=/c2pa/<manifest>/c2pa.assertions/<label>` forms.
+        fn local_label<'a>(url: &'a str, manifest: &str) -> Option<&'a str> {
+            let (head, label) = url.rsplit_once("c2pa.assertions/")?;
+            if let Some((_, rest)) = head.split_once("/c2pa/") {
+                if rest.trim_end_matches('/') != manifest {
+                    return None;
+                }
+            }
+            Some(label)
+        }
+
+        let mut checked = 0;
+        let mut problems = Vec::new();
+
+        for m in doc["manifests"].as_array().into_iter().flatten() {
+            let manifest = m["label"].as_str().unwrap_or_default();
+
+            // label -> hash from the claim's own assertion references.
+            let claim = m.get("claim.v2").or_else(|| m.get("claim"));
+            let mut claim_hashes: HashMap<&str, &str> = HashMap::new();
+            for list in ["created_assertions", "gathered_assertions", "assertions"] {
+                for r in claim
+                    .and_then(|c| c.get(list))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let (Some(url), Some(hash)) = (r["url"].as_str(), r["hash"].as_str()) {
+                        if let Some(label) = local_label(url, manifest) {
+                            claim_hashes.insert(label, hash);
+                        }
+                    }
+                }
+            }
+
+            for (key, value) in m["assertions"].as_object().into_iter().flatten() {
+                if !key.starts_with("c2pa.actions") {
+                    continue;
+                }
+                for action in value["actions"].as_array().into_iter().flatten() {
+                    let params = &action["parameters"];
+                    let refs = params
+                        .get("ingredient")
+                        .into_iter()
+                        .chain(params["ingredients"].as_array().into_iter().flatten());
+                    for r in refs {
+                        let (Some(url), Some(hash)) = (r["url"].as_str(), r["hash"].as_str())
+                        else {
+                            continue;
+                        };
+                        let Some(label) = local_label(url, manifest) else {
+                            continue; // another manifest's assertion
+                        };
+                        checked += 1;
+                        let name = action["action"].as_str().unwrap_or("?");
+                        match claim_hashes.get(label) {
+                            Some(claim_hash) if *claim_hash == hash => {}
+                            Some(claim_hash) => problems.push(format!(
+                                "{manifest}: {key} {name} -> {label}: action has {hash}, claim has {claim_hash}"
+                            )),
+                            None => problems.push(format!(
+                                "{manifest}: {key} {name} -> {label}: no claim entry"
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+        (checked, problems)
+    }
+
+    fn assert_action_ref_hashes_match(context: &Arc<Context>, signed: &[u8]) {
+        let reader = Reader::from_shared_context(context)
+            .with_stream("image/jpeg", Cursor::new(signed.to_vec()))
+            .unwrap();
+        let (checked, problems) = crjson_action_ref_hash_check(&reader.to_crjson_value().unwrap());
+        assert!(checked > 0, "no action ingredient references were checked");
+        assert!(
+            problems.is_empty(),
+            "stale action references:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    fn archive_context() -> Result<Arc<Context>> {
+        let settings = Settings::new().with_value("builder.generate_c2pa_archive", true)?;
+        Ok(Context::new().with_settings(settings)?.into_shared())
+    }
+
+    fn opened_by_id(id: &str) -> Action {
+        Action::new(c2pa_action::OPENED)
+            .set_parameter("ingredientIds", vec![id])
+            .unwrap()
+    }
+
+    // Sign, then compare hashes via crJSON. On the PR branch sign() itself also fails on a mismatch.
+    fn sign_and_check(context: &Arc<Context>, mut builder: Builder) -> Result<Vec<u8>> {
+        let signer = test_signer(SigningAlg::Ps256);
+        let mut dest = Cursor::new(Vec::new());
+        builder
+            .sign(
+                signer.as_ref(),
+                "image/jpeg",
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut dest,
+            )
+            .unwrap();
+        let signed = dest.into_inner();
+        assert_action_ref_hashes_match(context, &signed);
+        Ok(signed)
+    }
+
+    fn parent_ingredient_json() -> String {
+        json!({ "title": "ingredient", "relationship": "parentOf", "label": "i" }).to_string()
+    }
+
+    // Self-test of the checker on hand-written crJSON, so a passing run below is meaningful.
+    #[test]
+    fn test_crjson_action_ref_hash_check_detects_mismatch() {
+        let doc = |action_hash: &str| {
+            json!({ "manifests": [{
+                "label": "urn:c2pa:test",
+                "claim.v2": { "created_assertions": [
+                    { "url": "self#jumbf=c2pa.assertions/c2pa.ingredient.v3", "hash": "b64'AAAA'" }
+                ]},
+                "assertions": {
+                    "c2pa.actions.v2": { "actions": [{
+                        "action": "c2pa.opened",
+                        "parameters": { "ingredients": [
+                            { "url": "self#jumbf=c2pa.assertions/c2pa.ingredient.v3",
+                              "hash": action_hash }
+                        ]}
+                    }]}
+                }
+            }]})
+        };
+        let (checked, problems) = crjson_action_ref_hash_check(&doc("b64'AAAA'"));
+        assert_eq!((checked, problems.len()), (1, 0));
+        let (checked, problems) = crjson_action_ref_hash_check(&doc("b64'BBBB'"));
+        assert_eq!((checked, problems.len()), (1, 1));
+    }
+
+    // 1. Ingredient archive: write_ingredient_archive -> add_ingredient_from_archive -> sign with
+    //    an `opened` action that names the restored ingredient by id. Expected to pass (control).
+    #[test]
+    fn test_action_hashes_after_ingredient_archive_roundtrip() -> Result<()> {
+        let context = archive_context()?;
+
+        let mut producer = Builder::from_shared_context(&context);
+        producer.add_ingredient_from_stream(
+            parent_ingredient_json(),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE),
+        )?;
+        let mut archive = Cursor::new(Vec::new());
+        producer.write_ingredient_archive("i", &mut archive)?;
+
+        let mut builder = Builder::from_shared_context(&context);
+        builder.add_ingredient_from_archive(&mut Cursor::new(archive.into_inner()))?;
+        builder.add_action(opened_by_id("i"))?;
+
+        sign_and_check(&context, builder)?;
+        Ok(())
+    }
+
+    // 2. Full builder archive: the action is authored before archiving, so the archived claim
+    //    already holds a hashed-URI reference, which must survive the restore.
+    #[test]
+    fn test_action_hashes_after_builder_archive_roundtrip() -> Result<()> {
+        let context = archive_context()?;
+
+        let mut builder = Builder::from_shared_context(&context);
+        builder
+            .add_ingredient_from_stream(
+                parent_ingredient_json(),
+                "image/jpeg",
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+            )
+            .unwrap();
+        builder.add_action(opened_by_id("i"))?;
+
+        let mut archive = Cursor::new(Vec::new());
+        builder.to_archive(&mut archive).unwrap();
+        archive.rewind()?;
+
+        let restored = Builder::from_shared_context(&context)
+            .with_archive(archive)
+            .unwrap();
+        sign_and_check(&context, restored).unwrap();
+        Ok(())
+    }
+
+    // 3. Signed asset -> Reader -> into_builder -> sign again. This is the path the PR's
+    //    reader.rs hunk rewrites. Run once as is and once with that hunk reverted.
+    #[test]
+    fn test_action_hashes_after_reader_into_builder() -> Result<()> {
+        let context = archive_context()?;
+
+        let mut builder = Builder::from_shared_context(&context);
+        builder.add_ingredient_from_stream(
+            parent_ingredient_json(),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+        )?;
+        builder.add_action(opened_by_id("i"))?;
+        let first = sign_and_check(&context, builder)?;
+
+        let rebuilt = Reader::from_shared_context(&context)
+            .with_stream("image/jpeg", Cursor::new(first))?
+            .into_builder()?;
+        sign_and_check(&context, rebuilt)?;
+        Ok(())
+    }
+
+    // 4. Existing file, e.g. the Lightroom export. Drop it under sdk/tests/fixtures/ and adjust the
+    //    name. Expected to FAIL today if the reported defect is present in the file.
+    // #[test]
+    // fn test_action_hashes_in_lightroom_export() -> Result<()> {
+    //     let context = Context::new().into_shared();
+    //     let reader = Reader::from_shared_context(&context).with_stream(
+    //         "image/jpeg",
+    //         &mut Cursor::new(include_bytes!("../tests/fixtures/lightroom_export.jpg").as_slice()),
+    //     )?;
+    //     let (checked, problems) = crjson_action_ref_hash_check(&reader.to_crjson_value()?);
+    //     assert!(checked > 0);
+    //     assert!(problems.is_empty(), "{}", problems.join("\n"));
+    //     Ok(())
+    // }
 }
