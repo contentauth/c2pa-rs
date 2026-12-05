@@ -388,7 +388,8 @@ Here's the `Settings` JSON with all default values:
     "remote_manifest_fetch": true,
     "max_manifest_response_size": 10485760,
     "skip_ingredient_conflict_resolution": false,
-    "strict_v1_validation": false
+    "strict_v1_validation": false,
+    "lenient_legacy_validation": true
   },
   "soft_binding": {
       "soft_binding_algorithms": [

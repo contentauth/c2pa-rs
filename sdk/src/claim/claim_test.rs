@@ -1258,7 +1258,24 @@ fn verify_action_ingredient_reference(
     parameter: &str,
     alter_references: impl FnOnce(&mut Vec<HashedUri>, &Claim),
 ) -> StatusTracker {
+    verify_action_ingredient_reference_with(action_name, parameter, false, None, alter_references)
+}
+
+// `lenient` is `verify.lenient_legacy_validation`; `spec_version` is the version the claim
+// declares, if any.
+fn verify_action_ingredient_reference_with(
+    action_name: &str,
+    parameter: &str,
+    lenient: bool,
+    spec_version: Option<&str>,
+    alter_references: impl FnOnce(&mut Vec<HashedUri>, &Claim),
+) -> StatusTracker {
     let mut claim = Claim::new("test", Some("test"), 2);
+    if let Some(version) = spec_version {
+        let mut info = ClaimGeneratorInfo::new("test app");
+        info.set_spec_version(version);
+        claim.add_claim_generator_info(info);
+    }
     let relationship = if action_name == c2pa_action::PLACED || action_name == c2pa_action::REMOVED
     {
         Relationship::ComponentOf
@@ -1289,14 +1306,11 @@ fn verify_action_ingredient_reference(
     .add_action(action);
     claim.add_assertion(&actions).expect("add actions");
 
+    let mut settings = Settings::default();
+    settings.verify.lenient_legacy_validation = lenient;
     let mut log = StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
-    Claim::verify_actions(
-        &claim,
-        &StoreValidationInfo::default(),
-        &mut log,
-        &Settings::default(),
-    )
-    .expect("verify actions");
+    Claim::verify_actions(&claim, &StoreValidationInfo::default(), &mut log, &settings)
+        .expect("verify actions");
     log
 }
 
@@ -1357,6 +1371,49 @@ fn test_verify_action_ingredient_reference_rejects_stale_hash() {
                 );
             }
         }
+    }
+}
+
+// A stale reference is only softened for a legacy manifest while leniency is enabled.
+#[test]
+fn test_verify_action_ingredient_reference_lenient_for_legacy_spec() {
+    let stale = |references: &mut Vec<HashedUri>, _claim: &Claim| {
+        let valid = references[0].clone();
+        let mut hash = valid.hash();
+        hash[0] ^= 1;
+        references[0] = HashedUri::new(valid.url(), valid.alg(), &hash);
+    };
+
+    // (declared spec version, lenient, expect a failure rather than informational)
+    for (spec_version, lenient, fails) in [
+        (None, true, false),
+        (Some("2.2"), true, false),
+        (Some("2.3"), true, false),
+        (Some("2.5"), true, false),
+        (Some("next"), true, false),
+        (Some("2.4"), true, true),
+        (Some("2.4.0"), true, true),
+        (None, false, true),
+        (Some("2.2"), false, true),
+        (Some("2.5"), false, true),
+        (Some("2.4.0"), false, true),
+    ] {
+        let log = verify_action_ingredient_reference_with(
+            c2pa_action::OPENED,
+            "ingredients",
+            lenient,
+            spec_version,
+            stale,
+        );
+        assert!(
+            log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            "{spec_version:?}, lenient={lenient}: mismatch must still be reported: {log:?}"
+        );
+        assert_eq!(
+            log.has_any_error(),
+            fails,
+            "{spec_version:?}, lenient={lenient}: {log:?}"
+        );
     }
 }
 

@@ -13897,8 +13897,12 @@ mod tests {
         );
     }
 
+    // Strict, so a stale action reference fails `sign()`. The Builder declares no spec version,
+    // which would otherwise count as legacy and be softened.
     fn archive_context() -> Result<Arc<Context>> {
-        let settings = Settings::new().with_value("builder.generate_c2pa_archive", true)?;
+        let settings = Settings::new()
+            .with_value("builder.generate_c2pa_archive", true)?
+            .with_value("verify.lenient_legacy_validation", false)?;
         Ok(Context::new().with_settings(settings)?.into_shared())
     }
 

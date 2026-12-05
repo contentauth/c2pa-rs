@@ -41,6 +41,7 @@ use crate::{
     read_seek::ReadSeek,
     resource_store::UriOrResource,
     settings::Settings,
+    spec_versions::C2PA_VALIDATOR_VERSION,
     status_tracker::StatusTracker,
     store::StoreValidationInfo,
     utils::hash_utils::{vec_compare, HashRange},
@@ -158,6 +159,28 @@ impl Claim {
             .failure(validation_log, Error::ClaimMissingSignatureBox)?;
         }
         Ok(())
+    }
+
+    /// Whether the claim was signed against a spec version other than the one this SDK
+    /// validates against ([`C2PA_VALIDATOR_VERSION`]), or declares none.
+    ///
+    /// Each spec version brings its own validation rules, and the rules enforced here are those
+    /// of the validator version, so a claim is held to them in full only when it declares that
+    /// version (compared by major and minor). A claim that declares no version, or one that
+    /// cannot be parsed, is legacy. The declared version is read as in
+    /// [`Self::requires_absolute_signature_uri`].
+    fn is_legacy_spec(claim: &Claim) -> bool {
+        fn major_minor(version: &str) -> Option<(u64, u64)> {
+            let mut parts = version.split('.').map(|p| p.trim().parse::<u64>());
+            let major = parts.next()?.ok()?;
+            let minor = parts.next().map_or(Some(0), Result::ok)?;
+            Some((major, minor))
+        }
+
+        match claim.spec_version().or(claim.spec_version.as_ref()) {
+            Some(declared) => major_minor(declared) != major_minor(C2PA_VALIDATOR_VERSION),
+            None => true,
+        }
     }
 
     /// Whether the claim declares Spec 2.3 or later, which requires an absolute `signature` URI.
@@ -613,11 +636,17 @@ impl Claim {
                                 action.action(),
                                 reference.url(),
                             );
-                            log_item!(label.clone(), msg.clone(), "verify_actions")
+                            let item = log_item!(label.clone(), msg.clone(), "verify_actions")
                                 .validation_status(
                                     validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH,
-                                )
-                                .failure_no_throw(validation_log, Error::ValidationRule(msg));
+                                );
+                            if settings.verify.lenient_legacy_validation
+                                && Self::is_legacy_spec(claim)
+                            {
+                                item.informational(validation_log);
+                            } else {
+                                item.failure_no_throw(validation_log, Error::ValidationRule(msg));
+                            }
                         }
                     }
                 }
