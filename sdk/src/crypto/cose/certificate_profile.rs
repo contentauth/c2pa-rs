@@ -248,15 +248,21 @@ pub fn check_certificate_profile(
         }
     } else {
         // No valid time stamp was associated with this signature: Ensure that the
-        // timestamp is valid now.
-        let Ok(now) = SystemTime::now().duration_since(web_time::UNIX_EPOCH) else {
-            return Err(CertificateProfileError::InternalError(
-                "system time invalid".to_string(),
-            ));
+        // certificate is valid at the time of validation (now, unless configured).
+        let now = match ctp.validation_time() {
+            Some(t) => t,
+            None => {
+                let Ok(now) = SystemTime::now().duration_since(web_time::UNIX_EPOCH) else {
+                    return Err(CertificateProfileError::InternalError(
+                        "system time invalid".to_string(),
+                    ));
+                };
+                now.as_secs() as i64
+            }
         };
 
         if !signcert.validity().is_valid_at(
-            x509_parser::time::ASN1Time::from_timestamp(now.as_secs() as i64)
+            x509_parser::time::ASN1Time::from_timestamp(now)
                 .map_err(|_| CertificateProfileError::InvalidCertificate)?,
         ) {
             log_item!("", "certificate expired", "check_certificate_profile")

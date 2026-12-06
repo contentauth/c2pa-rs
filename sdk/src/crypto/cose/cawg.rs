@@ -28,7 +28,6 @@ use super::{
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
-        internal,
         time_stamp::{verify_time_stamp, TimeStampError},
     },
     log_item,
@@ -329,7 +328,7 @@ impl Verifier<'_> {
 
             let acceptable = interim_certificate_is_acceptable(
                 &certificates[0],
-                internal::time::utc_now(),
+                policy.validation_now(),
                 timestamp,
                 &effective_policy,
             );
