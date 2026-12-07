@@ -1,10 +1,11 @@
 name: Publish c2pa-library binaries
 
-# Triggered by `c2pa-v*` tags, which come from two places (see
-# docs/release-process.md):
-#   * release-plz, on a release-line branch -> a real tag like `c2pa-v0.90.0`.
-#   * release-rc.yml, when a release-candidate build is cut -> a prerelease tag
-#     like `c2pa-v0.90.0-rc.1`.
+# Triggered by two tag namespaces (see docs/release-process.md):
+#   * `c2pa-v*` -> a real release tag from release-plz on a release-line branch,
+#     e.g. `c2pa-v0.90.0`.
+#   * `c2pa-rc-v*` -> a release-candidate build tag from release-rc.yml, e.g.
+#     `c2pa-rc-v0.90.0-rc.1`. RC builds are kept out of the `c2pa-v*` namespace
+#     so release-plz never mistakes them for a publish.
 # Either way the binaries are built here; the GitHub release is always marked as
 # a prerelease (pre-1.0). Nothing here publishes to crates.io. Git tags are
 # repo-global, so no branch filter is needed.
@@ -12,7 +13,8 @@ name: Publish c2pa-library binaries
 on:
   push:
     tags:
-      - "c2pa-v*" # Trigger on version tags (e.g., c2pa-v0.90.0)
+      - "c2pa-v*" # Real releases from release-plz (e.g. c2pa-v0.90.0).
+      - "c2pa-rc-v*" # RC builds from release-rc.yml (e.g. c2pa-rc-v0.90.0-rc.1).
   workflow_dispatch:
 
 jobs:
@@ -60,12 +62,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master@2026-06-30
-        with:
-          toolchain: stable
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Use a separate target directory for Android cross builds to prevent
       # host-compiled build scripts from being reused inside the cross Docker
@@ -77,6 +74,9 @@ jobs:
           echo "CARGO_TARGET_DIR=${{ github.workspace }}/target-${{ matrix.target }}" >> $GITHUB_ENV
           echo "TARGET_DIR=${{ github.workspace }}/target-${{ matrix.target }}" >> $GITHUB_ENV
 
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+
       - name: Set up Emscripten
         if: matrix.target == 'wasm32-unknown-emscripten'
         run: |
@@ -87,19 +87,15 @@ jobs:
           source ./emsdk_env.sh
           echo "PATH=$PATH" >> $GITHUB_ENV
           emcc --version
-          rustup install nightly
-          rustup component add rust-src --toolchain nightly
-          rustup target add --toolchain nightly wasm32-unknown-emscripten
+          # Keep in sync with EMSCRIPTEN_TOOLCHAIN in c2pa_c_ffi/Makefile.
+          rustup toolchain install nightly-2026-10-30 --profile minimal --component rust-src --target wasm32-unknown-emscripten
 
       - name: Cache emsdk
         if: matrix.target == 'wasm32-unknown-emscripten'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/emsdk
           key: emsdk-${{ runner.os }}-latest
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
 
       - name: Build Windows release
         if: matrix.os == 'windows-latest'
@@ -128,14 +124,18 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-artifacts-${{ matrix.os }}-${{ matrix.target }}
-          path: target-${{ matrix.target }}/artifacts/
+          path: target-${{ matrix.target }}/artifacts/c2pa-v*-${{ matrix.target }}.zip
+          if-no-files-found: error
 
+      # Universal macOS builds also package both thin architectures. Upload only
+      # this job's target so parallel downloads never overwrite the same ZIP.
       - name: Upload build artifacts (Non-Android)
         if: "!contains(matrix.target, 'android')"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-artifacts-${{ matrix.os }}-${{ matrix.target }}
-          path: target/artifacts/
+          path: target/artifacts/c2pa-v*-${{ matrix.target }}.zip
+          if-no-files-found: error
 
   release:
     needs: build
@@ -152,6 +152,13 @@ jobs:
       - name: List downloaded artifacts
         run: ls -lh dist
 
+      - name: Validate release archives
+        run: |
+          set -euo pipefail
+          for archive in dist/*.zip; do
+            unzip -t "$archive"
+          done
+
       - name: Resolve release tag
         id: extract_tag
         run: |
@@ -167,9 +174,9 @@ jobs:
           # the version from a filename.
           TAG_NAME="${{ github.ref_name }}"
           case "$TAG_NAME" in
-            c2pa-v*) ;;
+            c2pa-v* | c2pa-rc-v*) ;;
             *)
-              echo "::error::Expected a c2pa-v* tag ref, got '$TAG_NAME'. Run this workflow on a c2pa-v* tag."
+              echo "::error::Expected a c2pa-v* or c2pa-rc-v* tag ref, got '$TAG_NAME'."
               exit 1
               ;;
           esac
@@ -178,17 +185,24 @@ jobs:
 
       # Generate the release notes ourselves, scoped to the previous tag of THIS
       # crate. Tags are repo-global and interleaved across crates (c2pa-v*,
-      # c2patool-v*, c2pa-c-ffi-v*), and GitHub's automatic "previous tag" is the
-      # chronologically previous tag regardless of crate -- which produced
-      # nonsense ranges like `c2patool-v0.26.72...c2pa-v0.90.0`. Picking the
-      # previous same-crate tag keeps the changelog within this crate's history.
+      # c2pa-c-ffi-v*), and GitHub's automatic "previous tag" is the
+      # chronologically previous tag regardless of crate -- which would produce
+      # nonsense ranges. Picking the previous same-crate tag keeps the
+      # changelog within this crate's history.
       - name: Generate release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="${{ steps.extract_tag.outputs.tag_name }}"
-          PREFIX="c2pa-v"
+
+          # RC build tags live in their own `c2pa-rc-v*` namespace, so baseline
+          # the notes on the previous tag of the SAME kind: an RC build against
+          # the prior RC build, a real release against the prior real release.
+          case "$TAG" in
+            c2pa-rc-v*) PREFIX="c2pa-rc-v" ;;
+            *) PREFIX="c2pa-v" ;;
+          esac
           repo="${{ github.repository }}"
           # All tags for this crate, plus the current one, sorted ascending.
           matching=$(gh api --paginate "repos/$repo/git/matching-refs/tags/$PREFIX" \
@@ -210,7 +224,7 @@ jobs:
 
       - name: Create Release
         id: create_release
-        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
+        uses: softprops/action-gh-release@e598afbe1493e6b1bafb1f389cabb956eab91231 # v3.0.3
         with:
           tag_name: ${{ steps.extract_tag.outputs.tag_name }}
           # Attach the release to the commit the triggering tag points at, never
@@ -220,6 +234,10 @@ jobs:
           files: dist/*
           draft: false
           prerelease: true
+          # Upload assets one at a time instead of all at once: firing ~16
+          # concurrent uploads has intermittently tripped a transient
+          # "Error creating asset temp dir" failure on GitHub's backend.
+          preserve_order: true
 
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

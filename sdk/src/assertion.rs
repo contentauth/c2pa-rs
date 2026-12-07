@@ -21,6 +21,7 @@ use thiserror::Error;
 use crate::{
     assertions::labels,
     error::{Error, Result},
+    utils::json_b64::cbor_to_json_b64,
 };
 
 /// Check to see if this a label whose string can vary, if so return the root of the label and version if available
@@ -205,14 +206,9 @@ impl fmt::Debug for AssertionData {
                 write!(f, "uuid: {uuid}, <omitted>")
             }
             Self::Cbor(s) => {
-                let buf: Vec<u8> = Vec::new();
-                let mut from = c2pa_cbor::Deserializer::from_slice(s);
-                let mut to = serde_json::Serializer::pretty(buf);
-
-                serde_transcode::transcode(&mut from, &mut to).map_err(|_err| fmt::Error)?;
-                let buf2 = to.into_inner();
-
-                let decoded: Value = serde_json::from_slice(&buf2).map_err(|_err| fmt::Error)?;
+                let value: c2pa_cbor::Value =
+                    c2pa_cbor::from_slice(s).map_err(|_err| fmt::Error)?;
+                let decoded = cbor_to_json_b64(value);
 
                 write!(f, "{:?}", decoded.to_string())
             }
@@ -340,16 +336,9 @@ impl Assertion {
                 .map_err(|e| AssertionDecodeError::from_assertion_and_json_err(self, e)),
 
             AssertionData::Cbor(x) => {
-                let buf: Vec<u8> = Vec::new();
-                let mut from = c2pa_cbor::Deserializer::from_slice(x);
-                let mut to = serde_json::Serializer::new(buf);
-
-                serde_transcode::transcode(&mut from, &mut to)
-                    .map_err(|e| AssertionDecodeError::from_assertion_and_json_err(self, e))?;
-
-                let buf2 = to.into_inner();
-                serde_json::from_slice(&buf2)
-                    .map_err(|e| AssertionDecodeError::from_assertion_and_json_err(self, e))
+                let value: c2pa_cbor::Value = c2pa_cbor::from_slice(x)
+                    .map_err(|e| AssertionDecodeError::from_assertion_and_cbor_err(self, e))?;
+                Ok(cbor_to_json_b64(value))
             }
 
             AssertionData::Binary(x) => {
@@ -657,7 +646,10 @@ pub mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::assertions::{Action, Actions};
+    use crate::{
+        assertions::{Action, Actions},
+        crypto::base64::encode_b64_wrapped,
+    };
 
     #[test]
     fn test_version_label() {
@@ -711,5 +703,37 @@ pub mod tests {
         let action_restored_obj = action_restored.as_json_object().unwrap();
 
         assert_eq!(action_obj, action_restored_obj);
+    }
+
+    #[test]
+    fn test_cbor_bytes_vs_int_array_json_b64_encoding() {
+        #[derive(Serialize)]
+        struct BytesAndArray {
+            raw_bytes: ByteBuf,
+            int_array: Vec<u8>,
+        }
+
+        let value = BytesAndArray {
+            raw_bytes: ByteBuf::from(vec![1, 2, 3, 4]),
+            int_array: vec![5, 6, 7, 8],
+        };
+
+        let data = AssertionData::Cbor(c2pa_cbor::to_vec(&value).unwrap());
+        let assertion = Assertion::new("test.bytes_and_array", None, data);
+
+        let json = assertion.as_json_object().unwrap();
+
+        // A genuine CBOR byte string (major type 2) uses a json_b64 byte marker.
+        assert_eq!(
+            json.get("raw_bytes").unwrap().as_str().unwrap(),
+            encode_b64_wrapped(&[1, 2, 3, 4])
+        );
+
+        // A CBOR array of integers (major type 4) is preserved as a JSON number
+        // array, and must never be confused with a byte string.
+        assert_eq!(
+            json.get("int_array").unwrap(),
+            &serde_json::json!([5, 6, 7, 8])
+        );
     }
 }

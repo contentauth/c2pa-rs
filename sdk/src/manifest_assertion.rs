@@ -5,8 +5,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize}; //,  Deserializer, Se
 use serde_json::Value;
 
 use crate::{
-    assertion::{AssertionBase, AssertionDecodeError},
+    assertion::{AssertionBase, AssertionData, AssertionDecodeError},
     assertions::labels,
+    crypto::base64::decode_b64_wrapped,
     error::{Error, Result},
 };
 
@@ -68,11 +69,11 @@ impl ManifestAssertion {
     }
 
     /// An assertion label in reverse domain format with appended instance number
-    /// The instance number follows two underscores and is only added when the instance is > 1
+    /// The instance number follows two underscores and is only added when the instance is > 0
     /// This is a c2pa spec internal standard format
     pub fn label_with_instance(&self) -> String {
         match self.instance {
-            Some(i) if i > 1 => format!("{}__{}", self.label, i),
+            Some(i) if i > 0 => format!("{}__{}", self.label, i),
             _ => self.label.to_owned(),
         }
     }
@@ -139,6 +140,9 @@ impl ManifestAssertion {
 
     /// Creates a ManifestAssertion from an AssertionBase object
     ///
+    /// CBOR byte strings use the json_b64 `b64'<base64>'` representation,
+    /// preserving their distinction from numeric arrays.
+    ///
     /// # Example: Creating a custom assertion an Action assertion
     ///
     /// ```
@@ -154,10 +158,13 @@ impl ManifestAssertion {
     /// # }
     /// ```
     pub fn from_assertion<T: Serialize + AssertionBase>(data: &T) -> Result<Self> {
-        Ok(Self::new(
-            data.label().to_owned(),
-            serde_json::to_value(data).map_err(|err| Error::AssertionEncoding(err.to_string()))?,
-        ))
+        let assertion = data.to_assertion()?;
+        let value = match assertion.decode_data() {
+            AssertionData::Cbor(_) => assertion.as_json_object()?,
+            _ => serde_json::to_value(data)
+                .map_err(|err| Error::AssertionEncoding(err.to_string()))?,
+        };
+        Ok(Self::new(data.label().to_owned(), value))
     }
 
     /// Creates an Assertion object from a ManifestAssertion
@@ -181,7 +188,8 @@ impl ManifestAssertion {
     /// # }
     /// ```
     pub fn to_assertion<T: DeserializeOwned>(&self) -> Result<T> {
-        serde_json::from_value(self.value()?.to_owned()).map_err(|e| {
+        let value = resolve_b64_wrapped_bytes(self.value()?.to_owned());
+        serde_json::from_value(value).map_err(|e| {
             Error::AssertionDecoding(AssertionDecodeError::from_json_err(
                 self.label.to_owned(),
                 None,
@@ -192,13 +200,38 @@ impl ManifestAssertion {
     }
 }
 
+/// Reverses the json_b64 `b64'<base64>'` byte-string wrapper (as produced for CBOR
+/// byte strings when building this assertion's JSON value) back into a JSON
+/// number array, so typed structs with `Vec<u8>`/`serde_bytes` fields (e.g. the
+/// internal `IdentityAssertion`'s `signature`/`pad1`/`pad2`) still deserialize
+/// correctly.
+fn resolve_b64_wrapped_bytes(value: Value) -> Value {
+    match value {
+        Value::String(s) => match decode_b64_wrapped(&s) {
+            Some(bytes) => {
+                Value::Array(bytes.into_iter().map(|b| Value::Number(b.into())).collect())
+            }
+            None => Value::String(s),
+        },
+        Value::Array(arr) => Value::Array(arr.into_iter().map(resolve_b64_wrapped_bytes).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, resolve_b64_wrapped_bytes(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::expect_used)]
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::assertions::{c2pa_action, Action, Actions};
+    use crate::assertions::{
+        c2pa_action, Action, Actions, AssertionMetadata, EmbeddedData, Metadata,
+    };
 
     #[test]
     fn test_manifest_assertion() {
@@ -220,5 +253,74 @@ pub(crate) mod tests {
         let actions = Actions::new().add_action(Action::new(c2pa_action::EDITED));
         let ma2 = ManifestAssertion::from_assertion(&actions).expect("from_assertion");
         let _actions2: Actions = ma2.to_assertion().expect("to_assertion");
+    }
+
+    #[test]
+    fn from_cbor_assertion_preserves_bytes_and_arrays() {
+        let metadata: AssertionMetadata = serde_json::from_value(serde_json::json!({
+            "reference": {
+                "url": "https://example.test/assertion",
+                "alg": "sha256",
+                "hash": [96, 128]
+            },
+            "values": [96, 384]
+        }))
+        .unwrap();
+        let assertion = ManifestAssertion::from_assertion(&metadata).unwrap();
+        let value = assertion.value().unwrap();
+        assert_eq!(value["reference"]["hash"], "b64'YIA='");
+        assert_eq!(value["values"], serde_json::json!([96, 384]));
+        let decoded: AssertionMetadata = assertion.to_assertion().unwrap();
+        assert_eq!(decoded, metadata);
+    }
+
+    #[test]
+    fn from_json_assertion_preserves_serialization() {
+        let metadata = Metadata::new(
+            "org.example.metadata",
+            r#"{
+                "@context": {"ex": "https://example.test/"},
+                "ex:values": [96, 384],
+                "ex:large": 18446744073709551615
+            }"#,
+        )
+        .unwrap();
+        let assertion = ManifestAssertion::from_assertion(&metadata).unwrap();
+        assert_eq!(
+            assertion.value().unwrap(),
+            &serde_json::to_value(&metadata).unwrap()
+        );
+    }
+
+    #[test]
+    fn from_binary_assertion_preserves_serialization() {
+        let data = EmbeddedData::new(
+            "org.example.binary",
+            "application/octet-stream",
+            vec![96, 128],
+        );
+        let assertion = ManifestAssertion::from_assertion(&data).unwrap();
+        assert_eq!(
+            assertion.value().unwrap(),
+            &serde_json::to_value(&data).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_label_with_instance() {
+        // matches the write-side `Claim::label_with_instance`, and the spec's example
+        // (three `c2pa.metadata` assertions are labeled `c2pa.metadata`,
+        // `c2pa.metadata__1`, `c2pa.metadata__2`): the first occurrence is unsuffixed,
+        // every subsequent occurrence is suffixed starting from `__1`.
+        let base = ManifestAssertion::new(Actions::LABEL.to_owned(), Value::Null);
+
+        let ma = base.clone().set_instance(0);
+        assert_eq!(ma.label_with_instance(), Actions::LABEL);
+
+        let ma = base.clone().set_instance(1);
+        assert_eq!(ma.label_with_instance(), format!("{}__1", Actions::LABEL));
+
+        let ma = base.set_instance(2);
+        assert_eq!(ma.label_with_instance(), format!("{}__2", Actions::LABEL));
     }
 }

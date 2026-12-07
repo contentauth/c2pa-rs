@@ -42,22 +42,21 @@ use crate::{
         c2pa_action,
         labels::{self, parse_label},
         Action, ActionTemplate, Actions, AssertionMetadata, BmffHash, BoxHash, DataHash,
-        DigitalSourceType, EmbeddedData, ExclusionsMap, MerkleMap, Metadata, SoftwareAgent,
-        SubsetMap, Thumbnail, TimeStamp, User, UserCbor,
+        DigitalSourceType, EmbeddedData, ExclusionsMap, Metadata, SoftwareAgent, TimeStamp, User,
+        UserCbor,
     },
-    claim::Claim,
+    claim::{Claim, ClaimAssertionType},
     context::{Context, ProgressPhase},
     crypto::cose,
     error::{Error, Result},
-    hash_utils::hash_by_alg,
     jumbf::labels::manifest_label_from_uri,
     maybe_send_sync::MaybeSend,
-    resource_store::{ResourceRef, ResourceResolver, ResourceStore},
+    resource_store::{ResourceRef, ResourceResolver, ResourceStore, UriOrResource},
     settings::{builder::TimeStampFetchScope, MAX_ASSERTIONS},
     store::Store,
     utils::{
-        hash_utils::hash_to_b64, merkle::MerkleAccumulator, mime::format_to_mime,
-        path_utils::sanitize_archive_path, xmp_inmemory_utils::XmpInfo,
+        merkle::MerkleAccumulator, mime::format_to_mime, path_utils::sanitize_archive_path,
+        xmp_inmemory_utils::XmpInfo,
     },
     AsyncSigner, ClaimGeneratorInfo, EphemeralSigner, HashRange, HashedUri, Ingredient,
     ManifestAssertionKind, Reader, Relationship, Signer,
@@ -121,7 +120,11 @@ impl ArchiveKind {
 #[cfg_attr(feature = "json_schema", derive(JsonSchema))]
 #[non_exhaustive]
 pub struct ManifestDefinition {
-    /// The version of the claim.  Defaults to 2.
+    /// The version of the claim.  Defaults to 2, the only version that can be signed.
+    ///
+    /// C2PA v1 claim signing was removed in 0.93.0: signing with `Some(1)` fails.
+    /// Reading and validating existing C2PA v1 claims is unaffected.
+    /// See the [migration guide](https://github.com/contentauth/c2pa-rs/blob/main/docs/c2pa-v1-signing-migration.md).
     pub claim_version: Option<u8>,
 
     /// Optional prefix added to the generated Manifest Label
@@ -237,6 +240,14 @@ impl TryFrom<serde_json::Value> for ManifestDefinition {
     }
 }
 
+/// Retains legacy numeric-array input for soft-binding byte fields (see #2689).
+/// Explicit json_b64 byte markers are decoded generically before this step.
+fn normalize_legacy_cbor_assertion(label: &str, value: &mut c2pa_cbor::Value) {
+    if labels::base(label) == labels::SOFT_BINDING {
+        crate::assertions::soft_binding_bytes_to_bstr(value);
+    }
+}
+
 fn default_vec<T>() -> Vec<T> {
     Vec::new()
 }
@@ -260,7 +271,8 @@ pub enum AssertionData {
 pub struct AssertionDefinition {
     /// An assertion label in reverse domain format
     pub label: String,
-    /// The assertion data
+    /// The assertion data. For CBOR assertions, JSON input accepts json_b64
+    /// `b64'<base64>'` strings for byte fields at any depth.
     pub data: AssertionData,
     /// The kind of assertion data, either Cbor or Json (defaults to Cbor)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,8 +302,9 @@ impl<'de> Deserialize<'de> for AssertionDefinition {
         let data = match helper.kind {
             Some(ManifestAssertionKind::Json) => AssertionData::Json(helper.data),
             Some(ManifestAssertionKind::Cbor) | None => {
-                let cbor_val =
-                    c2pa_cbor::value::to_value(helper.data).map_err(serde::de::Error::custom)?;
+                let mut cbor_val = crate::utils::json_b64::from_json_b64(helper.data)
+                    .map_err(serde::de::Error::custom)?;
+                normalize_legacy_cbor_assertion(&helper.label, &mut cbor_val);
                 AssertionData::Cbor(cbor_val)
             }
             _ => {
@@ -383,7 +396,7 @@ pub enum BuilderIntent {
 /// # use c2pa::Result;
 /// use std::io::Cursor;
 ///
-/// use c2pa::{settings::Settings, Builder, SigningAlg};
+/// use c2pa::{Builder, Context};
 /// use serde::Serialize;
 ///
 /// #[derive(Serialize)]
@@ -392,17 +405,15 @@ pub enum BuilderIntent {
 /// }
 ///
 /// # fn main() -> Result<()> {
-/// {
-///     Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml"))?;
-///     let mut builder = Builder::from_json(r#"{"title": "Test"}"#)?;
-///     builder.add_assertion("org.contentauth.test", &Test { my_tag: 42 })?;
+/// let context =
+///     Context::new().with_settings(include_str!("../tests/fixtures/test_settings.toml"))?;
+/// let mut builder = Builder::from_context(context).with_definition(r#"{"title": "Test"}"#)?;
+/// builder.add_assertion("org.contentauth.test", &Test { my_tag: 42 })?;
 ///
-///     // embed a manifest using the signer
-///     let mut source = std::fs::File::open("tests/fixtures/C.jpg")?;
-///     let mut dest = Cursor::new(Vec::new());
-///     let signer = Settings::signer()?;
-///     let _c2pa_data = builder.sign(&signer, "image/jpeg", &mut source, &mut dest)?;
-/// }
+/// // Embed a signed manifest into the destination stream.
+/// let mut source = std::fs::File::open("tests/fixtures/C.jpg")?;
+/// let mut dest = Cursor::new(Vec::new());
+/// let _c2pa_data = builder.save_to_stream("image/jpeg", &mut source, &mut dest)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -473,27 +484,6 @@ fn path_is_within(child: &Path, ancestor: &Path) -> bool {
 }
 
 impl Builder {
-    /// Creates a new [`Builder`] struct using thread-local settings.
-    ///
-    /// Use [`Builder::default()`](Builder::default) for a builder with default settings, or
-    /// [`Builder::from_context(context)`](Builder::from_context) to pass an explicit
-    /// [`Context`](crate::Context).
-    /// # Returns
-    /// * A new [`Builder`].
-    #[deprecated(
-        note = "Use `Builder::default()` for default settings, or `Builder::from_context(context)` and pass settings in the `Context`."
-    )]
-    pub fn new() -> Self {
-        // Legacy behavior: explicitly get global settings for backward compatibility
-        // at some point we should remove this and require a Context to be passed in.
-        let settings = crate::settings::get_thread_local_settings();
-        let context = Context::new().with_settings(settings).unwrap_or_default();
-        Self {
-            context: Arc::new(context),
-            ..Default::default()
-        }
-    }
-
     /// Creates a new [`Builder`] struct from a [`Context`].
     ///
     /// This method takes ownership of the Context and wraps it in an Arc internally.
@@ -607,35 +597,10 @@ impl Builder {
     pub fn intent(&self) -> Option<BuilderIntent> {
         let mut intent = self.intent.clone();
         if intent.is_none() {
-            intent = self.context.settings().builder.intent.clone();
+            let settings = self.context.settings();
+            intent = settings.builder.intent.clone();
         }
         intent
-    }
-
-    /// Creates a new [`Builder`] from a JSON [`ManifestDefinition`] string using thread-local settings.
-    ///
-    /// Use [`Builder::from_context(context).with_definition(json)`](Builder::with_definition) instead,
-    /// passing an explicit [`Context`](crate::Context) rather than relying on thread-local settings.
-    ///
-    /// # Arguments
-    /// * `json` - A JSON string representing the [`ManifestDefinition`].
-    /// # Returns
-    /// * A new [`Builder`].
-    /// # Errors
-    /// * Returns an [`Error`] if the JSON is malformed or incorrect.
-    #[deprecated(
-        note = "Use `Builder::from_context(context).with_definition(json)` instead, passing a `Context` explicitly rather than relying on thread-local settings."
-    )]
-    pub fn from_json(json: &str) -> Result<Self> {
-        // Legacy behavior: explicitly get global settings for backward compatibility
-        let settings = crate::settings::get_thread_local_settings();
-        let context = Context::new().with_settings(settings)?;
-
-        Ok(Self {
-            definition: serde_json::from_str(json).map_err(Error::JsonError)?,
-            context: Arc::new(context),
-            ..Default::default()
-        })
     }
 
     /// Sets the [`ManifestDefinition`] for this [`Builder`].
@@ -661,15 +626,15 @@ impl Builder {
     /// # Examples
     ///
     /// ```
-    /// # use c2pa::{Builder, ManifestDefinition, Context, Result};
+    /// # use c2pa::{Builder, ManifestDefinition, Result};
     /// # fn main() -> Result<()> {
     /// // From JSON string
-    /// let builder = Builder::new().with_definition(r#"{"title": "My Image"}"#)?;
+    /// let builder = Builder::default().with_definition(r#"{"title": "My Image"}"#)?;
     ///
     /// // From ManifestDefinition
     /// let mut def = ManifestDefinition::default();
     /// def.title = Some("My Image".to_string());
-    /// let builder = Builder::new().with_definition(def)?;
+    /// let builder = Builder::default().with_definition(def)?;
     /// # Ok(())
     /// # }
     /// ```
@@ -689,7 +654,8 @@ impl Builder {
 
     /// Returns the claim version for this builder.
     ///
-    /// If not set, defaults to 2.
+    /// If not set, defaults to 2. Only version 2 can be signed; see
+    /// [`ManifestDefinition::claim_version`].
     pub fn claim_version(&self) -> u8 {
         self.definition.claim_version.unwrap_or(2)
     }
@@ -866,12 +832,17 @@ impl Builder {
         T: Serialize,
     {
         self.check_assertion_limit()?;
+        let label: String = label.into();
         let assertion_data = match kind {
             Some(ManifestAssertionKind::Json) => AssertionData::Json(serde_json::to_value(data)?),
-            _ => AssertionData::Cbor(c2pa_cbor::value::to_value(data)?),
+            _ => {
+                let mut value = crate::utils::json_b64::from_json_b64(data)?;
+                normalize_legacy_cbor_assertion(&label, &mut value);
+                AssertionData::Cbor(value)
+            }
         };
         self.definition.assertions.push(AssertionDefinition {
-            label: label.into(),
+            label,
             data: assertion_data,
             kind,
             created,
@@ -879,6 +850,9 @@ impl Builder {
         Ok(self)
     }
 
+    /// Byte strings can be supplied as json_b64 `b64'<base64>'` strings at any depth.
+    /// Numeric arrays remain arrays, except for legacy soft-binding byte fields.
+    ///
     /// # Arguments
     /// * `label` - A label for the assertion.
     /// * `data` - The data for the assertion. The data can be any Serde-serializable type or an AssertionDefinition.
@@ -931,7 +905,7 @@ impl Builder {
     ///    "digitalSourceType": "http://c2pa.org/digitalsourcetype/empty"
     /// });
     ///
-    /// let mut builder = Builder::new();
+    /// let mut builder = Builder::default();
     /// builder.add_action(created_action);
     /// ```
     pub fn add_action<T>(&mut self, action: T) -> Result<&mut Self>
@@ -1255,7 +1229,8 @@ impl Builder {
     ///
     /// This only records the label on the builder. During signing, any matching manifest(s) will
     /// have a [`TimeStamp`] assertion generated using the configured timestamping authority
-    /// ([`Signer::time_authority_url`]) if a timestamp for that manifest does not already exist.
+    /// ([`Signer::time_authority_url`], with any [`Signer::timestamp_request_headers`]) if a
+    /// timestamp for that manifest does not already exist.
     ///
     /// If [`TimeStampSettings::enabled`] is specified, the manifest labels specified here and the
     /// manifest labels obtained from the setting's scope will be merged and fetched.
@@ -1265,6 +1240,7 @@ impl Builder {
     /// - `urn:c2pa:fa479510-2a7d-c165-7b26-488a267f4c6a`
     ///
     /// [`Signer::time_authority_url`]: crate::Signer::time_authority_url
+    /// [`Signer::timestamp_request_headers`]: crate::Signer::timestamp_request_headers
     /// [`TimeStamp`]: crate::assertions::TimeStamp
     /// [`TimeStampSettings::enabled`]: crate::settings::builder::TimeStampSettings::enabled
     pub fn add_timestamp(&mut self, manifest_label: impl Into<String>) -> &mut Self {
@@ -1378,6 +1354,19 @@ impl Builder {
     /// * Returns an [`Error`] if the archive cannot be read.
     fn old_from_archive(stream: impl Read + Seek + Send) -> Result<Self> {
         let mut zip = ZipArchive::new(stream).map_err(|e| Error::OtherError(Box::new(e)))?;
+
+        // entries aren't stored compressed, so avoid decompressing anything that can exhaust memory
+        for index in 0..zip.len() {
+            let file = zip
+                .by_index_raw(index)
+                .map_err(|err| Error::OtherError(Box::new(err)))?;
+            if file.compression() != zip::CompressionMethod::Stored {
+                return Err(Error::BadParam(
+                    "builder archive entries must be stored, not compressed".to_string(),
+                ));
+            }
+        }
+
         // First read the manifest.json file.
         let mut manifest_file = zip
             .by_name("manifest.json")
@@ -1392,15 +1381,18 @@ impl Builder {
             let mut file = zip
                 .by_index(i)
                 .map_err(|e| Error::OtherError(Box::new(e)))?;
+            let file_name = file
+                .name()
+                .map_err(|e| Error::OtherError(Box::new(e)))?
+                .into_owned();
 
-            if file.name().starts_with("resources/") && file.name() != "resources/" {
+            if file_name.starts_with("resources/") && file_name != "resources/" {
                 // Validate the full path from the archive to prevent path traversal
-                let _sanitized_path = sanitize_archive_path(file.name())?;
+                let _sanitized_path = sanitize_archive_path(&file_name)?;
 
                 let mut data = Vec::new();
                 file.read_to_end(&mut data)?;
-                let id = file
-                    .name()
+                let id = file_name
                     .split('/')
                     .nth(1)
                     .ok_or(Error::BadParam("Invalid resource path".to_string()))?;
@@ -1414,14 +1406,13 @@ impl Builder {
 
             // Load the c2pa_manifests.
             // Adds the manifest data to any ingredient that has a matching active_manfiest label.
-            if file.name().starts_with("manifests/") && file.name() != "manifests/" {
+            if file_name.starts_with("manifests/") && file_name != "manifests/" {
                 // Validate the full path from the archive to prevent path traversal
-                let _sanitized_path = sanitize_archive_path(file.name())?;
+                let _sanitized_path = sanitize_archive_path(&file_name)?;
 
                 let mut data = Vec::new();
                 file.read_to_end(&mut data)?;
-                let manifest_label = file
-                    .name()
+                let manifest_label = file_name
                     .split('/')
                     .nth(1)
                     .ok_or(Error::BadParam("Invalid manifest path".to_string()))?;
@@ -1441,20 +1432,19 @@ impl Builder {
 
             // Keep this for temporary unstable api support (un-versioned).
             // Earlier method used numbered library folders instead of manifests.
-            if file.name().starts_with("ingredients/") && file.name() != "ingredients/" {
+            if file_name.starts_with("ingredients/") && file_name != "ingredients/" {
                 // Validate the full path from the archive to prevent path traversal
-                let _sanitized_path = sanitize_archive_path(file.name())?;
+                let _sanitized_path = sanitize_archive_path(&file_name)?;
 
                 let mut data = Vec::new();
                 file.read_to_end(&mut data)?;
-                let index: usize = file
-                    .name()
+                let index: usize = file_name
                     .split('/')
                     .nth(1)
                     .ok_or_else(|| Error::BadParam("Invalid ingredient path".to_string()))?
                     .parse::<usize>()
                     .map_err(|_| Error::BadParam("Invalid ingredient path".to_string()))?;
-                let id = file.name().split('/').nth(2).unwrap_or_default();
+                let id = file_name.split('/').nth(2).unwrap_or_default();
 
                 // Sanitize id to prevent path traversal via stored key
                 let sanitized_id = if !id.is_empty() {
@@ -1557,65 +1547,46 @@ impl Builder {
     /// ```
     pub fn with_archive(self, stream: impl Read + Seek + Send) -> Result<Self> {
         let mut stream = stream;
-        Self::old_from_archive(&mut stream).or_else(|_| {
-            // if the old method fails, try the new method
-            // Archives contain unsigned working stores (signed with BoxHash placeholder)
+        // A legacy ZIP archive that loads must still pass the claim version check.
+        if let Ok(builder) = Self::old_from_archive(&mut stream) {
+            builder.check_claim_version()?;
+            return Ok(builder);
+        }
+        // if the old method fails, try the new method
+        // Archives contain unsigned working stores (signed with BoxHash placeholder)
 
-            let mut validation_log = crate::status_tracker::StatusTracker::default();
-            stream.rewind()?; // Ensure stream is at the start
+        let mut validation_log = crate::status_tracker::StatusTracker::default();
+        stream.rewind()?; // Ensure stream is at the start
 
-            // Load the store without verification to avoid CBOR parsing errors on placeholder signatures
-            let store = Store::from_stream(
-                "application/c2pa",
-                &mut stream,
-                &mut validation_log,
-                &self.context,
-            )?;
+        // Load the store without verification to avoid CBOR parsing errors on placeholder signatures
+        let store = Store::from_stream(
+            "application/c2pa",
+            &mut stream,
+            &mut validation_log,
+            &self.context,
+        )?;
 
-            let mut reader = Reader::from_shared_context(&self.context);
-            reader.with_store(store, &mut validation_log)?;
-            reader.into_builder()
-        })
+        let mut reader = Reader::from_shared_context(&self.context);
+        reader.with_store(store, &mut validation_log)?;
+        reader.into_builder()
     }
 
-    /// Create a [`Builder`] from an archive stream using thread-local settings.
-    ///
-    /// Archives contain unsigned working stores (signed with BoxHash placeholder),
-    /// so validation is skipped.
-    ///
-    /// Use [`Builder::from_context(context).with_archive(stream)`](Builder::with_archive) instead,
-    /// passing an explicit [`Context`](crate::Context) rather than relying on thread-local settings.
-    ///
-    /// # Arguments
-    /// * `stream` - The stream to read the archive from.
-    ///
-    /// # Returns
-    /// A new Builder with thread-local context.
-    ///
-    /// # Errors
-    /// Returns an [`Error`] if the archive cannot be read.
-    ///
-    /// # Example
-    /// ```no_run
-    /// # use c2pa::{Builder, Result};
-    /// # use std::io::Cursor;
-    /// # fn main() -> Result<()> {
-    /// # let archive_data = vec![]; // placeholder
-    /// # let stream = Cursor::new(archive_data);
-    /// let builder = Builder::from_archive(stream)?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(
-        note = "Use `Builder::from_context(context).with_archive(stream)` instead, passing a `Context` explicitly rather than relying on thread-local settings."
-    )]
-    #[allow(deprecated)]
-    pub fn from_archive(stream: impl Read + Seek + Send) -> Result<Self> {
-        Builder::new().with_archive(stream)
+    /// Only C2PA v2 claims can be signed.
+    fn check_claim_version(&self) -> Result<()> {
+        if self.claim_version() != 2 {
+            return Err(Error::BadParam(format!(
+                "unsupported claim_version {}: signing C2PA v1 claims was removed in 0.93.0, \
+                 omit claim_version or set it to 2",
+                self.claim_version()
+            )));
+        }
+        Ok(())
     }
 
     // Convert a Manifest into a Claim
     fn to_claim(&self) -> Result<Claim> {
+        self.check_claim_version()?;
+
         // utility function to add created or gathered assertions
         fn add_assertion(
             claim: &mut Claim,
@@ -1649,32 +1620,17 @@ impl Builder {
 
         claim_generator_info[0].insert("org.contentauth.c2pa_rs", env!("CARGO_PKG_VERSION"));
 
-        // Build the claim_generator string since this is required
-        let claim_generator: String = if self.claim_version() == 1 {
-            claim_generator_info
-                .iter()
-                .map(|s| {
-                    let name = s.name.replace(' ', "_");
-                    if let Some(version) = s.version.as_deref() {
-                        format!("{}/{}", name.to_lowercase(), version)
-                    } else {
-                        name
-                    }
-                })
-                .collect::<Vec<String>>()
-                .join(" ")
-        } else {
-            "".to_string() // claim_generator is not used in version 2
-        };
+        // `claim_generator` is not used in version 2 claims.
+        let claim_generator = "";
 
         let mut claim = match definition.label.as_ref() {
             Some(label) => Claim::new_with_user_guid(
-                &claim_generator,
+                claim_generator,
                 &label.to_string(),
                 self.claim_version().into(),
             )?,
             None => Claim::new(
-                &claim_generator,
+                claim_generator,
                 definition.vendor.as_deref(),
                 self.claim_version().into(),
             ),
@@ -1720,19 +1676,11 @@ impl Builder {
                 let mut stream = self.resources.open(thumb_ref)?;
                 let mut data = Vec::new();
                 stream.read_to_end(&mut data)?;
-                let thumbnail = if claim.version() >= 2 {
-                    EmbeddedData::new(
-                        labels::CLAIM_THUMBNAIL,
-                        format_to_mime(&thumb_ref.format),
-                        data,
-                    )
-                } else {
-                    Thumbnail::new(
-                        &labels::add_thumbnail_format(labels::CLAIM_THUMBNAIL, &thumb_ref.format),
-                        data,
-                    )
-                    .into()
-                };
+                let thumbnail = EmbeddedData::new(
+                    labels::CLAIM_THUMBNAIL,
+                    format_to_mime(&thumb_ref.format),
+                    data,
+                );
                 // todo: add setting for created added thumbnails
                 add_assertion(&mut claim, &thumbnail, false)?;
             }
@@ -1757,219 +1705,240 @@ impl Builder {
             }
         }
 
-        // Verify all requested redactions were applied to some ingredient
-        if let Some(redactions) = &definition.redactions {
-            let applied = claim.redactions().map(|r| r.as_slice()).unwrap_or_default();
-            for redaction in redactions {
-                if !applied.contains(redaction) {
-                    return Err(Error::AssertionRedactionNotFound);
-                }
-            }
-        }
-
-        let mut found_actions = false;
         // A manifest may carry more than one actions assertion (a created-list assertion, which
-        // holds the inception action, and a gathered-list assertion). Only the first one may
-        // carry an inception, so clear this once we have seen an actions assertion.
-        let mut allow_inception = true;
+        // holds the inception action, and one or more gathered-list assertions). Committing any
+        // of them to the claim is deferred until every declared Actions assertion has been
+        // pre-processed, so the one that belongs in `created_assertions` can be selected
+        // holistically instead of by declaration order.
+        let mut pending_actions: Vec<(usize, bool, Actions)> = Vec::new();
         // add any additional assertions
-        for manifest_assertion in &definition.assertions {
+        for (def_index, manifest_assertion) in definition.assertions.iter().enumerate() {
             let (match_label, version, _instance) = parse_label(manifest_assertion.label());
             match match_label {
                 l if l.starts_with(Actions::LABEL) => {
-                    found_actions = true;
-
-                    let mut actions: Actions = manifest_assertion.to_assertion()?;
-
-                    let mut updates = Vec::new();
-                    //#[allow(clippy::explicit_counter_loop)]
-                    for (index, action) in actions.actions_mut().iter_mut().enumerate() {
-                        // find and remove the temporary ingredientIds parameter
-                        let ids = action.extract_ingredient_ids();
-
-                        if let Some(ids) = ids {
-                            let mut update = action.clone();
-                            let mut uris = Vec::new();
-                            for id in ids {
-                                if let Some((_relationship, hash_url)) = ingredient_map.get(&id) {
-                                    // todo: check for relationship/action mismatches
-                                    uris.push(hash_url.clone());
-                                } else {
-                                    log::error!("Action ingredientId not found: {id}");
-                                    if claim.version() >= 2 {
-                                        return Err(Error::AssertionSpecificError(format!(
-                                            "Action ingredientId not found: {id}"
-                                        )));
-                                    }
-                                }
-                            }
-
-                            update = update.set_parameter("ingredients", uris)?;
-
-                            updates.push((index, update));
-                        }
-                    }
-                    for update in updates {
-                        actions = actions.update_action(update.0, update.1);
-                    }
-
-                    if let Some(templates) = actions.templates.as_mut() {
-                        for template in templates {
-                            // replace icon with hashed_uri
-                            template.icon = match template.icon.take() {
-                                Some(icon) => {
-                                    Some(icon.to_hashed_uri(&self.resources, &mut claim)?)
-                                }
-                                None => None,
-                            };
-
-                            // replace software agent with hashed_uri
-                            template.software_agent = match template.software_agent.take() {
-                                Some(mut info) => {
-                                    if let Some(icon) = info.icon.as_mut() {
-                                        let icon =
-                                            icon.to_hashed_uri(&self.resources, &mut claim)?;
-                                        info.set_icon(icon);
-                                    }
-                                    Some(info)
-                                }
-                                agent => agent,
-                            };
-                        }
-                    }
-
-                    // convert icons in software agents to hashed uris
-                    let actions_mut = actions.actions_mut();
-                    #[allow(clippy::needless_range_loop)]
-                    // clippy is wrong here, we reference index twice
-                    for index in 0..actions_mut.len() {
-                        let action = &actions_mut[index];
-                        if let Some(SoftwareAgent::ClaimGeneratorInfo(info)) =
-                            action.software_agent()
-                        {
-                            if let Some(icon) = info.icon.as_ref() {
-                                let mut info = info.to_owned();
-                                let icon_uri = icon.to_hashed_uri(&self.resources, &mut claim)?;
-                                let update = info.set_icon(icon_uri);
-                                let mut action = action.to_owned();
-                                action = action.set_software_agent(update.to_owned());
-                                actions_mut[index] = action;
-                            }
-                        }
-                    }
-
-                    // Do this at the end of the preprocessing step to ensure all ingredient references
-                    // are resolved to their hashed URIs.
-                    self.add_actions_assertion_settings(
+                    let actions = self.process_actions_assertion(
+                        manifest_assertion,
+                        &mut claim,
                         &ingredient_map,
-                        &mut actions,
-                        allow_inception,
                     )?;
-                    allow_inception = false;
-
-                    add_assertion(&mut claim, &actions, manifest_assertion.created())
+                    pending_actions.push((def_index, manifest_assertion.created(), actions));
                 }
                 #[allow(deprecated)]
                 CreativeWork::LABEL => {
                     let cw: CreativeWork = manifest_assertion.to_assertion()?;
-                    claim.add_assertion(&cw)
+                    claim.add_assertion(&cw)?;
                 }
                 #[allow(deprecated)]
                 Exif::LABEL => {
                     let exif: Exif = manifest_assertion.to_assertion()?;
-                    add_assertion(&mut claim, &exif, manifest_assertion.created())
+                    add_assertion(&mut claim, &exif, manifest_assertion.created())?;
                 }
                 BoxHash::LABEL => {
                     let box_hash: BoxHash = manifest_assertion.to_assertion()?;
-                    claim.add_assertion(&box_hash)
+                    claim.add_assertion(&box_hash)?;
                 }
                 DataHash::LABEL => {
                     let data_hash: DataHash = manifest_assertion.to_assertion()?;
-                    claim.add_assertion(&data_hash)
+                    claim.add_assertion(&data_hash)?;
                 }
                 BmffHash::LABEL => {
                     let mut bmff_hash: BmffHash = manifest_assertion.to_assertion()?;
                     bmff_hash.set_bmff_version(version);
-                    claim.add_assertion(&bmff_hash)
+                    claim.add_assertion(&bmff_hash)?;
                 }
                 Metadata::LABEL => {
                     // user metadata will go through the fallback path
                     let metadata: Metadata = manifest_assertion.to_assertion()?;
-                    add_assertion(&mut claim, &metadata, manifest_assertion.created())
+                    add_assertion(&mut claim, &metadata, manifest_assertion.created())?;
                 }
                 _ => match &manifest_assertion.data {
-                    AssertionData::Json(value) => add_assertion(
-                        &mut claim,
-                        &User::new(manifest_assertion.label(), &serde_json::to_string(&value)?),
-                        manifest_assertion.created(),
-                    ),
-                    AssertionData::Cbor(value) => add_assertion(
-                        &mut claim,
-                        &UserCbor::new(manifest_assertion.label(), c2pa_cbor::to_vec(value)?),
-                        manifest_assertion.created(),
-                    ),
+                    AssertionData::Json(value) => {
+                        add_assertion(
+                            &mut claim,
+                            &User::new(manifest_assertion.label(), &serde_json::to_string(&value)?),
+                            manifest_assertion.created(),
+                        )?;
+                    }
+                    AssertionData::Cbor(value) => {
+                        add_assertion(
+                            &mut claim,
+                            &UserCbor::new(manifest_assertion.label(), c2pa_cbor::to_vec(value)?),
+                            manifest_assertion.created(),
+                        )?;
+                    }
                 },
-            }?;
+            };
         }
 
-        if !found_actions {
-            let mut actions = Actions::new();
-            self.add_actions_assertion_settings(&ingredient_map, &mut actions, true)?;
-
-            if !actions.actions().is_empty() {
-                // Per spec, only the actions assertion carrying the manifest's inception
-                // action is required to live in `created_assertions` rather than
-                // `gathered_assertions`. Settings can add other, non-inception actions here
-                // too (e.g. via `builder.actions.actions`), and those don't need to be forced
-                // into `created_assertions`.
-                let has_inception = actions
-                    .actions()
-                    .iter()
-                    .any(|a| matches!(a.action(), c2pa_action::CREATED | c2pa_action::OPENED));
-                add_assertion(&mut claim, &actions, has_inception)?;
-            }
-        }
+        self.finalize_actions(&mut claim, &ingredient_map, pending_actions)?;
 
         Ok(claim)
     }
 
-    /// Adds [ActionsSettings][crate::settings::ActionsSettings] to an
-    /// [Actions][crate::assertions::Actions] assertion.
+    /// Resolves ingredient references and icons in a declared [Actions][crate::assertions::Actions]
+    /// assertion into their final, claim-ready form.
     ///
-    /// This function takes into account the [Settings][crate::Settings]:
-    /// * `builder.actions.auto_opened_action`
-    /// * `builder.actions.templates`
-    /// * `builder.actions.actions`
-    /// * `builder.actions.all_actions_included`
-    /// * `builder.actions.auto_all_actions_included`
-    /// * For more, see [Builder::add_auto_actions_assertions]
-    ///
-    /// Only the first actions assertion of a manifest may carry an inception (created/opened)
-    /// action, so `allow_inception` must only be true for that assertion.
-    ///
-    /// Per the C2PA spec's [All actions included](https://spec.c2pa.org/specifications/specifications/2.4/specs/C2PA_Specification.html#_all_actions_included)
-    /// section, a claim generator that opens an asset strictly to record its `c2pa.opened`
-    /// action, with no other action recorded for that manifest, shall set `allActionsIncluded`
-    /// to `true`. When `builder.actions.auto_all_actions_included` is enabled, this function
-    /// checks for that condition only after every other source of actions (templates, the
-    /// `builder.actions.actions` setting, and the auto-inserted inception/placed actions) has
-    /// been merged in, so the check happens at the end of this function rather than the start —
-    /// otherwise it could wrongly fire before a later merge adds a second action.
-    ///
-    /// Note that a redaction performed via [`ManifestDefinition::redactions`] is applied earlier,
-    /// while ingredients are being added to the claim, and by itself is invisible to this
-    /// function: nothing here inspects `redactions`. Per spec, a `c2pa.redacted` [`Action`] must
-    /// be added to `actions.actions` alongside the corresponding entry in `redactions` (which is
-    /// the caller's responsibility, as in every redaction test in this module) for a redaction
-    /// to be counted against the "no other action recorded" condition above.
-    fn add_actions_assertion_settings(
+    /// This turns `ingredientIds` action parameters into real [`HashedUri`]s (via
+    /// `ingredient_map`), and resolves template/software-agent icons into hashed URIs, adding
+    /// those icon assertions to `claim` as a side effect. It does **not** apply
+    /// [ActionsSettings][crate::settings::ActionsSettings] or commit the result to `claim` —
+    /// that's deferred to [`Builder::finalize_actions`] once every declared Actions assertion in
+    /// the manifest has been seen, so the one that belongs in `created_assertions` can be chosen
+    /// holistically instead of by declaration order.
+    fn process_actions_assertion(
         &self,
+        assertion_def: &AssertionDefinition,
+        claim: &mut Claim,
         ingredient_map: &HashMap<String, (&Relationship, HashedUri)>,
-        actions: &mut Actions,
-        allow_inception: bool,
-    ) -> Result<()> {
-        let all_actions_included_explicit = actions.all_actions_included.is_some();
+    ) -> Result<Actions> {
+        let mut actions: Actions = assertion_def.to_assertion()?;
 
+        let mut updates = Vec::new();
+        for (index, action) in actions.actions_mut().iter_mut().enumerate() {
+            // find and remove the temporary ingredientIds parameter
+            let ids = action.extract_ingredient_ids();
+
+            if let Some(ids) = ids {
+                let mut update = action.clone();
+                let mut uris = Vec::new();
+                for id in ids {
+                    if let Some((_relationship, hash_url)) = ingredient_map.get(&id) {
+                        // todo: check for relationship/action mismatches
+                        uris.push(hash_url.clone());
+                    } else {
+                        log::error!("Action ingredientId not found: {id}");
+                        return Err(Error::AssertionSpecificError(format!(
+                            "Action ingredientId not found: {id}"
+                        )));
+                    }
+                }
+
+                update = update.set_parameter("ingredients", uris)?;
+
+                updates.push((index, update));
+            }
+        }
+        for update in updates {
+            actions = actions.update_action(update.0, update.1);
+        }
+
+        self.resolve_action_icons(&mut actions, claim)?;
+
+        Ok(actions)
+    }
+
+    /// Converts every resource-reference icon in `actions` into a hashed URI, adding the icon
+    /// assertions to `claim`.
+    ///
+    /// Covers top-level `softwareAgents`, per-action `softwareAgent`, and template `icon` and
+    /// `softwareAgent` icons. Icons that are already hashed URIs are left unchanged.
+    fn resolve_action_icons(&self, actions: &mut Actions, claim: &mut Claim) -> Result<()> {
+        let resolve_info = |info: &mut ClaimGeneratorInfo, claim: &mut Claim| -> Result<()> {
+            if let Some(icon) = info.icon.as_ref() {
+                let icon = icon.to_hashed_uri(&self.resources, claim)?;
+                info.set_icon(icon);
+            }
+            Ok(())
+        };
+
+        if let Some(agents) = actions.software_agents.as_mut() {
+            for info in agents {
+                resolve_info(info, claim)?;
+            }
+        }
+
+        if let Some(templates) = actions.templates.as_mut() {
+            for template in templates {
+                if let Some(icon) = template.icon.take() {
+                    template.icon = Some(icon.to_hashed_uri(&self.resources, claim)?);
+                }
+                if let Some(info) = template.software_agent.as_mut() {
+                    resolve_info(info, claim)?;
+                }
+            }
+        }
+
+        for action in actions.actions_mut().iter_mut() {
+            if let Some(SoftwareAgent::ClaimGeneratorInfo(info)) = action.software_agent() {
+                if matches!(info.icon, Some(UriOrResource::ResourceRef(_))) {
+                    let mut info = info.to_owned();
+                    resolve_info(&mut info, claim)?;
+                    *action = std::mem::take(action).set_software_agent(info);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns the position in `pending` of the Actions assertion that must carry the
+    /// manifest's inception (`c2pa.created`/`c2pa.opened`) action, per the C2PA 2.4 rule that
+    /// the inception action must be the first action of the first `c2pa.actions`/
+    /// `c2pa.actions.v2` assertion in `created_assertions` — not merely the first one declared.
+    /// Returns `None` if no pending Actions assertion is eligible.
+    ///
+    /// An assertion is eligible either because it's marked `created: true`, or because it
+    /// already declares an inception action itself — a manifest that writes `c2pa.created`
+    /// directly into an actions assertion's data clearly intends that assertion to be the
+    /// inception one, whether or not it separately set `created: true` on the assertion
+    /// definition. `pending` is built in ascending declaration order, so the *first* eligible
+    /// entry is also the one with the smallest declaration position, giving a deterministic
+    /// result when more than one is eligible; [`Builder::finalize_actions`] separately
+    /// guarantees this assertion is pushed to the claim before any other actions assertion,
+    /// regardless of declaration position.
+    fn select_inception_target(pending: &[(usize, bool, Actions)]) -> Option<usize> {
+        pending.iter().position(|(_, created, actions)| {
+            *created
+                || actions
+                    .actions()
+                    .iter()
+                    .any(|a| matches!(a.action(), c2pa_action::CREATED | c2pa_action::OPENED))
+        })
+    }
+
+    /// Validates, across every declared Actions assertion, that at most one already contains a
+    /// `c2pa.created`/`c2pa.opened` action, and that if one does, it's the `target` (the
+    /// position selected by [`Builder::select_inception_target`] to carry the inception action).
+    fn validate_declared_inception(
+        pending: &[(usize, bool, Actions)],
+        target: Option<usize>,
+    ) -> Result<()> {
+        let mut declared_inception =
+            pending
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, (_, _, actions))| {
+                    actions
+                        .actions()
+                        .iter()
+                        .any(|a| matches!(a.action(), c2pa_action::CREATED | c2pa_action::OPENED))
+                        .then_some(pos)
+                });
+
+        let Some(first) = declared_inception.next() else {
+            return Ok(());
+        };
+
+        if declared_inception.next().is_some() {
+            return Err(Error::BadParam(
+                "A manifest's actions assertions may contain at most one c2pa.created or c2pa.opened action"
+                    .to_string(),
+            ));
+        }
+
+        if Some(first) != target {
+            return Err(Error::BadParam(
+                "Only the actions assertion marked created: true may contain a created or opened action"
+                    .to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Merges the [ActionsSettings][crate::settings::ActionsSettings] `templates` and `actions`
+    /// lists into `actions`.
+    fn merge_actions_settings(&self, actions: &mut Actions) -> Result<()> {
         let action_templates = &self.context.settings().builder.actions.templates;
 
         if let Some(action_templates) = action_templates {
@@ -2001,139 +1970,108 @@ impl Builder {
             }
         }
 
-        // Check after the settings actions are merged in, since they may add an inception too.
-        if !allow_inception
-            && actions
-                .actions()
-                .iter()
-                .any(|a| matches!(a.action(), c2pa_action::CREATED | c2pa_action::OPENED))
-        {
-            return Err(Error::BadParam(
-                "Only the first actions assertion may contain a created or opened action"
-                    .to_string(),
-            ));
-        }
-
-        self.add_auto_actions_assertions_settings(ingredient_map, actions, allow_inception)?;
-
-        if !all_actions_included_explicit {
-            let auto_all_actions_included = self
-                .context
-                .settings()
-                .builder
-                .actions
-                .auto_all_actions_included;
-
-            // Now that every other source of actions has been merged in above, a sole
-            // `c2pa.opened` action means this manifest records nothing but that inception
-            // action, which the spec requires to be reported as `allActionsIncluded: true`.
-            // The SDK can only see changes that were recorded as actions (e.g. a redaction
-            // performed without a matching `c2pa.redacted` action would go unnoticed here),
-            // so this detection is opt-in via `auto_all_actions_included` rather than always-on.
-            actions.all_actions_included = if auto_all_actions_included
-                && allow_inception
-                && actions.actions().len() == 1
-                && actions.actions()[0].action() == c2pa_action::OPENED
-            {
-                Some(true)
-            } else {
-                self.context.settings().builder.actions.all_actions_included
-            };
-        }
-
         Ok(())
     }
 
-    /// Adds c2pa.created, c2pa.opened, and c2pa.placed actions for the specified [Actions][crate::assertions::Actions]
-    /// assertion if the conditons are applicable as defined in the spec.
+    /// Inserts the intent-driven `c2pa.created`/`c2pa.opened` inception action into `actions`, if
+    /// it doesn't already contain one and an intent is set.
     ///
-    /// This function takes into account the [Settings][crate::Settings]:
-    /// * `builder.actions.auto_created_action`
-    /// * `builder.actions.auto_opened_action`
-    /// * `builder.actions.auto_placed_action`
-    ///
-    /// A manifest may contain more than one actions assertion, but only the first one may carry
-    /// the inception (created/opened) action, so `allow_inception` must only be true for it.
-    fn add_auto_actions_assertions_settings(
+    /// This function takes into account the [Settings][crate::Settings] used to resolve
+    /// [`Builder::intent`] when no explicit intent has been set.
+    fn insert_auto_inception_action(
         &self,
-        ingredient_map: &HashMap<String, (&Relationship, HashedUri)>,
         actions: &mut Actions,
-        allow_inception: bool,
+        ingredient_map: &HashMap<String, (&Relationship, HashedUri)>,
+    ) -> Result<()> {
+        // https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#_mandatory_presence_of_at_least_one_actions_assertion
+        if actions.actions.iter().any(|action| {
+            action.action() == c2pa_action::CREATED || action.action() == c2pa_action::OPENED
+        }) {
+            return Ok(());
+        }
+
+        let settings = self.context.settings();
+        let opened_source_type = settings
+            .builder
+            .actions
+            .auto_opened_action
+            .source_type
+            .clone();
+        let created_source_type = settings
+            .builder
+            .actions
+            .auto_created_action
+            .source_type
+            .clone();
+
+        // look for a parentOf relationship ingredient in the ingredient map and return a copy of the hashed URI if found.
+        let parent_ingredient_uri = ingredient_map
+            .iter()
+            .find(|(_, (relationship, _))| *relationship == &Relationship::ParentOf)
+            .map(|(_, (_, uri))| uri.clone());
+
+        let action = match self.intent() {
+            Some(BuilderIntent::Create(source_type)) => {
+                if parent_ingredient_uri.is_some() {
+                    return Err(Error::BadParam(
+                        "Cannot have ParentOf ingredient with a Create intent".to_string(),
+                    ));
+                }
+                Action::new(c2pa_action::CREATED).set_source_type(source_type)
+            }
+            Some(BuilderIntent::Edit) | Some(BuilderIntent::Update) => {
+                let Some(parent_ingredient_uri) = parent_ingredient_uri else {
+                    // No ParentOf ingredient is known yet. `to_claim` runs before
+                    // `maybe_add_parent` in the sign flow, so one may still be added later
+                    // from the input stream — leave the inception action for that caller to
+                    // insert once the parent is known, rather than failing here.
+                    return Ok(());
+                };
+                let mut action = Action::new(c2pa_action::OPENED)
+                    .set_parameter("ingredients", vec![parent_ingredient_uri])?;
+                if let Some(source_type) = opened_source_type {
+                    action = action.set_source_type(source_type);
+                }
+                action
+            }
+            None => {
+                if let (true, Some(parent_uri)) = (
+                    settings.builder.actions.auto_opened_action.enabled,
+                    parent_ingredient_uri.clone(),
+                ) {
+                    let mut action = Action::new(c2pa_action::OPENED)
+                        .set_parameter("ingredients", vec![parent_uri])?;
+                    if let Some(source_type) = opened_source_type {
+                        action = action.set_source_type(source_type);
+                    }
+                    action
+                } else if settings.builder.actions.auto_created_action.enabled
+                    && parent_ingredient_uri.is_none()
+                {
+                    let mut action = Action::new(c2pa_action::CREATED);
+                    if let Some(source_type) = created_source_type {
+                        action = action.set_source_type(source_type);
+                    }
+                    action
+                } else {
+                    return Ok(());
+                }
+            }
+        };
+
+        // Insert the auto-generated action at the front of the actions list.
+        actions.actions.insert(0, action);
+        Ok(())
+    }
+
+    /// Inserts a `c2pa.placed` action for every `ComponentOf` ingredient not already referenced
+    /// by one, per `builder.actions.auto_placed_action`.
+    fn insert_auto_placed_actions(
+        &self,
+        actions: &mut Actions,
+        ingredient_map: &HashMap<String, (&Relationship, HashedUri)>,
     ) -> Result<()> {
         let settings = self.context.settings();
-        // https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#_mandatory_presence_of_at_least_one_actions_assertion
-        let auto_created = settings.builder.actions.auto_created_action.enabled;
-        let auto_opened = settings.builder.actions.auto_opened_action.enabled;
-
-        if allow_inception
-            && (self.intent().is_some() || auto_created || auto_opened)
-            && !actions.actions.iter().any(|action| {
-                action.action() == c2pa_action::CREATED || action.action() == c2pa_action::OPENED
-            })
-        {
-            // look for a parentOf relationship ingredient in the ingredient map and return a copy of the hashed URI if found.
-            let parent_ingredient_uri = ingredient_map
-                .iter()
-                .find(|(_, (relationship, _))| *relationship == &Relationship::ParentOf)
-                .map(|(_, (_, uri))| uri.clone());
-
-            let action = match self.intent() {
-                Some(BuilderIntent::Create(source_type)) => {
-                    if parent_ingredient_uri.is_some() {
-                        return Err(Error::BadParam(
-                            "Cannot have ParentOf ingredient with a Create intent".to_string(),
-                        ));
-                    }
-                    Some(Action::new(c2pa_action::CREATED).set_source_type(source_type.clone()))
-                }
-                Some(BuilderIntent::Edit) | Some(BuilderIntent::Update) => {
-                    if let Some(parent_ingredient_uri) = parent_ingredient_uri {
-                        Some(
-                            Action::new(c2pa_action::OPENED)
-                                .set_parameter("ingredients", vec![parent_ingredient_uri])?,
-                        )
-                    } else {
-                        return Err(Error::BadParam(
-                            "Must have ParentOf ingredient for an Edit or Update intent"
-                                .to_string(),
-                        ));
-                    }
-                }
-                None => {
-                    // handle auto_opened and auto_created settings if no intent was set
-                    if auto_opened && parent_ingredient_uri.is_some() {
-                        // only add if we have a parent ingredient
-                        if let Some(parent_uri) = &parent_ingredient_uri {
-                            let mut action = Action::new(c2pa_action::OPENED)
-                                .set_parameter("ingredients", vec![parent_uri])?;
-                            if let Some(source_type) =
-                                &settings.builder.actions.auto_opened_action.source_type
-                            {
-                                action = action.set_source_type(source_type.clone());
-                            }
-                            Some(action)
-                        } else {
-                            None
-                        }
-                    } else if auto_created {
-                        let mut action = Action::new(c2pa_action::CREATED);
-                        if let Some(source_type) =
-                            &settings.builder.actions.auto_created_action.source_type
-                        {
-                            action = action.set_source_type(source_type.clone());
-                        }
-                        Some(action)
-                    } else {
-                        None
-                    }
-                }
-            };
-
-            // we know there are no other created or opened actions, so we can safely insert at the front
-            if let Some(action) = action {
-                actions.actions.insert(0, action);
-            }
-        }
 
         // https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#_relationship
         if settings.builder.actions.auto_placed_action.enabled {
@@ -2171,13 +2109,153 @@ impl Builder {
         Ok(())
     }
 
+    /// Auto-detects the [All actions included](https://spec.c2pa.org/specifications/specifications/2.4/specs/C2PA_Specification.html#_all_actions_included)
+    /// condition and sets `actions.all_actions_included` accordingly, per
+    /// `builder.actions.auto_all_actions_included`.
+    ///
+    /// `is_sole_action_context` must only be true when `actions` is the assertion eligible to
+    /// carry the manifest's inception action (the target, or the freshly synthesized assertion
+    /// when there is no target) — a sole `c2pa.opened` action only means "nothing else was
+    /// recorded for this manifest" in that context.
+    ///
+    /// Must be called after every other source of actions (templates, the
+    /// `builder.actions.actions` setting, and the auto-inserted inception/placed actions) has
+    /// been merged in, since an earlier check could wrongly fire before a later merge adds a
+    /// second action.
+    fn maybe_set_all_actions_included(&self, actions: &mut Actions, is_sole_action_context: bool) {
+        if actions.all_actions_included.is_some() {
+            return;
+        }
+
+        let auto_all_actions_included = self
+            .context
+            .settings()
+            .builder
+            .actions
+            .auto_all_actions_included;
+
+        // A sole `c2pa.opened` action means this manifest records nothing but that inception
+        // action, which the spec requires to be reported as `allActionsIncluded: true`.
+        // The SDK can only see changes that were recorded as actions (e.g. a redaction
+        // performed without a matching `c2pa.redacted` action would go unnoticed here),
+        // so this detection is opt-in via `auto_all_actions_included` rather than always-on.
+        actions.all_actions_included = if auto_all_actions_included
+            && is_sole_action_context
+            && actions.actions().len() == 1
+            && actions.actions()[0].action() == c2pa_action::OPENED
+        {
+            Some(true)
+        } else {
+            self.context.settings().builder.actions.all_actions_included
+        };
+    }
+
+    /// Selects the Actions assertion that carries the manifest's inception action, validates
+    /// cross-assertion invariants, applies [ActionsSettings][crate::settings::ActionsSettings]
+    /// only to that assertion, and commits every pending Actions assertion to `claim`.
+    ///
+    /// The resolved (or freshly synthesized) inception-eligible assertion is always pushed to
+    /// `claim` before any other pending Actions assertion, even when a *gathered* one was
+    /// declared earlier than the `target`. This matters beyond the created/gathered bucket
+    /// split: `Claim::verify_actions` additionally requires that whichever actions assertion is
+    /// pushed to the assertion store *first* is the only one allowed to contain an inception
+    /// action — a raw push-order rule, not a created-vs-gathered one.
+    ///
+    /// Note that a redaction performed via [`ManifestDefinition::redactions`] is applied earlier,
+    /// while ingredients are being added to the claim, and by itself is invisible to this
+    /// function: nothing here inspects `redactions`. Per spec, a `c2pa.redacted` [`Action`] must
+    /// be added to `actions.actions` alongside the corresponding entry in `redactions` (which is
+    /// the caller's responsibility, as in every redaction test in this module) for a redaction
+    /// to be counted against the "no other action recorded" condition in
+    /// [`Builder::maybe_set_all_actions_included`].
+    fn finalize_actions(
+        &self,
+        claim: &mut Claim,
+        ingredient_map: &HashMap<String, (&Relationship, HashedUri)>,
+        mut pending: Vec<(usize, bool, Actions)>,
+    ) -> Result<()> {
+        let target = Self::select_inception_target(&pending);
+        Self::validate_declared_inception(&pending, target)?;
+
+        // Resolve the one assertion eligible to carry the inception action: either the
+        // designated `target` entry (removed here so the loop below doesn't also commit it),
+        // or a freshly synthesized one when nothing declared was eligible.
+        let mut designated = match target {
+            Some(pos) => pending.remove(pos).2,
+            None => Actions::new(),
+        };
+
+        self.merge_actions_settings(&mut designated)?;
+        self.insert_auto_inception_action(&mut designated, ingredient_map)?;
+        self.insert_auto_placed_actions(&mut designated, ingredient_map)?;
+        // Settings-supplied templates and actions carry resource-reference icons.
+        self.resolve_action_icons(&mut designated, claim)?;
+
+        let has_inception = designated
+            .actions()
+            .iter()
+            .any(|a| matches!(a.action(), c2pa_action::CREATED | c2pa_action::OPENED));
+        // A resolved `target` is always the manifest's created-list assertion, even if it ends
+        // up without an inception action; a synthesized fallback is only forced into
+        // `created_assertions` if it actually carries one.
+        let commit_as_created = target.is_some() || has_inception;
+        // "No other action recorded for this manifest" (see `maybe_set_all_actions_included`)
+        // must hold across every other pending Actions assertion too, not just within
+        // `designated` — a caller who declared other actions via `add_action()` (landing in a
+        // separate gathered assertion, since it wasn't eligible to be `target`) has recorded
+        // more than a bare `c2pa.opened`, even though `designated` itself is inception-only.
+        let is_sole_action_context = commit_as_created
+            && pending
+                .iter()
+                .all(|(_, _, actions)| actions.actions().is_empty());
+        self.maybe_set_all_actions_included(&mut designated, is_sole_action_context);
+
+        if target.is_some() || !designated.actions().is_empty() {
+            if commit_as_created {
+                claim.add_created_assertion(&designated)?;
+            } else {
+                claim.add_assertion(&designated)?;
+            }
+        }
+
+        for (_, created, actions) in pending {
+            if created {
+                claim.add_created_assertion(&actions)?;
+            } else {
+                claim.add_assertion(&actions)?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Converts the `Builder` into a [`Store`].
     ///
     /// This functioin calls [`Builder::to_claim`] internally. Use [`Builder::to_store_with_claim`]
     /// if the [`Claim`] is constructed manually.
     fn to_store(&self) -> Result<Store> {
         let claim = self.to_claim()?;
+        self.verify_redactions_applied(&claim)?;
         self.to_store_with_claim(claim)
+    }
+
+    /// Verify that every requested redaction (`definition.redactions`) was actually applied to
+    /// some ingredient's claim.
+    ///
+    /// Must only run once every ingredient that could satisfy a redaction has had a chance to
+    /// apply it. For [`Builder::sign`] that includes the auto-added parent ingredient from
+    /// [`Builder::maybe_add_parent`], which runs *after* [`Builder::to_claim`] returns — so this
+    /// cannot live inside `to_claim` itself without being premature for that case.
+    fn verify_redactions_applied(&self, claim: &Claim) -> Result<()> {
+        if let Some(redactions) = &self.definition.redactions {
+            let applied = claim.redactions().map(|r| r.as_slice()).unwrap_or_default();
+            for redaction in redactions {
+                if !applied.contains(redaction) {
+                    return Err(Error::AssertionRedactionNotFound);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Converts the `Builder` into a [`Store`] with the specified [`Claim`], usually obtained
@@ -2196,7 +2274,12 @@ impl Builder {
     }
 
     #[cfg(feature = "add_thumbnails")]
-    fn maybe_add_thumbnail<R>(&mut self, format: &str, stream: &mut R) -> Result<&mut Self>
+    fn maybe_add_thumbnail<R>(
+        &mut self,
+        claim: &mut Claim,
+        format: &str,
+        stream: &mut R,
+    ) -> Result<&mut Self>
     where
         R: Read + Seek + ?Sized,
     {
@@ -2208,7 +2291,14 @@ impl Builder {
         // check settings to see if we should auto generate a thumbnail
         let auto_thumbnail = self.context.settings().builder.thumbnail.enabled;
 
-        if self.definition.thumbnail.is_none() && auto_thumbnail {
+        // A thumbnail ref with format "none" explicitly opts out of auto generation
+        let opted_out = self
+            .definition
+            .thumbnail
+            .as_ref()
+            .is_some_and(|t| t.format == "none");
+
+        if claim.thumbnail().is_none() && auto_thumbnail && !opted_out {
             self.context
                 .check_progress(ProgressPhase::Thumbnail, 1, 1)?;
             stream.rewind()?;
@@ -2222,27 +2312,26 @@ impl Builder {
                 )?
             {
                 stream.rewind()?;
+                let thumb_format = output_format.to_string();
 
-                // Do not write this as a file when reading from files
-                #[cfg(feature = "file_io")]
-                let base_path = self.resources.take_base_path();
-                self.resources
-                    .add(self.definition.instance_id.clone(), image)?;
-                #[cfg(feature = "file_io")]
-                if let Some(path) = base_path {
-                    self.resources.set_base_path(path)
-                }
-                self.definition.thumbnail = Some(ResourceRef::new(
-                    output_format.to_string(),
-                    self.definition.instance_id.clone(),
-                ));
+                let thumbnail = EmbeddedData::new(
+                    labels::CLAIM_THUMBNAIL,
+                    format_to_mime(&thumb_format),
+                    image.clone(),
+                );
+                claim.add_created_assertion(&thumbnail)?;
             }
         }
         Ok(self)
     }
 
     /// Maybe add a parent ingredient to the manifest.
-    fn maybe_add_parent<R>(&mut self, format: &str, stream: &mut R) -> Result<&mut Self>
+    fn maybe_add_parent<R>(
+        &mut self,
+        claim: &mut Claim,
+        format: &str,
+        stream: &mut R,
+    ) -> Result<&mut Self>
     where
         R: Read + Seek + Send,
     {
@@ -2253,11 +2342,11 @@ impl Builder {
         );
         // Don't auto-add a parentOf ingredient if the user's manifest already declares a
         // c2pa.created or c2pa.opened action — those are mutually exclusive with auto-parent.
-        let has_created_or_opened = self.definition.assertions.iter().any(|a| {
-            if !a.label.starts_with(crate::assertions::Actions::LABEL) {
+        let has_created_or_opened = claim.created_action_assertions().into_iter().any(|a| {
+            if !a.label().starts_with(crate::assertions::Actions::LABEL) {
                 return false;
             }
-            let Ok(actions) = a.to_assertion::<crate::assertions::Actions>() else {
+            let Ok(actions) = crate::assertions::Actions::from_assertion(a.assertion()) else {
                 return false;
             };
             actions.actions().iter().any(|act| {
@@ -2268,16 +2357,74 @@ impl Builder {
                 )
             })
         });
-        if auto_parent
-            && !has_created_or_opened
-            && !self.definition.ingredients.iter().any(|i| i.is_parent())
-        {
+
+        let has_parent = matches!(claim.parent_claim_uri(), Ok(Some(_)));
+        if auto_parent && !has_created_or_opened && !has_parent {
             let parent_def = serde_json::json!({
                 "relationship": "parentOf",
             });
             stream.rewind()?;
-            self.add_ingredient_from_stream(parent_def.to_string(), format, stream)?;
+
+            let ingredient = Ingredient::from_json(&parent_def.to_string())?;
+            ingredient.chain_resolver_to(&mut self.resources);
+
+            let ingredient = if format == "c2pa" || format == "application/c2pa" {
+                let mut archive_ingredient = self.ingredient_from_archive(stream)?;
+                archive_ingredient.merge(&ingredient);
+                archive_ingredient
+            } else {
+                ingredient.with_stream(format, stream, &self.context)?
+            };
+
+            let uri = ingredient.add_to_claim(
+                claim,
+                self.definition.redactions.clone(),
+                Some(&self.resources),
+                &self.context,
+            )?;
             stream.rewind()?;
+
+            // `to_claim` runs before this ingredient exists, so it couldn't insert the
+            // inception action for it (see `insert_auto_inception_action`). Add it now that
+            // the parent is known. Per spec, the inception action must be the first action of
+            // the first actions assertion in `created_assertions`, so if `to_claim` already
+            // designated a created actions assertion (e.g. a user-declared `created: true`
+            // assertion holding other actions), patch the inception action into that one rather
+            // than adding a second, later created assertion.
+            let mut opened =
+                Action::new(c2pa_action::OPENED).set_parameter("ingredients", vec![uri])?;
+
+            // Set the source type for the auto opened action if specified in the builder settings.
+            if let Some(source_type) = self
+                .context
+                .settings()
+                .builder
+                .actions
+                .auto_opened_action
+                .source_type
+                .clone()
+            {
+                opened = opened.set_source_type(source_type);
+            }
+
+            if let Some(existing) = claim.created_action_assertions().first() {
+                let mut actions = Actions::from_assertion(existing.assertion())?;
+                actions.actions.insert(0, opened);
+                let is_sole_action_context = claim.action_assertions().len() == 1;
+                self.maybe_set_all_actions_included(&mut actions, is_sole_action_context);
+                claim.update_assertion(
+                    actions.to_assertion()?,
+                    |ca| ca.assertion_type() == ClaimAssertionType::Created,
+                    |_, a| Ok(a),
+                )?;
+            } else {
+                let mut actions = Actions::new().add_action(opened);
+                self.maybe_set_all_actions_included(
+                    &mut actions,
+                    claim.action_assertions().is_empty(),
+                );
+                claim.add_created_assertion(&actions)?;
+            }
         }
         Ok(self)
     }
@@ -2293,9 +2440,15 @@ impl Builder {
     #[async_generic(async_signature(
         &self,
         tsa_url: &str,
+        tsa_headers: Option<Vec<(String, String)>>,
         provenance_claim: &mut Claim,
     ))]
-    fn maybe_add_timestamp(&self, tsa_url: &str, provenance_claim: &mut Claim) -> Result<()> {
+    fn maybe_add_timestamp(
+        &self,
+        tsa_url: &str,
+        tsa_headers: Option<Vec<(String, String)>>,
+        provenance_claim: &mut Claim,
+    ) -> Result<()> {
         let settings = self.context().settings();
 
         if !settings.builder.auto_timestamp_assertion.enabled
@@ -2375,13 +2528,20 @@ impl Builder {
                 if _sync {
                     timestamp_assertion.refresh_timestamp(
                         tsa_url,
+                        tsa_headers.clone(),
                         &manifest_label,
                         &signature,
                         context,
                     )?;
                 } else {
                     timestamp_assertion
-                        .refresh_timestamp_async(tsa_url, &manifest_label, &signature, context)
+                        .refresh_timestamp_async(
+                            tsa_url,
+                            tsa_headers.clone(),
+                            &manifest_label,
+                            &signature,
+                            context,
+                        )
                         .await?;
                 }
             }
@@ -2410,41 +2570,6 @@ impl Builder {
         } else {
             Err(Error::NotFound)
         }
-    }
-
-    /// Create a placeholder for a hashed data manifest.
-    ///
-    /// This is only used for applications doing their own data_hashed asset management.
-    /// This function does not support dynamic assertions (e.g., CAWG identity).
-    /// Use [`Builder::placeholder`] if you need dynamic assertion support.
-    ///
-    /// # Arguments
-    /// * `reserve_size` - The size to reserve for the signature (taken from the signer).
-    /// * `format` - The format of the target asset, the placeholder will be preformatted for this format.
-    /// # Returns
-    /// * The bytes of the `c2pa_manifest` placeholder.
-    /// # Errors
-    /// * Returns an [`Error`] if the placeholder cannot be created.
-    pub fn data_hashed_placeholder(
-        &mut self,
-        reserve_size: usize,
-        format: &str,
-    ) -> Result<Vec<u8>> {
-        // Add DataHash to builder's definition if not present, so it persists for sign_data_hashed_embeddable
-        let dh: Result<DataHash> = self.find_assertion(DataHash::LABEL);
-        if dh.is_err() {
-            let mut ph = DataHash::new("jumbf manifest", "sha256");
-            for _ in 0..10 {
-                ph.add_exclusion(HashRange::new(0u64, 2u64));
-            }
-            self.add_assertion(labels::DATA_HASH, &ph)?;
-        }
-        self.definition.format = format.to_string();
-        self.definition.instance_id = format!("xmp.iid:{}", Uuid::new_v4());
-        let mut store = self.to_store()?;
-        let placeholder =
-            store.get_data_hashed_manifest_placeholder(reserve_size, format, self.context())?;
-        Ok(placeholder)
     }
 
     /// Returns whether a placeholder manifest is required for `format`.
@@ -2928,43 +3053,9 @@ impl Builder {
             let mut bmff_hash = self.find_assertion::<BmffHash>(BmffHash::LABEL)?;
             bmff_hash.set_bmff_version(stored_version);
 
-            // Add in the Merkle leaf hashes that were collected via hash_bmff_mdat_bytes().
-            // We add any remainders (partially filled fixed-size leaves that are unhashed) as the last leaf of the Merkle leaves for that mdat_id.
-            for (mdat_id, remainder) in &self.bmff_hasher.fixed_size_remainder {
-                let fragment_hash = hash_by_alg(self.bmff_hasher.alg.as_str(), remainder, None);
-
-                self.bmff_hasher
-                    .merkle_leaves
-                    .entry(*mdat_id)
-                    .and_modify(|leaves| {
-                        leaves.push((remainder.len() as u64, fragment_hash.clone()))
-                    })
-                    .or_insert(vec![(remainder.len() as u64, fragment_hash)]);
-            }
-
-            // If there are Merkle hashes we need to create a MerkleMap and add it to the BmffHash
-            if !self.bmff_hasher.merkle_leaves.is_empty() {
-                // generate MerkleMaps for the mdat leaves stored in C2paHasher
-                let merkle_maps = MerkleMap::create_mms_from_mdat_leaves(
-                    &self.bmff_hasher.alg,
-                    &self.bmff_hasher.merkle_leaves,
-                    self.bmff_hasher.fixed_size,
-                )?;
-
-                // add required mdat exclusion
-                let mut mdat = ExclusionsMap::new("/mdat".to_owned());
-                let subset_mdat = SubsetMap {
-                    offset: 16,
-                    length: 0,
-                };
-                let subset_mdat_vec = vec![subset_mdat];
-                mdat.subset = Some(subset_mdat_vec);
-
-                bmff_hash.add_exclusions(&mut vec![mdat]);
-
-                // add the MerkleMaps
-                bmff_hash.set_merkle(merkle_maps);
-            }
+            // Fill in real Merkle maps from any leaf hashes collected via
+            // hash_bmff_mdat_bytes(); no-op if that was never called.
+            bmff_hash.add_merkle_maps_from_accumulator(&mut self.bmff_hasher)?;
 
             // gen_hash_from_stream uses the BmffHash's own path-based exclusion list
             // and its own alg field (set when the assertion was created).
@@ -3114,116 +3205,13 @@ impl Builder {
         // Build a fresh store from Builder state (contains the real hash assertions).
         let mut store = self.to_store()?;
 
-        // Add dynamic assertion placeholder slots so sign_manifest() will write them.
-        let signer = self.context().signer()?;
-        let dynamic_assertions = signer.dynamic_assertions();
-        if !dynamic_assertions.is_empty() {
-            store.add_dynamic_assertion_placeholders(&dynamic_assertions)?;
-        }
-
-        let mut jumbf = store.sign_manifest(signer, self.context())?;
-
-        // Mode 1 only: zero-pad the signed JUMBF to match the pre-committed placeholder
-        // size so the composed result is byte-for-byte the same length as the composed
-        // placeholder the caller already embedded.  The JUMBF parser honours its own
-        // internal length field and ignores trailing padding bytes.
-        if let Some(len) = placeholder_jumbf_len {
-            if jumbf.len() < len {
-                jumbf.resize(len, 0u8);
-            }
-        }
+        // sign_manifest() reserves and writes any dynamic assertions itself, and
+        // (Mode 1 only) zero-pads the signed JUMBF to match the pre-committed
+        // placeholder size so the composed result is byte-for-byte the same
+        // length as the composed placeholder the caller already embedded.
+        let jumbf = store.sign_manifest(self.context(), placeholder_jumbf_len)?;
 
         Store::get_composed_manifest(&jumbf, format, self.context())
-    }
-
-    /// Create a signed data hashed embeddable manifest using a supplied signer.
-    ///
-    /// This is used to create a manifest that can be embedded into a stream.
-    /// It allows the caller to do the embedding.
-    /// You must call `data_hashed_placeholder` first to create the placeholder.
-    /// The placeholder is then injected into the asset before calculating hashes
-    /// You must either pass a source stream to generate the hashes or provide the hashes.
-    ///
-    /// # Arguments
-    /// * `signer` - The signer to use.
-    /// * `data_hash` - The updated data_hash to use for the manifest.
-    /// * `format` - The format of the stream.
-    /// * `source` - The stream to read from.
-    /// # Returns
-    /// * The bytes of the `c2pa_manifest` that was created (prep-formatted).
-    #[async_generic(async_signature(
-        &mut self,
-        signer: &dyn AsyncSigner,
-        data_hash: &DataHash,
-        format: &str,
-    ))]
-    pub fn sign_data_hashed_embeddable(
-        &mut self,
-        signer: &dyn Signer,
-        data_hash: &DataHash,
-        format: &str,
-    ) -> Result<Vec<u8>> {
-        let mut store = self.to_store()?;
-        if _sync {
-            store.get_data_hashed_embeddable_manifest(
-                data_hash,
-                signer,
-                format,
-                None,
-                &self.context,
-            )
-        } else {
-            store
-                .get_data_hashed_embeddable_manifest_async(
-                    data_hash,
-                    signer,
-                    format,
-                    None,
-                    &self.context,
-                )
-                .await
-        }
-    }
-
-    /// Create a signed box hashed embeddable manifest using a supplied signer.
-    ///
-    /// This is used to create a manifest that can be embedded into a stream.
-    /// It allows the caller to do the embedding.
-    /// The manifest definition must already include a `BoxHash` assertion.
-    ///
-    /// # Arguments
-    /// * `signer` - The signer to use.
-    /// # Returns
-    /// * The bytes of the c2pa_manifest that was created (prep-formatted).
-    #[async_generic(async_signature(
-        &mut self,
-        signer: &dyn AsyncSigner,
-        format: &str
-    ))]
-    pub fn sign_box_hashed_embeddable(
-        &mut self,
-        signer: &dyn Signer,
-        format: &str,
-    ) -> Result<Vec<u8>> {
-        self.definition.instance_id = format!("xmp.iid:{}", Uuid::new_v4());
-
-        let mut store = self.to_store()?;
-        let bytes = if _sync {
-            store.get_box_hashed_embeddable_manifest(signer, &self.context)
-        } else {
-            store
-                .get_box_hashed_embeddable_manifest_async(signer, &self.context)
-                .await
-        }?;
-        if self.context.settings().verify.verify_after_sign {
-            if _sync {
-                store.verify_store_strict(None, &self.context)?;
-            } else {
-                store.verify_store_strict_async(None, &self.context).await?;
-            }
-        }
-        // get composed version for embedding to JPEG
-        Store::get_composed_manifest(&bytes, format, &self.context)
     }
 
     /// Embed a signed manifest into a stream using a supplied signer.
@@ -3256,41 +3244,61 @@ impl Builder {
         W: Write + Read + Seek + Send,
     {
         let format = format_to_mime(format);
-        self.definition.format.clone_from(&format);
-        if let Some(instance_id) = XmpInfo::from_source(source, &format).instance_id {
-            self.definition.instance_id = instance_id;
-        }
+
         source.rewind()?;
 
         #[cfg(feature = "file_io")]
         self.apply_resource_base_path();
 
-        self.maybe_add_parent(&format, source)?;
+        let mut claim = self.to_claim()?;
+        claim.format = Some(format.clone());
+
+        if let Some(instance_id) =
+            XmpInfo::from_source_with_context(source, &format, &self.context).instance_id
+        {
+            claim.instance_id = instance_id;
+        }
+
+        self.maybe_add_parent(&mut claim, &format, source)?;
 
         // generate thumbnail if we don't already have one
         #[cfg(feature = "add_thumbnails")]
-        self.maybe_add_thumbnail(&format, source)?;
+        self.maybe_add_thumbnail(&mut claim, &format, source)?;
 
-        let mut claim = self.to_claim()?;
+        self.verify_redactions_applied(&claim)?;
 
         if let Some(tsa_url) = signer.time_authority_url() {
+            // Ingredient time stamps go to the same TSA as the claim signature, so
+            // they need the same (possibly authenticating) headers.
+            let tsa_headers = signer.timestamp_request_headers();
             if _sync {
-                self.maybe_add_timestamp(&tsa_url, &mut claim)?;
+                self.maybe_add_timestamp(&tsa_url, tsa_headers, &mut claim)?;
             } else {
-                self.maybe_add_timestamp_async(&tsa_url, &mut claim).await?
+                self.maybe_add_timestamp_async(&tsa_url, tsa_headers, &mut claim)
+                    .await?
             }
         }
 
         let mut store = self.to_store_with_claim(claim)?;
 
         // sign and write our store to to the output image file
-        if _sync {
+        #[cfg(feature = "unstable_asset_io")]
+        let saved = if _sync {
+            store.sign_with_asset_io(&format, source, dest, signer, &self.context)
+        } else {
+            store
+                .sign_with_asset_io_async(&format, source, dest, signer, &self.context)
+                .await
+        };
+        #[cfg(not(feature = "unstable_asset_io"))]
+        let saved = if _sync {
             store.save_to_stream(&format, source, dest, signer, &self.context)
         } else {
             store
                 .save_to_stream_async(&format, source, dest, signer, &self.context)
                 .await
-        }
+        };
+        saved
     }
 
     /// Save a signed manifest to a stream using the signer from this builder's context.
@@ -3439,6 +3447,15 @@ impl Builder {
         }
 
         // sign and write our store to DASH content
+        #[cfg(feature = "unstable_asset_io")]
+        store.sign_fragmented_asset_io(
+            &asset_paths,
+            fragment_glob.as_ref(),
+            output_path.as_ref(),
+            signer,
+            &self.context,
+        )?;
+        #[cfg(not(feature = "unstable_asset_io"))]
         store.save_to_bmff_fragmented(
             &asset_paths,
             fragment_glob.as_ref(),
@@ -3601,31 +3618,14 @@ impl Builder {
     /// * The bytes of the composed manifest.
     /// # Errors
     /// * Returns an [`Error`] if the manifest cannot be converted.
-    #[deprecated(
-        note = "Use `Builder::compose_manifest` on a `Builder` instance instead; without a `Context`, custom asset I/O handlers registered via `Context::with_io_handler` are not consulted. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-    )]
-    pub fn composed_manifest(manifest_bytes: &[u8], format: &str) -> Result<Vec<u8>> {
-        // Legacy behavior: no Context available, so only the built-in global registry is used.
-        Store::get_composed_manifest(manifest_bytes, format, &Context::new())
-    }
-
-    /// Converts a manifest into a composed manifest with the specified format.
-    ///
-    /// This wraps the bytes in the container format of the specified format.
-    /// So that it can be directly embedded into a stream of that format.
-    ///
-    /// # Arguments
-    /// * `manifest_bytes` - The bytes of the manifest to convert.
-    /// * `format` - The format to convert to.
-    /// # Returns
-    /// * The bytes of the composed manifest.
-    /// # Errors
-    /// * Returns an [`Error`] if the manifest cannot be converted.
     pub fn compose_manifest(&self, manifest_bytes: &[u8], format: &str) -> Result<Vec<u8>> {
         Store::get_composed_manifest(manifest_bytes, format, self.context())
     }
 
     /// Add an ingredient to the manifest from a Reader.
+    ///
+    /// Findings the Reader's validation made about the ingredient, but that the ingredient's
+    /// stored validation results lack, are added to its validation results.
     /// # Arguments
     /// * `reader` - The Reader to get the ingredient from.
     /// # Returns
@@ -3651,6 +3651,10 @@ impl Builder {
     /// this builder when their ids are not already present, so thumbnails and similar assertions
     /// can resolve when signing.
     ///
+    /// The archive is validated with this builder's context as it is read. Findings that the
+    /// current validator reports for the ingredient, but that the archived validation results
+    /// lack, are added to the ingredient's validation results.
+    ///
     /// For other `application/c2pa` stores, use [`Self::add_ingredient_from_reader`] or
     /// [`Self::add_ingredient_from_stream`].
     #[async_generic]
@@ -3664,6 +3668,29 @@ impl Builder {
         self.context
             .check_progress(ProgressPhase::AddingIngredient, 1, 1)?;
 
+        let ingredient = if _sync {
+            self.ingredient_from_archive(stream)?
+        } else {
+            self.ingredient_from_archive_async(stream).await?
+        };
+
+        self.add_ingredient(ingredient);
+        self.definition
+            .ingredients
+            .last_mut()
+            .ok_or(Error::IngredientNotFound)
+    }
+
+    /// Builds an [`Ingredient`] from an archive stream without adding it to the builder.
+    ///
+    /// This holds the shared logic between [`Self::add_ingredient_from_archive`] and
+    /// [`Self::maybe_add_parent`], which needs the constructed ingredient without pushing
+    /// it onto `self.definition.ingredients`.
+    #[async_generic]
+    fn ingredient_from_archive<R>(&self, stream: &mut R) -> Result<Ingredient>
+    where
+        R: Read + Seek + Send,
+    {
         let reader = if _sync {
             Reader::from_shared_context(&self.context).with_stream("application/c2pa", stream)?
         } else {
@@ -3697,11 +3724,7 @@ impl Builder {
         if let Some(id) = ingredient_id {
             ingredient.set_label(id);
         }
-        self.add_ingredient(ingredient);
-        self.definition
-            .ingredients
-            .last_mut()
-            .ok_or(Error::IngredientNotFound)
+        Ok(ingredient)
     }
 
     /// Creates a working store from the builder.
@@ -3786,8 +3809,7 @@ impl Builder {
 
 impl std::fmt::Display for Builder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut json = serde_json::to_value(self).map_err(|_| std::fmt::Error)?;
-        json = hash_to_b64(json);
+        let json = crate::utils::json_b64::to_json_b64(self).map_err(|_| std::fmt::Error)?;
         let output = serde_json::to_string_pretty(&json).map_err(|_| std::fmt::Error)?;
         f.write_str(&output)
     }
@@ -3928,6 +3950,78 @@ fn rewrite_action_ingredient_urls(
     Ok(())
 }
 
+// Temporary raw-JUMBF accessors for the asset-io compatibility tests.
+// Remove with the migration test harness.
+#[cfg(all(test, feature = "unstable_asset_io"))]
+impl Builder {
+    /// Composed placeholder (as `placeholder()` returns) plus the raw JUMBF.
+    pub(crate) fn exp_placeholder(&mut self, format: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        let composed = self.placeholder(format)?;
+        let raw = self.to_store()?.get_placeholder(format, self.context())?;
+        if Some(raw.len()) != self.placeholder_jumbf_len {
+            return Err(Error::OtherError("raw placeholder length mismatch".into()));
+        }
+        Ok((composed, raw))
+    }
+
+    /// Signed raw JUMBF, zero-padded to the placeholder length.
+    pub(crate) fn exp_sign_raw(&self) -> Result<Vec<u8>> {
+        self.to_store()?
+            .sign_manifest(self.context(), self.placeholder_jumbf_len)
+    }
+
+    pub(crate) fn exp_compose(&self, raw: &[u8], format: &str) -> Result<Vec<u8>> {
+        Store::get_composed_manifest(raw, format, self.context())
+    }
+
+    fn exp_bmff_version(&self) -> Result<usize> {
+        let stored_label = self
+            .definition
+            .assertions
+            .iter()
+            .find(|a| a.label().contains(BmffHash::LABEL))
+            .map(|a| a.label().to_owned())
+            .ok_or(Error::NotFound)?;
+        let (_, version, _) = parse_label(&stored_label);
+        Ok(version)
+    }
+
+    /// The BmffHash's algorithm, version and exclusion list, and the hash
+    /// c2pa-rs's own resolver computes over `stream`.
+    pub(crate) fn exp_bmff_info<R: Read + Seek>(
+        &self,
+        stream: &mut R,
+    ) -> Result<(
+        String,
+        usize,
+        Vec<crate::assertions::ExclusionsMap>,
+        Vec<u8>,
+    )> {
+        let version = self.exp_bmff_version()?;
+        let mut bh = self.find_assertion::<BmffHash>(BmffHash::LABEL)?;
+        bh.set_bmff_version(version);
+        let excl = bh.exclusions().to_vec();
+        let alg = bh.alg().cloned().unwrap_or_else(|| "sha256".to_string());
+        bh.gen_hash_from_stream(stream)?;
+        let hash = bh.hash().cloned().ok_or(Error::NotFound)?;
+        Ok((alg, version, excl, hash))
+    }
+
+    /// Store a hash computed by the caller in the BmffHash assertion.
+    pub(crate) fn exp_set_bmff_hash(&mut self, hash: Vec<u8>) -> Result<()> {
+        let version = self.exp_bmff_version()?;
+        let mut bh = self.find_assertion::<BmffHash>(BmffHash::LABEL)?;
+        bh.set_bmff_version(version);
+        bh.set_hash(hash);
+        self.definition
+            .assertions
+            .retain(|a| !a.label().contains(BmffHash::LABEL));
+        let label = bh.to_assertion()?.label();
+        self.add_assertion(&label, &bh)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
@@ -3952,7 +4046,7 @@ mod tests {
         asset_handlers::bmff_io::{
             inject_manifest_into_free_box, inject_placeholder, read_bmff_c2pa_boxes,
         },
-        hash_stream_by_alg, jumbf_io,
+        jumbf_io,
         maybe_send_sync::MaybeSend,
         settings::Settings,
         utils::{
@@ -4067,6 +4161,379 @@ mod tests {
     const TEST_IMAGE_TIFF: &[u8] = include_bytes!("../tests/fixtures/test.tiff");
     const TEST_THUMBNAIL: &[u8] = include_bytes!("../tests/fixtures/thumbnail.jpg");
     const TEST_MANIFEST_CLOUD: &[u8] = include_bytes!("../tests/fixtures/cloud_manifest.c2pa");
+
+    fn json_report_reader(mut builder: Builder) -> Reader {
+        builder.set_intent(BuilderIntent::Create(DigitalSourceType::Empty));
+        let signer = test_signer(SigningAlg::Ps256);
+        let mut source = Cursor::new(include_bytes!("../tests/fixtures/C.jpg").as_slice());
+        let mut output = Cursor::new(Vec::new());
+        builder
+            .sign(signer.as_ref(), "image/jpeg", &mut source, &mut output)
+            .unwrap();
+        output.rewind().unwrap();
+        Reader::default()
+            .with_stream("image/jpeg", &mut output)
+            .unwrap()
+    }
+
+    fn json_report_assertions(
+        reader: &Reader,
+        label: &str,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let normal: serde_json::Value =
+            serde_json::from_str(&reader.json_checked().unwrap()).unwrap();
+        let detailed: serde_json::Value = serde_json::from_str(&reader.detailed_json()).unwrap();
+        let active = normal["active_manifest"].as_str().unwrap();
+        let assertion = normal["manifests"][active]["assertions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|assertion| assertion["label"] == label)
+            .unwrap();
+        (
+            assertion["data"].clone(),
+            detailed["manifests"][active]["assertion_store"][label].clone(),
+        )
+    }
+
+    #[test]
+    fn test_old_archive_rejects_compressed_entries() {
+        let mut archive = Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut archive);
+        writer
+            .start_file(
+                "manifest.json",
+                zip::write::SimpleFileOptions::DEFAULT
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        io::Write::write_all(&mut writer, b"{}").unwrap();
+        writer.finish().unwrap();
+        archive.rewind().unwrap();
+
+        assert!(matches!(
+            Builder::old_from_archive(archive),
+            Err(Error::BadParam(_))
+        ));
+    }
+
+    #[test]
+    fn json_b64_byte_markers_work_for_custom_assertions() {
+        let data = json!({
+            "bytes": "b64'YIA='",
+            "empty": "b64''",
+            "values": [96, 384],
+            "nested": [{"bytes": "b64'AP8='"}, "b64'YIA='"]
+        });
+        let mut builder = Builder::default()
+            .with_definition(
+                json!({"assertions": [
+                    {"label": "org.example.nested", "data": data},
+                    {"label": "org.example.root", "data": "b64'YIA='"},
+                    {"label": "org.example.json", "kind": "Json", "data": data}
+                ]})
+                .to_string(),
+            )
+            .unwrap();
+        builder
+            .add_assertion("org.example.added", &data)
+            .unwrap()
+            .add_assertion("org.example.added_root", &"b64'YIA='")
+            .unwrap()
+            .add_assertion_json("org.example.added_json", &data)
+            .unwrap();
+
+        let expected = crate::utils::json_b64::from_json_b64(&data).unwrap();
+        let check = |builder: &Builder| {
+            for index in [0, 3] {
+                assert!(matches!(
+                    &builder.definition.assertions[index].data,
+                    AssertionData::Cbor(value) if value == &expected
+                ));
+            }
+            for index in [1, 4] {
+                assert!(matches!(
+                    &builder.definition.assertions[index].data,
+                    AssertionData::Cbor(c2pa_cbor::Value::Bytes(bytes)) if bytes == &[96, 128]
+                ));
+            }
+            for index in [2, 5] {
+                assert!(matches!(
+                    &builder.definition.assertions[index].data,
+                    AssertionData::Json(value) if value == &data
+                ));
+            }
+        };
+        check(&builder);
+        let mut archive = Cursor::new(Vec::new());
+        builder.to_archive(&mut archive).unwrap();
+        archive.rewind().unwrap();
+        let builder = Builder::default().with_archive(&mut archive).unwrap();
+        check(&builder);
+
+        let definitions = builder.definition.assertions.clone();
+        let reader = json_report_reader(builder);
+        let claims = reader.store.claims();
+        let claim = claims.last().unwrap();
+        for definition in definitions {
+            let stored = claim
+                .claim_assertion_store()
+                .iter()
+                .find(|assertion| assertion.label() == definition.label)
+                .unwrap();
+            match &definition.data {
+                AssertionData::Cbor(expected) => {
+                    assert_eq!(stored.assertion().mime_type(), "application/cbor");
+                    let value: c2pa_cbor::Value =
+                        c2pa_cbor::from_slice(stored.assertion().data()).unwrap();
+                    assert_eq!(&value, expected);
+                }
+                AssertionData::Json(expected) => {
+                    assert_eq!(stored.assertion().mime_type(), "application/json");
+                    assert_eq!(
+                        &serde_json::from_slice::<serde_json::Value>(stored.assertion().data())
+                            .unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_reports_preserve_numeric_arrays() {
+        let data = json!({
+            "values": [96, 384],
+            "hash": [0, 255],
+            "empty": [],
+            "negative": [-1, -256],
+            "fractional": [1.5, 2.5],
+            "large": [u32::MAX],
+            "nested": [[96, 384], {"values": [0, 255]}]
+        });
+        let mut builder = Builder::default()
+            .with_definition(
+                json!({"assertions": [
+                    {"label": "org.example.nested", "data": data},
+                    {"label": "org.example.root", "data": [96, 384]},
+                    {"label": "org.example.json", "kind": "Json", "data": data}
+                ]})
+                .to_string(),
+            )
+            .unwrap();
+        builder
+            .add_assertion(
+                "c2pa.assertion.metadata",
+                &AssertionMetadata::new().set_field("values", json!([96, 384])),
+            )
+            .unwrap()
+            .add_assertion(
+                "c2pa.actions",
+                &json!({"actions": [{
+                    "action": "c2pa.created",
+                    "digitalSourceType": DigitalSourceType::Empty,
+                    "parameters": {"values": [96, 384]}
+                }]}),
+            )
+            .unwrap();
+        let display: serde_json::Value = serde_json::from_str(&builder.to_string()).unwrap();
+        assert_eq!(display["assertions"][0]["data"], data);
+        assert_eq!(display["assertions"][1]["data"], json!([96, 384]));
+        assert_eq!(display["assertions"][2]["data"], data);
+        builder
+            .add_assertion_json("org.example.unsigned", &json!([i64::MAX]))
+            .unwrap();
+
+        let reader = json_report_reader(builder);
+        for (label, expected) in [
+            ("org.example.nested", data.clone()),
+            ("org.example.root", json!([96, 384])),
+            ("org.example.json", data),
+            ("org.example.unsigned", json!([i64::MAX])),
+        ] {
+            let (normal, detailed) = json_report_assertions(&reader, label);
+            assert_eq!(normal, expected, "{label}: normal report");
+            assert_eq!(detailed, expected, "{label}: detailed report");
+            let typed: serde_json::Value = reader
+                .active_manifest()
+                .unwrap()
+                .find_assertion(label)
+                .unwrap();
+            assert_eq!(typed, expected);
+        }
+        let (normal, detailed) = json_report_assertions(&reader, "c2pa.assertion.metadata");
+        assert_eq!(normal["values"], json!([96, 384]));
+        assert_eq!(detailed["values"], json!([96, 384]));
+        let actions = reader
+            .active_manifest()
+            .unwrap()
+            .assertions
+            .iter()
+            .find(|assertion| assertion.label().starts_with("c2pa.actions"))
+            .unwrap();
+        let (normal, detailed) = json_report_assertions(&reader, actions.label());
+        assert_eq!(
+            normal["actions"][0]["parameters"]["values"],
+            json!([96, 384])
+        );
+        assert_eq!(
+            detailed["actions"][0]["parameters"]["values"],
+            json!([96, 384])
+        );
+    }
+
+    #[test]
+    fn json_reports_preserve_bytes_and_claim_hashes() {
+        #[derive(Serialize)]
+        struct Data {
+            bytes: serde_bytes::ByteBuf,
+            empty: serde_bytes::ByteBuf,
+            nested: Vec<serde_bytes::ByteBuf>,
+            values: Vec<u64>,
+        }
+        let mut builder = Builder::default();
+        builder
+            .add_assertion(
+                "org.example.bytes",
+                &Data {
+                    bytes: serde_bytes::ByteBuf::from(vec![96, 128]),
+                    empty: serde_bytes::ByteBuf::new(),
+                    nested: vec![
+                        serde_bytes::ByteBuf::from(vec![0, 255]),
+                        serde_bytes::ByteBuf::new(),
+                    ],
+                    values: vec![0, 255],
+                },
+            )
+            .unwrap()
+            .add_assertion(
+                "org.example.root",
+                &serde_bytes::ByteBuf::from(vec![96, 128]),
+            )
+            .unwrap();
+        let expected = json!({
+            "bytes": "b64'YIA='",
+            "empty": "b64''",
+            "nested": ["b64'AP8='", "b64''"],
+            "values": [0, 255]
+        });
+        let display: serde_json::Value = serde_json::from_str(&builder.to_string()).unwrap();
+        assert_eq!(display["assertions"][0]["data"], expected);
+        assert_eq!(display["assertions"][1]["data"], json!("b64'YIA='"));
+        let serialized = serde_json::to_value(&builder).unwrap();
+        assert_eq!(
+            serialized["assertions"][0]["data"]["bytes"],
+            json!([96, 128])
+        );
+        assert_eq!(
+            serialized["assertions"][0]["data"]["values"],
+            json!([0, 255])
+        );
+        let reader = json_report_reader(builder);
+        let (normal, detailed) = json_report_assertions(&reader, "org.example.bytes");
+        assert_eq!(normal, expected);
+        assert_eq!(detailed, expected);
+        let (normal, detailed) = json_report_assertions(&reader, "org.example.root");
+        assert_eq!(normal, json!("b64'YIA='"));
+        assert_eq!(detailed, json!("b64'YIA='"));
+
+        let detailed: serde_json::Value = serde_json::from_str(&reader.detailed_json()).unwrap();
+        let claims = reader.store.claims();
+        let claim = claims.last().unwrap();
+        let references = detailed["manifests"][claim.label()]["claim"]["created_assertions"]
+            .as_array()
+            .unwrap();
+        assert!(!references.is_empty());
+        for reference in references {
+            let original = claim
+                .assertions()
+                .iter()
+                .find(|assertion| reference["url"] == assertion.url())
+                .unwrap();
+            assert_eq!(
+                reference["hash"],
+                json!(crate::crypto::base64::encode_b64_wrapped(&original.hash()))
+            );
+        }
+    }
+
+    #[test]
+    fn json_reports_preserve_metadata_references() {
+        let metadata = json!({
+            "reference": {
+                "url": "https://example.test/assertion",
+                "alg": "sha256",
+                "hash": [96, 128]
+            },
+            "values": [96, 384]
+        });
+        let mut builder = Builder::default()
+            .with_definition(
+                json!({
+                    "metadata": [metadata],
+                    "ingredients": [{
+                        "title": "source",
+                        "format": "image/jpeg",
+                        "metadata": metadata
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        builder
+            .add_assertion(
+                "c2pa.assertion.metadata",
+                &serde_json::from_value::<AssertionMetadata>(metadata.clone()).unwrap(),
+            )
+            .unwrap();
+        let display: serde_json::Value = serde_json::from_str(&builder.to_string()).unwrap();
+        assert_eq!(
+            display["metadata"][0]["reference"]["hash"],
+            json!("b64'YIA='")
+        );
+        assert_eq!(
+            display["ingredients"][0]["metadata"]["reference"]["hash"],
+            json!("b64'YIA='")
+        );
+        assert_eq!(display["metadata"][0]["values"], json!([96, 384]));
+        let reader = json_report_reader(builder);
+        let (normal, detailed) = json_report_assertions(&reader, "c2pa.assertion.metadata");
+        assert_eq!(normal["reference"]["hash"], json!("b64'YIA='"));
+        assert_eq!(detailed["reference"]["hash"], json!("b64'YIA='"));
+
+        let mut serialized = serde_json::to_value(&reader).unwrap();
+        let active = serialized["active_manifest"].as_str().unwrap().to_owned();
+        serialized["manifests"][&active]["metadata"] = json!([metadata]);
+        serialized["manifests"][&active]["ingredients"][0]["metadata"] = metadata.clone();
+        let reader: Reader = serde_json::from_value(serialized).unwrap();
+        let normal: serde_json::Value =
+            serde_json::from_str(&reader.json_checked().unwrap()).unwrap();
+        let active = normal["active_manifest"].as_str().unwrap();
+        let manifest = &normal["manifests"][active];
+        assert_eq!(
+            manifest["metadata"][0]["reference"]["hash"],
+            json!("b64'YIA='")
+        );
+        assert_eq!(
+            manifest["ingredients"][0]["metadata"]["reference"]["hash"],
+            json!("b64'YIA='")
+        );
+        assert_eq!(manifest["metadata"][0]["values"], json!([96, 384]));
+        builder = Builder::default()
+            .with_definition(
+                json!({"claim_generator_info": [{
+                    "name": "test",
+                    "icon": metadata["reference"]
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+        let display: serde_json::Value = serde_json::from_str(&builder.to_string()).unwrap();
+        assert_eq!(
+            display["claim_generator_info"][0]["icon"]["hash"],
+            json!("b64'YIA='")
+        );
+    }
 
     #[test]
     /// example of creating a builder directly with a [`ManifestDefinition`]
@@ -4226,6 +4693,178 @@ mod tests {
         assert_eq!(cgi[0].version.as_deref(), Some("9.9.9"));
     }
 
+    /// A 32-byte soft binding value, supplied the only way JSON can: as an array of byte values.
+    fn soft_binding_json() -> serde_json::Value {
+        json!({
+            "alg": "com.example.watermark.1",
+            "blocks": [{ "scope": {}, "value": (0u8..32).collect::<Vec<u8>>() }]
+        })
+    }
+
+    fn soft_binding_block_value(data: &AssertionData) -> &c2pa_cbor::Value {
+        let text = |k: &str| c2pa_cbor::Value::Text(k.to_owned());
+        let map = match data {
+            AssertionData::Cbor(c2pa_cbor::Value::Map(map)) => Some(map),
+            _ => None,
+        }
+        .expect("CBOR map assertion data");
+        let block = match map.get(&text("blocks")) {
+            Some(c2pa_cbor::Value::Array(blocks)) => blocks.first(),
+            _ => None,
+        }
+        .expect("a blocks array with one block");
+        match block {
+            c2pa_cbor::Value::Map(block) => block.get(&text("value")),
+            _ => None,
+        }
+        .expect("block value")
+    }
+
+    // #2689: a soft binding block value must be a CBOR bstr, even when supplied as JSON.
+    #[test]
+    fn test_soft_binding_value_is_bstr_from_definition_json() {
+        let def: AssertionDefinition = serde_json::from_value(json!({
+            "label": "c2pa.soft-binding",
+            "data": soft_binding_json(),
+        }))
+        .unwrap();
+        assert_eq!(
+            soft_binding_block_value(&def.data),
+            &c2pa_cbor::Value::Bytes((0u8..32).collect())
+        );
+    }
+
+    #[test]
+    fn test_soft_binding_value_is_bstr_from_crjson_b64_text() {
+        let payload: Vec<u8> = (0u8..32).collect();
+        let def: AssertionDefinition = serde_json::from_value(json!({
+            "label": "c2pa.soft-binding",
+            "data": {
+                "alg": "com.example.watermark.1",
+                "blocks": [{
+                    "scope": {},
+                    "value": crate::crypto::base64::encode_b64_wrapped(&payload)
+                }]
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            soft_binding_block_value(&def.data),
+            &c2pa_cbor::Value::Bytes(payload)
+        );
+    }
+
+    #[test]
+    fn test_soft_binding_value_is_bstr_from_add_assertion_json_value() {
+        let mut builder = Builder::default();
+        builder
+            .add_assertion("c2pa.soft-binding", &soft_binding_json())
+            .unwrap();
+        builder
+            .add_assertion("c2pa.soft-binding__1", &soft_binding_json())
+            .unwrap();
+        for def in &builder.definition.assertions {
+            assert_eq!(
+                soft_binding_block_value(&def.data),
+                &c2pa_cbor::Value::Bytes((0u8..32).collect()),
+                "label {}",
+                def.label
+            );
+        }
+    }
+
+    #[test]
+    fn test_soft_binding_typed_struct_unchanged() {
+        let typed: crate::assertions::SoftBinding =
+            serde_json::from_value(soft_binding_json()).unwrap();
+        let mut builder = Builder::default();
+        builder.add_assertion("c2pa.soft-binding", &typed).unwrap();
+        assert_eq!(
+            soft_binding_block_value(&builder.definition.assertions[0].data),
+            &c2pa_cbor::Value::Bytes((0u8..32).collect())
+        );
+    }
+
+    #[test]
+    fn test_byte_like_arrays_untouched_outside_soft_binding() {
+        let mut builder = Builder::default();
+        builder
+            .add_assertion("org.example.custom", &soft_binding_json())
+            .unwrap();
+        assert!(matches!(
+            soft_binding_block_value(&builder.definition.assertions[0].data),
+            c2pa_cbor::Value::Array(_)
+        ));
+    }
+
+    #[test]
+    fn test_soft_binding_non_byte_arrays_untouched() {
+        let mut builder = Builder::default();
+        builder
+            .add_assertion(
+                "c2pa.soft-binding",
+                &json!({"alg": "com.example.watermark.1", "blocks": [{"scope": {}, "value": [1, 256, -1]}]}),
+            )
+            .unwrap();
+        assert!(matches!(
+            soft_binding_block_value(&builder.definition.assertions[0].data),
+            c2pa_cbor::Value::Array(_)
+        ));
+    }
+
+    /// Signs a JPEG with a JSON-supplied soft binding, through a builder archive round trip
+    /// (which carries byte strings as crJSON `b64'...'` text), and checks the raw manifest
+    /// bytes: the 32-byte value is encoded as a bstr (0x58 0x20).
+    #[test]
+    fn test_soft_binding_value_is_bstr_in_signed_manifest() {
+        let format = "image/jpeg";
+        let mut builder = Builder::default().with_definition(manifest_json()).unwrap();
+        builder
+            .add_ingredient_from_stream(
+                parent_json().to_string(),
+                format,
+                &mut Cursor::new(TEST_IMAGE),
+            )
+            .unwrap();
+        builder
+            .resources
+            .add("thumbnail.jpg", TEST_THUMBNAIL.to_vec())
+            .unwrap();
+        builder
+            .add_assertion("c2pa.soft-binding", &soft_binding_json())
+            .unwrap();
+
+        let mut zipped = Cursor::new(Vec::new());
+        builder.to_archive(&mut zipped).unwrap();
+        zipped.rewind().unwrap();
+        let mut builder = Builder::default().with_archive(&mut zipped).unwrap();
+
+        let mut source = Cursor::new(TEST_IMAGE);
+        let mut dest = Cursor::new(Vec::new());
+        let signer = test_signer(SigningAlg::Ps256);
+        builder
+            .sign(signer.as_ref(), format, &mut source, &mut dest)
+            .unwrap();
+
+        let out = dest.into_inner();
+        let payload: Vec<u8> = (0u8..32).collect();
+        let mut bstr = vec![0x65, b'v', b'a', b'l', b'u', b'e', 0x58, 0x20];
+        bstr.extend_from_slice(&payload);
+        let contains = |needle: &[u8]| out.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(&bstr), "soft binding value is not a CBOR bstr");
+
+        // And it still reads back as the typed assertion.
+        let reader = Reader::default()
+            .with_stream(format, Cursor::new(out))
+            .unwrap();
+        let sb: crate::assertions::SoftBinding = reader
+            .active_manifest()
+            .unwrap()
+            .find_assertion("c2pa.soft-binding")
+            .unwrap();
+        assert_eq!(sb.blocks[0].value, payload);
+    }
+
     #[test]
     fn test_builder_sign() {
         #[derive(Serialize, Deserialize)]
@@ -4383,7 +5022,9 @@ mod tests {
                                 "actions": [
                                     {
                                         "action": "c2pa.placed",
-                                        "instanceId": "123"
+                                        "parameters": {
+                                            "ingredientIds": ["123"]
+                                        }
                                     }
                                 ]
                             }
@@ -4420,7 +5061,7 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_inception_out_of_order_inception_errors() {
+    fn test_created_bucket_takes_inception_regardless_of_declaration_order() {
         #[cfg(target_os = "wasi")]
         Settings::reset().unwrap();
 
@@ -4450,12 +5091,91 @@ mod tests {
             .unwrap();
         builder.set_intent(BuilderIntent::Create(DigitalSourceType::Empty));
 
-        let err = builder.to_claim().unwrap_err();
-        assert!(
-            matches!(err, Error::BadParam(ref message)
-                if message.contains("first actions assertion")),
-            "expected a BadParam about the first actions assertion, got: {err:?}"
+        let claim = builder.to_claim().unwrap();
+
+        // The created-list assertion is correctly identified as the inception target
+        // regardless of declaration order.
+        let created_assertions = claim.created_action_assertions();
+        assert_eq!(created_assertions.len(), 1);
+        let created_actions = Actions::from_assertion(created_assertions[0].assertion()).unwrap();
+        assert_eq!(
+            created_actions.actions().first().unwrap().action(),
+            c2pa_action::CREATED
         );
+
+        // The gathered assertion is untouched.
+        let gathered_assertions = claim.gathered_action_assertions();
+        assert_eq!(gathered_assertions.len(), 1);
+        let gathered_actions = Actions::from_assertion(gathered_assertions[0].assertion()).unwrap();
+        assert_eq!(
+            gathered_actions.actions().first().unwrap().action(),
+            c2pa_action::CROPPED
+        );
+    }
+
+    #[test]
+    fn test_declared_gathered_actions_get_separate_synthesized_created_assertion() {
+        #[cfg(target_os = "wasi")]
+        Settings::reset().unwrap();
+
+        let mut builder = Builder::from_context(test_context());
+        builder
+            .add_ingredient_from_stream(parent_json(), "image/jpeg", &mut Cursor::new(TEST_IMAGE))
+            .unwrap();
+        builder
+            .add_action(Action::new(c2pa_action::CROPPED))
+            .unwrap();
+        builder.set_intent(BuilderIntent::Edit);
+
+        let claim = builder.to_claim().unwrap();
+
+        // No declared Actions assertion is marked `created: true`, so a fresh, separate
+        // created assertion is synthesized to carry the inception action.
+        let created_assertions = claim.created_action_assertions();
+        assert_eq!(created_assertions.len(), 1);
+        let created_actions = Actions::from_assertion(created_assertions[0].assertion()).unwrap();
+        assert_eq!(created_actions.actions().len(), 1);
+        assert_eq!(created_actions.actions()[0].action(), c2pa_action::OPENED);
+
+        // The original gathered assertion (from `add_action`) is untouched.
+        let gathered_assertions = claim.gathered_action_assertions();
+        assert_eq!(gathered_assertions.len(), 1);
+        let gathered_actions = Actions::from_assertion(gathered_assertions[0].assertion()).unwrap();
+        assert_eq!(gathered_actions.actions().len(), 1);
+        assert_eq!(gathered_actions.actions()[0].action(), c2pa_action::CROPPED);
+    }
+
+    #[test]
+    fn test_unsupported_claim_version_is_rejected() {
+        let signer = test_signer(SigningAlg::Ps256);
+
+        for claim_version in [1, 3] {
+            let mut builder = Builder::from_context(test_context())
+                .with_definition(json!({ "claim_version": claim_version }).to_string())
+                .unwrap();
+            let mut source = Cursor::new(TEST_IMAGE);
+            let mut dest = Cursor::new(Vec::new());
+
+            let err = builder
+                .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::BadParam(msg) if msg.contains("claim_version")),
+                "unexpected error: {err:?}"
+            );
+            assert!(dest.get_ref().is_empty());
+            assert!(builder.to_archive(&mut Cursor::new(Vec::new())).is_err());
+        }
+
+        for claim_version in [None, Some(2)] {
+            let mut builder = Builder::from_context(test_context());
+            builder.definition.claim_version = claim_version;
+            let mut source = Cursor::new(TEST_IMAGE);
+            let mut dest = Cursor::new(Vec::new());
+            builder
+                .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
+                .unwrap();
+        }
     }
 
     #[test]
@@ -4988,15 +5708,25 @@ mod tests {
         let reader = Reader::default()
             .with_stream("image/jpeg", &mut output)
             .unwrap();
+        let manifest = reader.active_manifest().unwrap();
 
-        let actions: Actions = reader
-            .active_manifest()
-            .unwrap()
-            .find_assertion(Actions::LABEL)
-            .unwrap();
+        // The auto-inserted inception action lands in its own created assertion, separate from
+        // the `c2pa.cropped` assertion declared via `add_action()` (which wasn't eligible to be
+        // the inception target). Across the two, the manifest records more than a bare
+        // `c2pa.opened`, so `allActionsIncluded` must not be forced on either one.
+        let actions_assertions: Vec<Actions> = manifest
+            .assertions()
+            .iter()
+            .filter(|a| a.label().starts_with(Actions::LABEL))
+            .map(|a| a.to_assertion().unwrap())
+            .collect();
+        assert_eq!(actions_assertions.len(), 2);
 
-        assert_eq!(actions.actions().len(), 2);
-        assert_eq!(actions.all_actions_included, None);
+        let total_actions: usize = actions_assertions.iter().map(|a| a.actions().len()).sum();
+        assert_eq!(total_actions, 2);
+        assert!(actions_assertions
+            .iter()
+            .all(|a| a.all_actions_included.is_none()));
     }
 
     // A value the caller explicitly authored into the actions assertion data is a statement
@@ -5099,7 +5829,7 @@ mod tests {
                     source_type = (DigitalSourceType::Empty.to_string())
 
                     [[builder.actions.templates]]
-                    action = (c2pa_action::COLOR_ADJUSTMENTS)
+                    action = ("c2pa.color_adjustments")
                     source_type = (DigitalSourceType::TrainedAlgorithmicData.to_string())
                 }
                 .to_string(),
@@ -5135,7 +5865,7 @@ mod tests {
                 c2pa_action::EDITED => {
                     assert_eq!(template.source_type, Some(DigitalSourceType::Empty));
                 }
-                c2pa_action::COLOR_ADJUSTMENTS => {
+                "c2pa.color_adjustments" => {
                     assert_eq!(
                         template.source_type,
                         Some(DigitalSourceType::TrainedAlgorithmicData)
@@ -5163,7 +5893,7 @@ mod tests {
                     source_type = (DigitalSourceType::Empty.to_string())
 
                     [[builder.actions.actions]]
-                    action = (c2pa_action::COLOR_ADJUSTMENTS)
+                    action = ("c2pa.color_adjustments")
                     source_type = (DigitalSourceType::TrainedAlgorithmicData.to_string())
                 }
                 .to_string(),
@@ -5198,7 +5928,7 @@ mod tests {
                 c2pa_action::EDITED => {
                     assert_eq!(action.source_type(), Some(&DigitalSourceType::Empty));
                 }
-                c2pa_action::COLOR_ADJUSTMENTS => {
+                "c2pa.color_adjustments" => {
                     assert_eq!(
                         action.source_type(),
                         Some(&DigitalSourceType::TrainedAlgorithmicData)
@@ -5207,6 +5937,134 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    fn sign_and_read_actions(builder: &mut Builder) -> Actions {
+        let mut output = Cursor::new(Vec::new());
+        builder
+            .save_to_stream("image/jpeg", &mut Cursor::new(TEST_IMAGE), &mut output)
+            .unwrap();
+
+        output.rewind().unwrap();
+        let reader = Reader::default()
+            .with_stream("image/jpeg", &mut output)
+            .unwrap();
+        assert_ne!(
+            reader.validation_state(),
+            ValidationState::Invalid,
+            "{:?}",
+            reader.validation_status()
+        );
+
+        reader
+            .active_manifest()
+            .unwrap()
+            .find_assertion(Actions::LABEL)
+            .unwrap()
+    }
+
+    fn assert_resolved_icon(icon: Option<&UriOrResource>) {
+        // The reader may present a resolved icon as a resource ref to the embedded assertion.
+        let url = match icon.expect("icon missing") {
+            UriOrResource::HashedUri(uri) => uri.url(),
+            UriOrResource::ResourceRef(resource) => resource.identifier.clone(),
+        };
+        assert!(
+            url.contains(labels::ICON),
+            "icon must reference an embedded icon assertion: {icon:?}"
+        );
+    }
+
+    #[test]
+    fn test_builder_resolves_top_level_software_agent_icons() {
+        #[cfg(target_os = "wasi")]
+        Settings::reset().unwrap();
+
+        let definition = json!({
+            "assertions": [{
+                "label": "c2pa.actions",
+                "data": {
+                    "actions": [{
+                        "action": "c2pa.created",
+                        "digitalSourceType": DigitalSourceType::Empty.to_string(),
+                        "softwareAgentIndex": 0
+                    }],
+                    "softwareAgents": [{
+                        "name": "TestApp",
+                        "icon": {"format": "image/png", "identifier": "icon.png"}
+                    }]
+                }
+            }]
+        })
+        .to_string();
+
+        let context = Context::new().with_signer(test_signer(SigningAlg::Ps256));
+        let mut builder = Builder::from_context(context)
+            .with_definition(definition.as_str())
+            .unwrap();
+        builder
+            .add_resource("icon.png", Cursor::new(b"png data"))
+            .unwrap();
+
+        let actions = sign_and_read_actions(&mut builder);
+
+        let agents = actions.software_agents().as_ref().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_resolved_icon(agents[0].icon.as_ref());
+    }
+
+    #[test]
+    fn test_builder_resolves_settings_action_icons() {
+        #[cfg(target_os = "wasi")]
+        Settings::reset().unwrap();
+
+        let settings = Settings::new()
+            .with_toml(
+                &toml::toml! {
+                    [builder.actions.auto_created_action]
+                    enabled = true
+                    source_type = (DigitalSourceType::Empty.to_string())
+
+                    [[builder.actions.templates]]
+                    action = (c2pa_action::EDITED)
+                    icon = { format = "image/png", identifier = "icon.png" }
+                    software_agent = { name = "TemplateApp", icon = { format = "image/png", identifier = "icon.png" } }
+
+                    [[builder.actions.actions]]
+                    action = (c2pa_action::EDITED)
+                    software_agent = { name = "ActionApp", icon = { format = "image/png", identifier = "icon.png" } }
+                }
+                .to_string(),
+            )
+            .unwrap();
+
+        let context = Context::new()
+            .with_settings(settings)
+            .unwrap()
+            .with_signer(test_signer(SigningAlg::Ps256));
+        let mut builder = Builder::from_context(context);
+        builder
+            .add_resource("icon.png", Cursor::new(b"png data"))
+            .unwrap();
+
+        let actions = sign_and_read_actions(&mut builder);
+
+        let templates = actions.templates().as_ref().unwrap();
+        assert_eq!(templates.len(), 1);
+        assert_resolved_icon(templates[0].icon.as_ref());
+        assert_resolved_icon(templates[0].software_agent.as_ref().unwrap().icon.as_ref());
+
+        let edited = actions
+            .actions()
+            .iter()
+            .find(|action| action.action() == c2pa_action::EDITED)
+            .unwrap();
+        let info = match edited.software_agent() {
+            Some(SoftwareAgent::ClaimGeneratorInfo(info)) => Some(info),
+            _ => None,
+        }
+        .expect("expected claim generator info software agent");
+        assert_resolved_icon(info.icon.as_ref());
     }
 
     // Per Gavin's review feedback on #2503: settings-defined actions with no inception step
@@ -5277,6 +6135,185 @@ mod tests {
         assert_eq!(
             manifest_store.active_manifest().unwrap().title().unwrap(),
             "Test_Manifest"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "unstable_structured_text")]
+    fn test_builder_sign_structured_text() {
+        let cases: &[(&str, &[u8])] = &[
+            ("text/markdown", b"# Title\n\nStructured-text body.\n"),
+            ("application/yaml", b"title: Example\nvalue: 1\n"),
+            ("application/toml", b"title = \"Example\"\n"),
+        ];
+
+        for (format, content) in cases {
+            let mut source = Cursor::new(content.to_vec());
+            let mut dest = Cursor::new(Vec::new());
+
+            let mut builder = Builder::default().with_definition(manifest_json()).unwrap();
+            builder
+                .add_ingredient_from_stream(parent_json(), format, &mut source)
+                .unwrap();
+            builder
+                .add_resource("thumbnail.jpg", Cursor::new(TEST_THUMBNAIL))
+                .unwrap();
+
+            let signer = test_signer(SigningAlg::Ps256);
+            builder
+                .sign(signer.as_ref(), format, &mut source, &mut dest)
+                .unwrap();
+
+            dest.rewind().unwrap();
+            let manifest_store = Reader::default().with_stream(format, &mut dest).unwrap();
+            assert_eq!(
+                manifest_store.validation_state(),
+                ValidationState::Trusted,
+                "signed {format} did not validate as Trusted"
+            );
+            assert_eq!(
+                manifest_store.active_manifest().unwrap().title().unwrap(),
+                "Test_Manifest"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "unstable_structured_text")]
+    fn test_tampered_structured_text_fails_validation() {
+        let mut source = Cursor::new(b"# Doc\n\nOriginal TAMPER_ME body.\n".to_vec());
+        let mut dest = Cursor::new(Vec::new());
+
+        let mut builder = Builder::default().with_definition(manifest_json()).unwrap();
+        builder
+            .add_ingredient_from_stream(parent_json(), "text/markdown", &mut source)
+            .unwrap();
+        builder
+            .add_resource("thumbnail.jpg", Cursor::new(TEST_THUMBNAIL))
+            .unwrap();
+        let signer = test_signer(SigningAlg::Ps256);
+        builder
+            .sign(signer.as_ref(), "text/markdown", &mut source, &mut dest)
+            .unwrap();
+
+        // Same-length replacement keeps byte offsets (and the manifest block)
+        // stable, so only the visible content changes.
+        let signed = String::from_utf8(dest.into_inner()).unwrap();
+        let tampered = signed.replace("TAMPER_ME", "tampered!");
+        assert_ne!(tampered, signed, "replacement must change the bytes");
+
+        let mut tampered_stream = Cursor::new(tampered.into_bytes());
+        let manifest_store = Reader::default()
+            .with_stream("text/markdown", &mut tampered_stream)
+            .unwrap();
+        assert_ne!(
+            manifest_store.validation_state(),
+            ValidationState::Trusted,
+            "tampered structured text must not validate as Trusted"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "unstable_plain_text")]
+    fn test_builder_sign_plain_text() {
+        let mut source = Cursor::new(b"Plain text provenance, end to end.\n".to_vec());
+        let mut dest = Cursor::new(Vec::new());
+
+        let mut builder = Builder::default().with_definition(manifest_json()).unwrap();
+        builder
+            .add_ingredient_from_stream(parent_json(), "text/plain", &mut source)
+            .unwrap();
+        builder
+            .add_resource("thumbnail.jpg", Cursor::new(TEST_THUMBNAIL))
+            .unwrap();
+
+        let signer = test_signer(SigningAlg::Ps256);
+        builder
+            .sign(signer.as_ref(), "text/plain", &mut source, &mut dest)
+            .unwrap();
+
+        dest.rewind().unwrap();
+        let manifest_store = Reader::default()
+            .with_stream("text/plain", &mut dest)
+            .unwrap();
+        assert_eq!(
+            manifest_store.validation_state(),
+            ValidationState::Trusted,
+            "signed text/plain did not validate as Trusted"
+        );
+        assert_eq!(
+            manifest_store.active_manifest().unwrap().title().unwrap(),
+            "Test_Manifest"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "unstable_plain_text")]
+    fn test_tampered_plain_text_fails_validation() {
+        let mut source = Cursor::new(b"Original TAMPER_ME body.\n".to_vec());
+        let mut dest = Cursor::new(Vec::new());
+
+        let mut builder = Builder::default().with_definition(manifest_json()).unwrap();
+        builder
+            .add_ingredient_from_stream(parent_json(), "text/plain", &mut source)
+            .unwrap();
+        builder
+            .add_resource("thumbnail.jpg", Cursor::new(TEST_THUMBNAIL))
+            .unwrap();
+        let signer = test_signer(SigningAlg::Ps256);
+        builder
+            .sign(signer.as_ref(), "text/plain", &mut source, &mut dest)
+            .unwrap();
+
+        // Same-length replacement keeps the wrapper's byte offset stable, so only the
+        // visible content changes.
+        let signed = String::from_utf8(dest.into_inner()).unwrap();
+        let tampered = signed.replace("TAMPER_ME", "tampered!");
+        assert_ne!(tampered, signed, "replacement must change the bytes");
+
+        let mut tampered_stream = Cursor::new(tampered.into_bytes());
+        let manifest_store = Reader::default()
+            .with_stream("text/plain", &mut tampered_stream)
+            .unwrap();
+        assert_ne!(
+            manifest_store.validation_state(),
+            ValidationState::Trusted,
+            "tampered plain text must not validate as Trusted"
+        );
+    }
+
+    /// The reason `PlainTextIO::write_cai` normalizes to NFC before embedding: content
+    /// that arrives decomposed (NFD) must still sign and validate as `Trusted`, proving
+    /// the generic raw-byte hash engine agrees with the A.8-mandated NFC hash end to end
+    /// (asset_handlers::plain_text_io has the unit-level version of this argument).
+    #[test]
+    #[cfg(feature = "unstable_plain_text")]
+    fn test_builder_sign_plain_text_nfd_input_validates_trusted() {
+        // "café" written NFD: 'e' + U+0301 combining acute accent, instead of precomposed é.
+        let nfd_source = "cafe\u{0301} notes, decomposed on disk.\n";
+        let mut source = Cursor::new(nfd_source.as_bytes().to_vec());
+        let mut dest = Cursor::new(Vec::new());
+
+        let mut builder = Builder::default().with_definition(manifest_json()).unwrap();
+        builder
+            .add_ingredient_from_stream(parent_json(), "text/plain", &mut source)
+            .unwrap();
+        builder
+            .add_resource("thumbnail.jpg", Cursor::new(TEST_THUMBNAIL))
+            .unwrap();
+        let signer = test_signer(SigningAlg::Ps256);
+        builder
+            .sign(signer.as_ref(), "text/plain", &mut source, &mut dest)
+            .unwrap();
+
+        dest.rewind().unwrap();
+        let manifest_store = Reader::default()
+            .with_stream("text/plain", &mut dest)
+            .unwrap();
+        assert_eq!(
+            manifest_store.validation_state(),
+            ValidationState::Trusted,
+            "NFD-decomposed input must still validate as Trusted"
         );
     }
 
@@ -5382,109 +6419,6 @@ mod tests {
 
         println!("{}", reader.json());
         assert_eq!(reader.validation_status(), None);
-    }
-
-    #[test]
-    fn test_builder_data_hashed_embeddable() {
-        const CLOUD_IMAGE: &[u8] = include_bytes!("../tests/fixtures/cloud.jpg");
-        let mut input_stream = Cursor::new(CLOUD_IMAGE);
-
-        let signer = test_signer(SigningAlg::Ps256);
-
-        let mut builder = Builder::default()
-            .with_definition(simple_manifest_json())
-            .unwrap();
-
-        // get a placeholder the manifest
-        let placeholder = builder
-            .data_hashed_placeholder(signer.reserve_size(), "image/jpeg")
-            .unwrap();
-
-        let mut output_stream = Cursor::new(Vec::new());
-
-        // write a jpeg file with a placeholder for the manifest (returns offset of the placeholder)
-        let offset = write_jpeg_placeholder_stream(
-            &placeholder,
-            "image/jpeg",
-            &mut input_stream,
-            &mut output_stream,
-            None,
-        )
-        .unwrap();
-
-        println!("offset: {}, size {}", offset, output_stream.get_ref().len());
-        // create an hash exclusion for the manifest
-        let exclusion = crate::HashRange::new(offset as u64, placeholder.len() as u64);
-        let exclusions = vec![exclusion];
-
-        let mut dh = DataHash::new("source_hash", "sha256");
-        dh.exclusions = Some(exclusions);
-
-        // Hash the bytes excluding the manifest we inserted
-        output_stream.rewind().unwrap();
-        let hash =
-            hash_stream_by_alg("sha256", &mut output_stream, dh.exclusions.clone(), true).unwrap();
-        dh.set_hash(hash);
-
-        // get the embeddable manifest, letting API do the hashing
-        let signed_manifest: Vec<u8> = builder
-            .sign_data_hashed_embeddable(signer.as_ref(), &dh, "image/jpeg")
-            .unwrap();
-
-        use std::io::{Seek, SeekFrom, Write};
-
-        output_stream.seek(SeekFrom::Start(offset as u64)).unwrap();
-        output_stream.write_all(&signed_manifest).unwrap();
-        output_stream.flush().unwrap();
-
-        output_stream.rewind().unwrap();
-
-        let reader = Reader::default()
-            .with_stream("image/jpeg", output_stream)
-            .unwrap();
-        println!("{reader}");
-        assert_eq!(reader.validation_status(), None);
-    }
-
-    #[test]
-    fn test_builder_data_hashed_embeddable_min() -> Result<()> {
-        let signer = test_signer(SigningAlg::Ps256);
-
-        let mut builder = Builder::default()
-            .with_definition(simple_manifest_json())
-            .unwrap();
-
-        // get a placeholder the manifest
-        let placeholder = builder
-            .data_hashed_placeholder(signer.reserve_size(), "application/c2pa")
-            .unwrap();
-
-        let offset = 0;
-        // create an hash exclusion for the manifest
-        let exclusion = crate::HashRange::new(offset as u64, placeholder.len() as u64);
-        let exclusions = vec![exclusion];
-
-        let mut dh = DataHash::new("source_hash", "sha256");
-        dh.exclusions = Some(exclusions);
-
-        // Hash the bytes excluding the manifest we inserted
-        let mut output_stream = Cursor::new(placeholder.clone());
-        let hash =
-            hash_stream_by_alg("sha256", &mut output_stream, dh.exclusions.clone(), true).unwrap();
-        dh.set_hash(hash);
-
-        // get the embeddable manifest, letting API do the hashing
-        let signed_manifest: Vec<u8> =
-            builder.sign_data_hashed_embeddable(signer.as_ref(), &dh, "application/c2pa")?;
-
-        let output_stream = Cursor::new(signed_manifest);
-
-        let reader = Reader::default()
-            .with_stream("application/c2pa", output_stream)
-            .unwrap();
-        println!("{reader}");
-        assert_eq!(reader.validation_status(), None);
-        Ok(())
     }
 
     #[test]
@@ -5747,6 +6681,49 @@ mod tests {
         Ok(())
     }
 
+    /// Regression (PR#2949): signing a JPEG that has bytes after its EOI marker
+    /// must produce a hard binding that lists and hashes those bytes as the
+    /// `c2pa.after` box (C2PA 2.5 §16.3.3.2), so the signed asset validates
+    /// rather than being rejected by its own box hash. Box-hash generation and
+    /// verification must agree on the trailer.
+    #[test]
+    fn test_box_hash_sign_verify_with_trailing_bytes() -> Result<()> {
+        let context = Context::new()
+            .with_settings(serde_json::json!({"builder": {"prefer_box_hash": true}}).to_string())?;
+
+        // A clean JPEG with arbitrary data appended after the EOI marker.
+        const TRAILER: &[u8] = b"trailing bytes not part of the JPEG image";
+        let mut asset = TEST_IMAGE_CLEAN.to_vec();
+        asset.extend_from_slice(TRAILER);
+
+        let mut builder =
+            Builder::from_context(context).with_definition(simple_manifest_json().as_str())?;
+
+        let signer = test_signer(SigningAlg::Ed25519);
+        let mut source = Cursor::new(asset);
+        let mut dest = Cursor::new(Vec::new());
+        builder.sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)?;
+
+        // The signer must have preserved the trailer (otherwise the scenario is
+        // not exercised), and it must be hashed by a `c2pa.after` box.
+        let signed = dest.get_ref().clone();
+        assert!(
+            signed.ends_with(TRAILER),
+            "signing must preserve bytes after EOI"
+        );
+
+        dest.rewind()?;
+        let reader = Reader::default().with_stream("image/jpeg", &mut dest)?;
+        assert_eq!(
+            reader.validation_state(),
+            ValidationState::Trusted,
+            "a box-hash-signed JPEG with trailing bytes must validate: {:?}",
+            reader.validation_status()
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn test_hash_type() -> Result<()> {
         let builder = Builder::default().with_definition(simple_manifest_json())?;
@@ -5890,9 +6867,7 @@ mod tests {
         let reader = Reader::default().with_stream("image/jpeg", output_stream)?;
         println!("{reader}");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
-        // 7. Workflow complete. Reader::from_stream loads the asset but the manifest assertion
-        // list may not expose DataHash the same way; the full embed-then-read flow is covered
-        // by test_builder_data_hashed_embeddable which uses write_jpeg_placeholder_stream the same way.
+        // 7. The embedded manifest validates successfully after reading the completed asset.
         assert!(!signed_manifest.is_empty());
 
         Ok(())
@@ -6054,6 +7029,78 @@ mod tests {
         Ok(())
     }
 
+    /// Signing BMFF with Merkle tree settings embeds the Merkle maps and, when proofs
+    /// are requested, the proof boxes after the last `mdat`. A signed result also
+    /// re-signs, replacing its proofs.
+    #[test]
+    fn test_builder_signs_bmff_with_merkle_settings() -> Result<()> {
+        use crate::utils::{test::test_context, test_signer::test_signer};
+
+        const C2PA_UUID: [u8; 16] = [
+            0xd8, 0xfe, 0xc3, 0xd6, 0x1b, 0x0e, 0x48, 0x3c, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7e,
+            0xc4, 0x81,
+        ];
+
+        fn merkle_proof_boxes(data: &[u8]) -> usize {
+            let mut pattern = C2PA_UUID.to_vec();
+            pattern.extend_from_slice(&[0; 4]);
+            pattern.extend_from_slice(b"merkle\0");
+            data.windows(pattern.len())
+                .filter(|w| *w == pattern.as_slice())
+                .count()
+        }
+
+        fn sign(source: &[u8], max_proofs: i64) -> Result<Vec<u8>> {
+            let context = test_context()
+                .with_settings_value("core.merkle_tree_chunk_size_in_kb", 1)?
+                .with_settings_value("core.merkle_tree_max_proofs", max_proofs)?;
+            let mut builder =
+                Builder::from_context(context).with_definition(simple_manifest_json().as_str())?;
+            let signer = test_signer(SigningAlg::Ps256);
+            let mut output = Cursor::new(Vec::new());
+            builder.sign(
+                signer.as_ref(),
+                "video/mp4",
+                &mut Cursor::new(source),
+                &mut output,
+            )?;
+            Ok(output.into_inner())
+        }
+
+        fn assert_valid(data: &[u8]) -> Result<()> {
+            let reader =
+                Reader::from_context(test_context()).with_stream("video/mp4", Cursor::new(data))?;
+            assert!(
+                matches!(
+                    reader.validation_state(),
+                    ValidationState::Valid | ValidationState::Trusted
+                ),
+                "{:?}",
+                reader.validation_status()
+            );
+            Ok(())
+        }
+
+        for max_proofs in [0, 5] {
+            let signed = sign(TEST_VIDEO_MP4, max_proofs)?;
+            assert_valid(&signed)?;
+            assert!(signed.windows(6).any(|w| w == b"merkle"));
+            assert_eq!(merkle_proof_boxes(&signed) > 0, max_proofs > 0);
+        }
+
+        // The proofs of an already signed asset are replaced, not duplicated. (The
+        // legacy BMFF writer cannot re-sign a file that has Merkle boxes.)
+        #[cfg(feature = "unstable_asset_io")]
+        {
+            let signed = sign(TEST_VIDEO_MP4, 5)?;
+            let resigned = sign(&signed, 5)?;
+            assert_valid(&resigned)?;
+            assert_eq!(merkle_proof_boxes(&resigned), merkle_proof_boxes(&signed));
+        }
+
+        Ok(())
+    }
+
     /// Simulates a client that hashes mdat chunks while writing, then hands those
     /// hashes to the SDK so it can construct the Merkle tree without re-reading the
     /// (potentially multi-gigabyte) mdat content.
@@ -6171,39 +7218,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_builder_box_hashed_embeddable_min() {
-        let mut reader = Cursor::new("");
-        let c2pa_io = jumbf_io::get_assetio_handler("application/c2pa").unwrap();
-        let box_mapper = c2pa_io.asset_box_hash_ref().unwrap();
-        let boxes = box_mapper.get_box_map(&mut reader).unwrap();
-        // Create the BoxHash object
-        let bh = BoxHash::from_box_map(boxes);
-        // And generate the box hashes
-        //bh.generate_box_hash_from_stream(&mut reader, "sha256", box_mapper, true).unwrap();
-
-        let mut builder = Builder::default()
-            .with_definition(simple_manifest_json())
-            .unwrap();
-        builder.add_assertion(labels::BOX_HASH, &bh).unwrap();
-
-        let signer = test_signer(SigningAlg::Ps256);
-
-        let manifest_bytes = builder
-            .sign_box_hashed_embeddable(signer.as_ref(), "application/c2pa")
-            .unwrap();
-
-        let output_stream = Cursor::new(manifest_bytes);
-
-        let reader = Reader::default()
-            .with_stream("application/c2pa", output_stream)
-            .unwrap();
-        println!("{reader}");
-        assert_eq!(reader.validation_status(), None);
-    }
-
     #[c2pa_test_async]
-    #[cfg(target_arch = "wasm32")]
     async fn test_builder_box_hashed_embeddable() {
         use crate::{
             asset_handlers::jpeg_io::JpegIO,
@@ -6225,10 +7240,14 @@ mod tests {
 
         let signer = crate::utils::test_signer::async_test_signer(SigningAlg::Ed25519);
 
-        let manifest_bytes = builder
-            .sign_box_hashed_embeddable_async(signer.as_ref(), "image/jpeg")
+        let context = builder.context().clone();
+        let mut store = builder.to_store().unwrap();
+        let manifest_bytes = store
+            .get_box_hashed_embeddable_manifest_async(&signer, &context)
             .await
             .unwrap();
+        let manifest_bytes =
+            Store::get_composed_manifest(&manifest_bytes, "image/jpeg", &context).unwrap();
 
         // insert manifest into output asset
         let jpeg_io = JpegIO {};
@@ -6249,81 +7268,27 @@ mod tests {
         // write composed bytes
         out_stream.write_all(&manifest_bytes).unwrap();
 
-        // write bytes after
+        // skip the asset's old manifest, then write bytes after
+        input_stream
+            .seek(std::io::SeekFrom::Current(
+                i64::try_from(cai_loc.length).unwrap(),
+            ))
+            .unwrap();
         let mut after_buf = Vec::new();
         input_stream.read_to_end(&mut after_buf).unwrap();
         out_stream.write_all(&after_buf).unwrap();
 
         out_stream.rewind().unwrap();
 
-        let _reader = Reader::default()
+        let reader = Reader::default()
             .with_stream_async("image/jpeg", out_stream)
             .await
             .unwrap();
-        //println!("{reader}");
-        assert_eq!(_reader.validation_status(), None);
-    }
-
-    #[c2pa_test_async]
-    #[cfg(any(target_arch = "wasm32", feature = "file_io"))]
-    async fn test_builder_box_hashed_embeddable_with_exclusions() {
-        use crate::{
-            asset_handlers::jpeg_io::JpegIO,
-            asset_io::{C2paWriter, ObjectType},
-        };
-        const BOX_HASH_IMAGE: &[u8] = include_bytes!("../tests/fixtures/boxhash.jpg");
-        const BOX_HASH: &[u8] = include_bytes!("../tests/fixtures/boxhash_with_exclusion.json");
-
-        let mut input_stream = Cursor::new(BOX_HASH_IMAGE);
-
-        // get saved box hash settings
-        let box_hash: BoxHash = serde_json::from_slice(BOX_HASH).unwrap();
-
-        let mut builder = Builder::default()
-            .with_definition(simple_manifest_json())
-            .unwrap();
-
-        builder.add_assertion(labels::BOX_HASH, &box_hash).unwrap();
-
-        let signer = crate::utils::test_signer::async_test_signer(SigningAlg::Ed25519);
-
-        let manifest_bytes = builder
-            .sign_box_hashed_embeddable_async(signer.as_ref(), "image/jpeg")
-            .await
-            .unwrap();
-
-        // insert manifest into output asset
-        let jpeg_io = JpegIO {};
-        let ol = jpeg_io.get_object_locations(&mut input_stream).unwrap();
-        input_stream.rewind().unwrap();
-
-        let cai_loc = ol.iter().find(|o| o.htype == ObjectType::C2pa).unwrap();
-
-        // build new asset in memory inserting new manifest
-        let outbuf = Vec::new();
-        let mut out_stream = Cursor::new(outbuf);
-
-        // write before
-        let mut before = vec![0u8; usize::try_from(cai_loc.offset).unwrap()];
-        input_stream.read_exact(before.as_mut_slice()).unwrap();
-        out_stream.write_all(&before).unwrap();
-
-        // write composed bytes
-        out_stream.write_all(&manifest_bytes).unwrap();
-
-        // write bytes after
-        let mut after_buf = Vec::new();
-        input_stream.read_to_end(&mut after_buf).unwrap();
-        out_stream.write_all(&after_buf).unwrap();
-
-        out_stream.rewind().unwrap();
-
-        let _reader = Reader::default()
-            .with_stream_async("image/jpeg", out_stream)
-            .await
-            .unwrap();
-        //println!("{reader}");
-        assert_eq!(_reader.validation_status(), None);
+        assert_eq!(
+            reader.active_manifest().unwrap().title(),
+            Some("Test_Manifest")
+        );
+        assert_eq!(reader.validation_status(), None);
     }
 
     #[cfg(feature = "file_io")]
@@ -6585,26 +7550,15 @@ mod tests {
         // println!("{manifest_store}");
     }
 
-    #[test]
-    fn test_composed_manifest() {
-        let manifest: &[u8; 4] = b"abcd";
-        let format = "image/jpeg";
-        let composed = Builder::composed_manifest(manifest, format).unwrap();
-        assert_eq!(composed.len(), 16);
-    }
-
     /// example of creating a builder directly with a [`ManifestDefinition`]
     #[c2pa_test_async]
     /// test if the sdk can add a cloud ingredient retrieved from a stream and a cloud manifest
     // This works with or without the fetch_remote_manifests feature
     async fn test_add_cloud_ingredient() {
-        crate::settings::reset_default_settings().ok();
-
         let mut input = Cursor::new(TEST_IMAGE_CLEAN);
         let mut cloud_image = Cursor::new(TEST_IMAGE_CLOUD);
 
         let definition = ManifestDefinition {
-            claim_version: Some(1),
             claim_generator_info: [ClaimGeneratorInfo::default()].to_vec(),
             format: "image/jpeg".to_string(),
             title: Some("Test_Manifest".to_string()),
@@ -6621,6 +7575,8 @@ mod tests {
         let mut builder = Builder::from_context(context)
             .with_definition(definition)
             .unwrap();
+        // A v2 claim must start with a created or opened action.
+        builder.set_intent(BuilderIntent::Edit);
 
         let parent_json = json!({
             "title": "Parent Test",
@@ -6959,7 +7915,9 @@ mod tests {
 
     #[test]
     fn test_redaction_assertion_via_archive() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
+        let _settings = Settings::new()
+            .with_toml(include_str!("../tests/fixtures/test_settings.toml"))
+            .unwrap();
         setup_logger();
 
         const ASSERTION_LABEL: &str = "stds.schema-org.CreativeWork";
@@ -7059,7 +8017,9 @@ mod tests {
 
         // Verify
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         //println!("{reader}");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
@@ -7077,7 +8037,9 @@ mod tests {
     #[cfg(feature = "add_thumbnails")]
     #[test]
     fn test_redaction_thumbnails_via_archive() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
+        let _settings = Settings::new()
+            .with_toml(include_str!("../tests/fixtures/test_settings.toml"))
+            .unwrap();
         setup_logger();
 
         const ASSERTION_LABEL: &str = "stds.schema-org.CreativeWork";
@@ -7159,7 +8121,9 @@ mod tests {
 
         // Discover all thumbnail assertion labels from the ingredient manifest in the archive
         archive_stream.set_position(0);
-        let archive_reader = Reader::from_stream("application/c2pa", &mut archive_stream).unwrap();
+        let archive_reader = Reader::default()
+            .with_stream("application/c2pa", &mut archive_stream)
+            .unwrap();
 
         // Find all thumbnail assertion labels across all manifests in the archive
         let mut thumbnail_labels: Vec<String> = Vec::new();
@@ -7206,7 +8170,9 @@ mod tests {
 
         // Verify
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         //println!("{reader}");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
@@ -7247,7 +8213,9 @@ mod tests {
     #[cfg(feature = "add_thumbnails")]
     #[test]
     fn test_redaction_thumbnails_local_resource_id() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
+        let _settings = Settings::new()
+            .with_toml(include_str!("../tests/fixtures/test_settings.toml"))
+            .unwrap();
         setup_logger();
 
         // Sign the clean image so it carries a manifest with an auto-generated thumbnail.
@@ -7275,8 +8243,9 @@ mod tests {
 
         // Read the signed image to discover the manifest label and thumbnail URIs.
         signed.set_position(0);
-        let parent_reader =
-            Reader::from_stream("image/jpeg", &mut signed).expect("read parent manifest");
+        let parent_reader = Reader::default()
+            .with_stream("image/jpeg", &mut signed)
+            .expect("read parent manifest");
 
         let parent_label = parent_reader
             .active_manifest()
@@ -7348,7 +8317,9 @@ mod tests {
             .expect("combiner sign");
 
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
         // The ingredient manifest's thumbnail should be gone.
@@ -7376,7 +8347,9 @@ mod tests {
 
     #[test]
     fn test_redaction_assertion_two_ingredients_via_archive() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
+        let _settings = Settings::new()
+            .with_toml(include_str!("../tests/fixtures/test_settings.toml"))
+            .unwrap();
         setup_logger();
 
         const ASSERTION_LABEL: &str = "stds.schema-org.CreativeWork";
@@ -7550,7 +8523,9 @@ mod tests {
 
         // Verify
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         //println!("{reader}");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
@@ -7575,7 +8550,6 @@ mod tests {
     #[cfg(feature = "add_thumbnails")]
     #[test]
     fn test_redaction_thumbnails_two_ingredients_via_archive() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
         setup_logger();
 
         const ASSERTION_LABEL: &str = "stds.schema-org.CreativeWork";
@@ -7722,8 +8696,9 @@ mod tests {
 
         // Discover all thumbnail assertion labels from both archives
         archive1_stream.set_position(0);
-        let archive1_reader =
-            Reader::from_stream("application/c2pa", &mut archive1_stream).unwrap();
+        let archive1_reader = Reader::default()
+            .with_stream("application/c2pa", &mut archive1_stream)
+            .unwrap();
 
         let mut thumbnail_labels1: Vec<String> = Vec::new();
         for manifest in archive1_reader.iter_manifests() {
@@ -7741,8 +8716,9 @@ mod tests {
         );
 
         archive2_stream.set_position(0);
-        let archive2_reader =
-            Reader::from_stream("application/c2pa", &mut archive2_stream).unwrap();
+        let archive2_reader = Reader::default()
+            .with_stream("application/c2pa", &mut archive2_stream)
+            .unwrap();
 
         let mut thumbnail_labels2: Vec<String> = Vec::new();
         for manifest in archive2_reader.iter_manifests() {
@@ -7791,7 +8767,9 @@ mod tests {
 
         // Verify
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         //println!("{reader}");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
@@ -7844,7 +8822,6 @@ mod tests {
     #[cfg(feature = "add_thumbnails")]
     #[test]
     fn test_redaction_combined_assertions_and_thumbnails() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
         setup_logger();
 
         const ASSERTION_LABEL: &str = "stds.schema-org.CreativeWork";
@@ -7885,7 +8862,9 @@ mod tests {
 
         // Read parent to discover manifest label and thumbnail URIs
         dest.set_position(0);
-        let parent_reader = Reader::from_stream("image/jpeg", &mut dest).unwrap();
+        let parent_reader = Reader::default()
+            .with_stream("image/jpeg", &mut dest)
+            .unwrap();
 
         let thumbnail_labels: Vec<String> = parent_reader
             .active_manifest()
@@ -7943,7 +8922,9 @@ mod tests {
             .expect("combiner sign");
 
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
         let parent = reader.get_manifest(&ing_label).unwrap();
@@ -8171,7 +9152,6 @@ mod tests {
     #[cfg(feature = "add_thumbnails")]
     #[test]
     fn test_redaction_combined_assertions_and_thumbnails_via_archive() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
         setup_logger();
 
         const ASSERTION_LABEL: &str = "stds.schema-org.CreativeWork";
@@ -8234,7 +9214,9 @@ mod tests {
 
         // Discover thumbnail labels from archive
         archive_stream.set_position(0);
-        let archive_reader = Reader::from_stream("application/c2pa", &mut archive_stream).unwrap();
+        let archive_reader = Reader::default()
+            .with_stream("application/c2pa", &mut archive_stream)
+            .unwrap();
         let mut thumbnail_labels: Vec<String> = Vec::new();
         for manifest in archive_reader.iter_manifests() {
             for href in manifest.assertion_references() {
@@ -8297,7 +9279,9 @@ mod tests {
             .expect("combiner sign");
 
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
         let active = reader.active_manifest().unwrap();
@@ -8347,7 +9331,6 @@ mod tests {
     #[cfg(feature = "add_thumbnails")]
     #[test]
     fn test_redaction_combined_assertions_and_thumbnails_two_archives() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
         setup_logger();
 
         const ASSERTION_LABEL: &str = "stds.schema-org.CreativeWork";
@@ -8466,8 +9449,9 @@ mod tests {
 
         // Discover thumbnails from both archives
         archive1_stream.set_position(0);
-        let archive1_reader =
-            Reader::from_stream("application/c2pa", &mut archive1_stream).unwrap();
+        let archive1_reader = Reader::default()
+            .with_stream("application/c2pa", &mut archive1_stream)
+            .unwrap();
         let mut thumbnail_labels1: Vec<String> = Vec::new();
         for manifest in archive1_reader.iter_manifests() {
             for href in manifest.assertion_references() {
@@ -8484,8 +9468,9 @@ mod tests {
         );
 
         archive2_stream.set_position(0);
-        let archive2_reader =
-            Reader::from_stream("application/c2pa", &mut archive2_stream).unwrap();
+        let archive2_reader = Reader::default()
+            .with_stream("application/c2pa", &mut archive2_stream)
+            .unwrap();
         let mut thumbnail_labels2: Vec<String> = Vec::new();
         for manifest in archive2_reader.iter_manifests() {
             for href in manifest.assertion_references() {
@@ -8568,7 +9553,9 @@ mod tests {
             .expect("combiner sign");
 
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
         let active = reader.active_manifest().unwrap();
@@ -8747,7 +9734,6 @@ mod tests {
     #[cfg(feature = "add_thumbnails")]
     #[test]
     fn test_redact_claim_thumbnail_via_update() {
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
         setup_logger();
 
         // Start from an image and sign to prepare a test asset
@@ -8774,7 +9760,9 @@ mod tests {
             .unwrap();
 
         dest.set_position(0);
-        let parent_reader = Reader::from_stream("jpeg", &mut dest).expect("read parent");
+        let parent_reader = Reader::default()
+            .with_stream("jpeg", &mut dest)
+            .expect("read parent");
         assert_eq!(parent_reader.validation_state(), ValidationState::Trusted);
         let parent_manifest_label = parent_reader.active_label().unwrap().to_string();
         let parent_manifest = parent_reader.active_manifest().unwrap();
@@ -8821,7 +9809,9 @@ mod tests {
 
         // Verify: no dangling references, no validation errors.
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read result");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read result");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
         let parent = reader.get_manifest(&parent_manifest_label).unwrap();
@@ -8897,18 +9887,10 @@ mod tests {
 
         // Step 1: Build a v1 manifest with an ingredient that has a thumbnail.
         // In a v1 claim, the ingredient thumbnail is stored in a databox, and
-        // we need that to verify that redaction in this case.
+        // we need that to verify that redaction in this case. The Builder can
+        // no longer sign v1 claims, so go through the claim and store directly.
         let mut parent_source = Cursor::new(TEST_IMAGE);
         let mut clean_source = Cursor::new(TEST_IMAGE_CLEAN);
-
-        let mut v1_builder = Builder {
-            definition: ManifestDefinition {
-                claim_version: Some(1),
-                title: Some("V1 Parent".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
 
         // Add an ingredient with an explicit thumbnail so it ends up in a databox
         let mut ingredient = Ingredient::from_json(&parent_json()).unwrap();
@@ -8918,18 +9900,27 @@ mod tests {
         ingredient
             .set_thumbnail("image/jpeg", TEST_THUMBNAIL.to_vec())
             .unwrap();
-        v1_builder.add_ingredient(ingredient);
 
         let signer = test_signer(SigningAlg::Ps256);
+        let shared_context = Arc::new(test_context());
+        let mut v1_claim =
+            Claim::new("v1 parent", Some("contentauth"), 1).with_context(shared_context.clone());
+        ingredient
+            .add_to_claim(&mut v1_claim, None, None, &shared_context)
+            .unwrap();
+        let mut v1_store = Store::from_context(&shared_context);
+        v1_store.commit_claim(v1_claim).unwrap();
+
         let mut v1_output = Cursor::new(Vec::new());
-        v1_builder
-            .sign(
-                signer.as_ref(),
+        v1_store
+            .save_to_stream(
                 "image/jpeg",
                 &mut clean_source,
                 &mut v1_output,
+                signer.as_ref(),
+                &shared_context,
             )
-            .expect("v1 builder sign");
+            .expect("v1 store sign");
 
         // Verify the v1 asset has a databox thumbnail in the ingredient
         v1_output.set_position(0);
@@ -9815,7 +10806,6 @@ mod tests {
     fn test_redact_ingredient_thumbnail_only() {
         // Redact an ingredient thumbnail (c2pa.thumbnail.ingredient.*),
         // verify claim thumbnail untouched.
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
         setup_logger();
 
         // Sign clean image (auto-generates claim thumbnail).
@@ -9875,7 +10865,9 @@ mod tests {
 
         // Find ingredient thumbnail labels only (not claim thumbnails).
         archive_stream.set_position(0);
-        let archive_reader = Reader::from_stream("application/c2pa", &mut archive_stream).unwrap();
+        let archive_reader = Reader::default()
+            .with_stream("application/c2pa", &mut archive_stream)
+            .unwrap();
         let mut ingredient_thumb_labels: Vec<String> = Vec::new();
         let mut claim_thumb_labels: Vec<String> = Vec::new();
         for manifest in archive_reader.iter_manifests() {
@@ -9920,7 +10912,9 @@ mod tests {
 
         // Verify: ingredient thumbnails redacted, claim thumbnails (if any) survive.
         output.set_position(0);
-        let reader = Reader::from_stream("jpeg", &mut output).expect("read combined");
+        let reader = Reader::default()
+            .with_stream("jpeg", &mut output)
+            .expect("read combined");
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
         let parent = reader.get_manifest(&ing_label).unwrap();
         for assertion in parent.assertions() {
@@ -9947,7 +10941,6 @@ mod tests {
     fn test_redact_claim_thumbnail_with_auto_thumbnail_enabled() {
         // Redact parent claim thumbnail; child has add_thumbnails feature ON.
         // Verify the redacted thumbnail is not re-imported into the child manifest.
-        Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml")).unwrap();
         setup_logger();
 
         // Sign with auto-thumbnail.
@@ -9968,7 +10961,9 @@ mod tests {
             .expect("parent sign");
 
         dest.set_position(0);
-        let parent_reader = Reader::from_stream("image/jpeg", &mut dest).expect("read parent");
+        let parent_reader = Reader::default()
+            .with_stream("image/jpeg", &mut dest)
+            .expect("read parent");
         let parent_label = parent_reader.active_label().unwrap().to_string();
         // Find a claim thumbnail label.
         let parent_manifest = parent_reader.get_manifest(&parent_label).unwrap();
@@ -10118,6 +11113,41 @@ mod tests {
         assert!(mime_types.contains(&"image/heif".to_string()));
     }
 
+    /// `format: "none"` on the definition's thumbnail must suppress the claim thumbnail.
+    #[test]
+    fn test_thumbnail_format_none_suppresses_claim_thumbnail() {
+        let build = |thumbnail: serde_json::Value| {
+            let mut builder = Builder::from_context(test_context())
+                .with_definition(
+                    json!({
+                        "format": "image/jpeg",
+                        "thumbnail": thumbnail,
+                        "assertions": [{
+                            "label": "c2pa.actions.v2",
+                            "data": { "actions": [{
+                                "action": "c2pa.created",
+                                "digitalSourceType": "http://c2pa.org/digitalsourcetype/empty"
+                            }]}
+                        }]
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            builder
+                .add_resource("thumbnail.jpg", Cursor::new(TEST_THUMBNAIL))
+                .unwrap();
+            builder.to_claim().unwrap()
+        };
+
+        // Control: a real thumbnail ref is added to the claim.
+        let claim = build(json!({ "format": "image/jpeg", "identifier": "thumbnail.jpg" }));
+        assert!(claim.thumbnail().is_some());
+
+        // "none" skips it, even though the resource exists.
+        let claim = build(json!({ "format": "none", "identifier": "thumbnail.jpg" }));
+        assert!(claim.thumbnail().is_none());
+    }
+
     #[cfg(all(feature = "add_thumbnails", feature = "file_io"))]
     #[test]
     fn test_to_archive_and_from_archive_with_ingredient_thumbnail() {
@@ -10157,9 +11187,8 @@ mod tests {
 
     /// `set_thumbnail` stores the format verbatim, bypassing `format_to_mime`.
     #[test]
-    fn test_set_thumbnail_uppercase_mime_v1_claim() {
+    fn test_set_thumbnail_uppercase_mime() {
         let definition = ManifestDefinition {
-            claim_version: Some(1),
             claim_generator_info: [ClaimGeneratorInfo::default()].to_vec(),
             format: "image/jpeg".to_string(),
             title: Some("Test_Manifest".to_string()),
@@ -10177,23 +11206,13 @@ mod tests {
             .expect("thumbnail should be set");
 
         let claim = builder.to_claim().expect("claim should build");
-        let labels: Vec<String> = claim
+        let thumbnail_assertion = claim
             .claim_assertion_store()
             .iter()
-            .map(|a| a.label_raw())
-            .collect();
+            .find(|a| a.label_raw().contains(labels::CLAIM_THUMBNAIL))
+            .expect("expected a claim thumbnail assertion");
 
-        assert!(
-            labels
-                .iter()
-                .any(|l| l.contains(labels::JPEG_CLAIM_THUMBNAIL)),
-            "expected a {} assertion, got: {labels:?}",
-            labels::JPEG_CLAIM_THUMBNAIL
-        );
-        assert!(
-            !labels.iter().any(|l| l.contains("IMAGE/JPEG")),
-            "uppercase format leaked into an assertion label: {labels:?}"
-        );
+        assert_eq!(thumbnail_assertion.assertion().content_type(), "image/jpeg");
     }
 
     #[test]
@@ -10216,6 +11235,41 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_with_archive_rejects_v1_claim() {
+        let context = test_context();
+        let (jumbf, _) =
+            Store::load_jumbf_from_stream("image/jpeg", &mut Cursor::new(TEST_IMAGE), &context)
+                .unwrap();
+
+        let result = Builder::from_context(context).with_archive(Cursor::new(jumbf));
+        assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
+    }
+
+    #[test]
+    fn test_with_archive_rejects_v1_zip_archive() {
+        use std::io::Write as _;
+
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "manifest.json",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer
+            .write_all(
+                br#"{"claim_version":1,"title":"Legacy","format":"application/octet-stream","instance_id":"xmp:iid:1","ingredients":[],"assertions":[],"no_embed":false,"timestamp_manifest_labels":[]}"#,
+            )
+            .unwrap();
+        let zip = writer.finish().unwrap();
+
+        let result = Builder::default().with_archive(zip);
+        assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
     }
 
     #[test]
@@ -10385,6 +11439,228 @@ mod tests {
         Ok(())
     }
 
+    fn stale_ingredient_archive(nested: bool) -> Result<Vec<u8>> {
+        fn clear_failures(ingredient: &Ingredient) -> Result<Ingredient> {
+            let mut results = serde_json::to_value(ingredient.validation_results())?;
+            results["activeManifest"]["failure"] = json!([]);
+            results["ingredientDeltas"] = json!([]);
+            let mut stale = Ingredient::from_json(
+                &json!({
+                    "title": "Stale ingredient",
+                    "format": "image/jpeg",
+                    "label": "stale",
+                    "instance_id": ingredient.instance_id(),
+                    "active_manifest": ingredient.active_manifest(),
+                    "validation_results": results,
+                })
+                .to_string(),
+            )?;
+            stale.set_manifest_data(
+                ingredient
+                    .manifest_data()
+                    .expect("manifest bytes")
+                    .into_owned(),
+            )?;
+            Ok(stale)
+        }
+
+        let mut context = test_context();
+        context.settings_mut().builder.generate_c2pa_archive = Some(true);
+        context.settings_mut().verify.verify_after_sign = false;
+        let context = context.into_shared();
+        let signer = test_signer(SigningAlg::Ps256);
+        let mut source_builder =
+            Builder::from_shared_context(&context).with_definition(simple_manifest_json())?;
+        source_builder.add_assertion(
+            "c2pa.soft-binding",
+            &json!({
+                "alg": "com.example.watermark.1",
+                "blocks": [{"scope": {}, "value": 42}],
+            }),
+        )?;
+        assert!(matches!(
+            soft_binding_block_value(
+                &source_builder
+                    .definition
+                    .assertions
+                    .iter()
+                    .find(|assertion| assertion.label == "c2pa.soft-binding")
+                    .expect("soft binding assertion")
+                    .data
+            ),
+            c2pa_cbor::Value::Integer(_)
+        ));
+        let claim = source_builder.to_claim()?;
+        assert!(
+            crate::assertions::SoftBinding::from_assertion(
+                claim.soft_binding_assertions()[0].assertion()
+            )
+            .is_err(),
+            "fixture must fail soft-binding decoding"
+        );
+        let mut source = Cursor::new(Vec::new());
+        source_builder.sign(
+            signer.as_ref(),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+            &mut source,
+        )?;
+
+        let mut archive_builder = Builder::from_shared_context(&context);
+        let ingredient = archive_builder.add_ingredient_from_stream(
+            r#"{"label":"stale"}"#,
+            "image/jpeg",
+            &mut source,
+        )?;
+        assert!(ingredient
+            .validation_status()
+            .expect("malformed soft binding")
+            .iter()
+            .any(|status| status.code() == crate::validation_status::CLAIM_MALFORMED));
+        let stale = clear_failures(ingredient)?;
+        archive_builder.definition.ingredients[0] = stale;
+
+        if nested {
+            let mut intermediate = Cursor::new(Vec::new());
+            archive_builder.sign(
+                signer.as_ref(),
+                "image/jpeg",
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut intermediate,
+            )?;
+            archive_builder = Builder::from_shared_context(&context);
+            let ingredient = archive_builder.add_ingredient_from_stream(
+                r#"{"label":"stale"}"#,
+                "image/jpeg",
+                &mut intermediate,
+            )?;
+            let stale = clear_failures(ingredient)?;
+            archive_builder.definition.ingredients[0] = stale;
+        }
+
+        let mut archive = Cursor::new(Vec::new());
+        archive_builder.write_ingredient_archive("stale", &mut archive)?;
+        Ok(archive.into_inner())
+    }
+
+    #[test]
+    fn test_archive_revalidates_stale_ingredient_results() -> Result<()> {
+        use crate::validation_status::{ASSERTION_DATAHASH_MATCH, CLAIM_MALFORMED};
+
+        let context = test_context().into_shared();
+        assert!(context.settings().verify.verify_after_sign);
+        let signer = test_signer(SigningAlg::Ps256);
+        for nested in [false, true] {
+            let archive = stale_ingredient_archive(nested)?;
+            for format in [None, Some("c2pa"), Some("application/c2pa")] {
+                let mut builder = Builder::from_shared_context(&context);
+                let mut stream = Cursor::new(&archive);
+                let ingredient = match format {
+                    None => builder.add_ingredient_from_archive(&mut stream)?,
+                    Some(format) => {
+                        builder.add_ingredient_from_stream("{}", format, &mut stream)?
+                    }
+                };
+                let results = ingredient.validation_results().expect("refreshed results");
+                let active = results.active_manifest().expect("active results");
+                assert!(active
+                    .success()
+                    .iter()
+                    .any(|status| status.code() == ASSERTION_DATAHASH_MATCH));
+                if nested {
+                    assert!(results
+                        .ingredient_deltas()
+                        .expect("nested validation deltas")
+                        .iter()
+                        .any(|delta| delta
+                            .validation_deltas()
+                            .failure()
+                            .iter()
+                            .any(|status| status.code() == CLAIM_MALFORMED)));
+                } else {
+                    assert!(active
+                        .failure()
+                        .iter()
+                        .any(|status| status.code() == CLAIM_MALFORMED));
+                }
+                assert!(ingredient
+                    .validation_status()
+                    .expect("legacy errors refreshed")
+                    .iter()
+                    .any(|status| status.code() == CLAIM_MALFORMED));
+
+                let mut output = Cursor::new(Vec::new());
+                builder.sign(
+                    signer.as_ref(),
+                    "image/jpeg",
+                    &mut Cursor::new(TEST_IMAGE_CLEAN),
+                    &mut output,
+                )?;
+                output.rewind()?;
+                let reader =
+                    Reader::from_shared_context(&context).with_stream("image/jpeg", &mut output)?;
+                assert_eq!(
+                    reader
+                        .validation_results()
+                        .expect("signed validation results")
+                        .validation_errors(),
+                    None,
+                    "ingredient failures should be attested, nested={nested}, format={format:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_archive_refreshes_stale_ingredient_results() -> Result<()> {
+        let context = test_context().into_shared();
+        assert!(context.settings().verify.verify_after_sign);
+        let signer = test_signer(SigningAlg::Ps256);
+        for nested in [false, true] {
+            let archive = stale_ingredient_archive(nested)?;
+            let mut builder =
+                Builder::from_shared_context(&context).with_archive(Cursor::new(archive))?;
+            builder.set_intent(BuilderIntent::Edit);
+            assert!(builder.definition.ingredients[0]
+                .validation_status()
+                .expect("refreshed errors")
+                .iter()
+                .any(|status| status.code() == crate::validation_status::CLAIM_MALFORMED));
+
+            let mut output = Cursor::new(Vec::new());
+            builder.sign(
+                signer.as_ref(),
+                "image/jpeg",
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut output,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[c2pa_test_async]
+    async fn test_archive_revalidates_stale_ingredient_results_async() -> Result<()> {
+        let archive = stale_ingredient_archive(true)?;
+        let context = test_context().into_shared();
+        let mut builder = Builder::from_shared_context(&context);
+        let ingredient = builder
+            .add_ingredient_from_archive_async(&mut Cursor::new(archive))
+            .await?;
+        assert!(ingredient
+            .validation_results()
+            .expect("refreshed results")
+            .ingredient_deltas()
+            .expect("nested deltas")
+            .iter()
+            .any(|delta| delta
+                .validation_deltas()
+                .failure()
+                .iter()
+                .any(|status| status.code() == crate::validation_status::CLAIM_MALFORMED)));
+        Ok(())
+    }
+
     #[test]
     fn test_write_ingredient_archive_and_add_ingredient_from_archive() -> Result<()> {
         let settings = Settings::new().with_value("builder.generate_c2pa_archive", true)?;
@@ -10530,15 +11806,22 @@ mod tests {
 
         // Resolve the placed action's URL → ingredient.title and confirm it's "Ingredient B"
         // (proves identity rather than relying on JUMBF slot ordering).
+        //
+        // A plain declared `c2pa.actions` assertion (not marked `created: true`) is not eligible
+        // to carry the auto-inserted inception action (see
+        // `Builder::test_declared_gathered_actions_get_separate_synthesized_created_assertion`),
+        // so the manifest ends up with two separate `c2pa.actions`-labeled assertions: a
+        // synthesized one holding just the inception action, and this test's own declared one
+        // holding the `c2pa.placed` action. Search all of them rather than just the first.
         dest.rewind()?;
         let reader = Reader::from_shared_context(&context).with_stream("image/jpeg", &mut dest)?;
         let manifest = reader.active_manifest().expect("active manifest present");
         let placed_url: &str = manifest
             .assertions()
             .iter()
-            .find(|a| a.label().contains("c2pa.actions"))
-            .and_then(|a| a.value().ok())
-            .and_then(|v: &serde_json::Value| {
+            .filter(|a| a.label().contains("c2pa.actions"))
+            .filter_map(|a| a.value().ok())
+            .find_map(|v: &serde_json::Value| {
                 v["actions"]
                     .as_array()?
                     .iter()
@@ -10632,26 +11915,32 @@ mod tests {
         let reader = Reader::from_shared_context(&context).with_stream("image/jpeg", &mut dest)?;
         print!("reader JSON: {}", reader.json());
         let manifest = reader.active_manifest().expect("active manifest present");
-        let actions_value: serde_json::Value = manifest
+
+        // A plain declared `c2pa.actions` assertion (not marked `created: true`) is not eligible
+        // to carry the auto-inserted inception action (see
+        // `Builder::test_declared_gathered_actions_get_separate_synthesized_created_assertion`),
+        // so the manifest ends up with two separate `c2pa.actions`-labeled assertions: a
+        // synthesized one holding just the inception action, and this test's own declared one
+        // holding both `c2pa.placed` actions. Search all of them rather than just the first.
+        let placed_urls: Vec<&str> = manifest
             .assertions()
             .iter()
-            .find(|a| a.label().contains("c2pa.actions"))
-            .and_then(|a| a.value().ok().cloned())
-            .expect("c2pa.actions assertion present");
-
-        // Verify ingredients and actions were properly linked
-        let placed_urls: Vec<&str> = actions_value["actions"]
-            .as_array()
-            .expect("actions array")
-            .iter()
-            .filter(|act| act["action"] == "c2pa.placed")
-            .filter_map(|act| {
-                act.get("parameters")?
-                    .get("ingredients")?
-                    .as_array()?
-                    .first()?
-                    .get("url")?
-                    .as_str()
+            .filter(|a| a.label().contains("c2pa.actions"))
+            .filter_map(|a| a.value().ok())
+            .flat_map(|actions_value: &serde_json::Value| {
+                actions_value["actions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|act| act["action"] == "c2pa.placed")
+                    .filter_map(|act| {
+                        act.get("parameters")?
+                            .get("ingredients")?
+                            .as_array()?
+                            .first()?
+                            .get("url")?
+                            .as_str()
+                    })
             })
             .collect();
         assert_eq!(
@@ -11159,37 +12448,6 @@ mod tests {
         Ok(())
     }
 
-    // #[test]
-    // #[should_panic(expected = "GLOBAL SETTINGS CONFIGURED BUT NOT USED")]
-    // #[cfg(debug_assertions)]
-    // fn test_builder_new_panics_with_global_settings_in_debug() {
-    //     // Clean slate
-    //     crate::settings::reset_default_settings().unwrap();
-
-    //     // Set global settings
-    //     Settings::from_toml(include_str!("../tests/fixtures/test_settings.toml"))
-    //         .expect("should load settings");
-
-    //     // This should panic in debug mode
-    //     let _builder = Builder::default();
-    // }
-
-    #[allow(deprecated)]
-    #[test]
-    fn test_builder_new_succeeds_without_global_settings() {
-        // Clean slate
-        crate::settings::reset_default_settings().unwrap();
-
-        // This should NOT panic - global settings are default
-        let _builder = Builder::new();
-
-        // Verify it created a pure context
-        assert_eq!(
-            _builder.context().settings().verify.verify_trust,
-            Settings::default().verify.verify_trust
-        );
-    }
-
     #[test]
     fn actions_created_assertion() {
         let mut dest = Cursor::new(Vec::new());
@@ -11269,7 +12527,7 @@ mod tests {
     #[test]
     fn test_add_assertion_limit() {
         // Verify all MAX_ASSERTIONS assertions succeed and the next one is rejected.
-        let mut builder = Builder::new();
+        let mut builder = Builder::default();
         let data = serde_json::json!({"value": 1});
         for i in 0..MAX_ASSERTIONS {
             builder
@@ -11311,7 +12569,7 @@ mod tests {
         // Load the "bad_path_archive.zip" fixture, which contains a manifest.json with "base_path": "/".
         let bad_archive = std::fs::File::open(fixture_path("bad_path_archive.zip")).unwrap();
 
-        let loaded = Builder::from_archive(bad_archive).unwrap();
+        let loaded = Builder::default().with_archive(bad_archive).unwrap();
 
         assert!(
             loaded.base_path.is_none(),
@@ -11738,19 +12996,16 @@ mod tests {
             assert!(b.definition.ingredients.is_empty());
         }
 
-        // an action that references its ingredient only via the deprecated top-level `instanceId`
-        // field still keeps that ingredient (exercises the Action::ingredient_ids fallback path).
+        // The instanceId parameter remains supported as an ingredient reference.
         #[test]
-        fn filter_ingredients_deprecated_instance_id_reference() {
+        fn filter_ingredients_instance_id_parameter_reference() {
             let mut b = removal_builder(json!({
                 "ingredients": [
                     { "title": "d", "format": "image/jpeg", "relationship": "componentOf", "instance_id": "dep_id" },
                 ],
                 "assertions": [{ "label": "c2pa.actions.v2", "data": { "actions": [
                     created_action(),
-                    // `instanceId` at the action top level maps to the deprecated `Action::instance_id`
-                    // field, not a parameter.
-                    { "action": "c2pa.placed", "instanceId": "dep_id" },
+                    { "action": "c2pa.placed", "parameters": { "instanceId": "dep_id" } },
                 ]}}]
             }));
             b.filter_ingredients(|_| false).unwrap();
@@ -12378,5 +13633,103 @@ mod tests {
                 .any(|i| i.label() == Some("INGREDIENT_2")));
             assert_no_action_failures(sign_and_read(opened));
         }
+    }
+
+    /// A signing credential that a stapled OCSP response reports as revoked is
+    /// not trusted, even though its certificate chain reaches a trust anchor.
+    #[test]
+    fn revoked_signing_credential_is_not_trusted() {
+        use c2pa_raw_crypto::{signer_from_private_key, RawSigner};
+
+        use crate::{
+            crypto::{cert_chain_pem_to_der, cose::cose_reserve_size},
+            validation_status::{
+                ValidationStatus, CLAIM_SIGNATURE_VALIDATED, SIGNING_CREDENTIAL_REVOKED,
+                SIGNING_CREDENTIAL_TRUSTED,
+            },
+        };
+
+        struct OcspSigner {
+            raw_signer: Box<dyn RawSigner>,
+            cert_chain: Vec<Vec<u8>>,
+            ocsp_rsp: Vec<u8>,
+        }
+
+        impl Signer for OcspSigner {
+            fn sign(&self, data: &[u8]) -> Result<Vec<u8>> {
+                Ok(self.raw_signer.sign(data)?)
+            }
+
+            fn alg(&self) -> SigningAlg {
+                SigningAlg::Es256
+            }
+
+            fn certs(&self) -> Result<Vec<Vec<u8>>> {
+                Ok(self.cert_chain.clone())
+            }
+
+            fn reserve_size(&self) -> usize {
+                cose_reserve_size(
+                    self.raw_signer.max_signature_size(),
+                    &self.cert_chain,
+                    false,
+                    Some(&self.ocsp_rsp),
+                )
+            }
+
+            fn ocsp_val(&self) -> Option<Vec<u8>> {
+                Some(self.ocsp_rsp.clone())
+            }
+        }
+
+        // A response from a test responder saying the es256 test signer was
+        // revoked on 2025-01-01.
+        let signer = OcspSigner {
+            raw_signer: signer_from_private_key(
+                include_bytes!("../tests/fixtures/certs/es256.pem"),
+                SigningAlg::Es256,
+            )
+            .unwrap(),
+            cert_chain: cert_chain_pem_to_der(include_bytes!("../tests/fixtures/certs/es256.pub"))
+                .unwrap(),
+            ocsp_rsp: include_bytes!("../tests/fixtures/crypto/ocsp/es256_revoked_response.der")
+                .to_vec(),
+        };
+
+        let format = "image/jpeg";
+        let mut source = Cursor::new(TEST_IMAGE_CLEAN);
+        let mut dest = Cursor::new(Vec::new());
+        let sign_context = Context::new()
+            .with_settings(json!({"verify": {"verify_after_sign": false}}))
+            .unwrap();
+        Builder::from_context(sign_context)
+            .sign(&signer, format, &mut source, &mut dest)
+            .unwrap();
+
+        // Trust the test certificates, and the test OCSP responder directly.
+        let read_context = Context::new()
+            .with_settings(json!({
+                "trust": {"anchors": [{
+                    "trust_anchors": include_str!("../tests/fixtures/certs/trust/test_cert_root_bundle.pem"),
+                    "trust_kind": "manifest",
+                    "allowed_list": include_str!("../tests/fixtures/crypto/ocsp/es256_revoked_responder.pem"),
+                }]},
+                "verify": {"ocsp_fetch": false},
+            }))
+            .unwrap();
+        dest.rewind().unwrap();
+        let reader = Reader::from_context(read_context)
+            .with_stream(format, &mut dest)
+            .unwrap();
+
+        let results = reader
+            .validation_results()
+            .unwrap()
+            .active_manifest()
+            .unwrap();
+        let has = |codes: &[ValidationStatus], code: &str| codes.iter().any(|s| s.code() == code);
+        assert!(has(results.failure(), SIGNING_CREDENTIAL_REVOKED));
+        assert!(!has(results.success(), SIGNING_CREDENTIAL_TRUSTED));
+        assert!(!has(results.success(), CLAIM_SIGNATURE_VALIDATED));
     }
 }

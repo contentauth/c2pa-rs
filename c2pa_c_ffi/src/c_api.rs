@@ -18,49 +18,34 @@ use std::{
 
 // C has no namespace so we prefix things with C2PA to make them unique (as namespace)
 use c2pa::{
-    assertions::DataHash, create_signer, Builder as C2paBuilder, CallbackSigner, Context,
-    ProgressPhase, Reader as C2paReader, Settings as C2paSettings, SigningAlg,
+    create_signer,
+    identity::{
+        builder::{CredentialHolder, IdentityBuilderError},
+        SignerPayload,
+    },
+    Builder as C2paBuilder, CallbackSigner, Context, ProgressPhase, Reader as C2paReader,
+    Settings as C2paSettings, SigningAlg,
+};
+#[allow(unused_imports)] // Usage varies by feature flags and test/non-test builds
+use cimpl::{
+    box_tracked, bytes_or_return_int, bytes_or_return_null, cimpl_free, cstr_array_or_return_null,
+    cstr_option, cstr_or_return_int, cstr_or_return_null, deref_mut_option_or_return_int,
+    deref_mut_or_return, deref_mut_or_return_int, deref_mut_or_return_null, deref_or_return_false,
+    deref_or_return_int, deref_or_return_null, distinct_or_return_int, distinct_or_return_null,
+    ensure_trackable, option_to_c_string, out_bytes_or_return_int, ptr_or_return_int,
+    ptr_or_return_null, to_c_bytes, to_c_string, track_string_array, untrack_or_return_int,
+    untrack_or_return_null, untrack_owned_pair, Error as CimplError,
 };
 
 #[cfg(test)]
 use crate::safe_slice_from_raw_parts;
-// Import macros and utilities from cimpl
-#[allow(unused_imports)] // Usage varies by feature flags and test/non-test builds
 use crate::{
-    box_tracked, bytes_or_return_int, bytes_or_return_null, c2pa_stream::C2paStream, cimpl_free,
-    cstr_or_return_int, cstr_or_return_null, deref_mut_or_return, deref_mut_or_return_int,
-    deref_mut_or_return_null, deref_or_return_int, deref_or_return_null, error::Error,
-    ok_or_return_int, ok_or_return_null, option_to_c_string, ptr_or_return_int,
-    signer_info::SignerInfo, to_c_bytes, to_c_string, CimplError,
+    c2pa_stream::C2paStream,
+    error::C2paError as Error,
+    is_safe_buffer_size,
+    macros::{ok_or_return_int, ok_or_return_null},
+    signer_info::SignerInfo,
 };
-
-/// Validates that a buffer size is within safe bounds and doesn't cause integer overflow
-/// when used with pointer arithmetic.
-///
-/// # Arguments
-/// * `size` - Size to validate
-/// * `ptr` - Pointer to validate against (for address space checks)
-///
-/// # Returns
-/// * `true` if the size is safe to use
-/// * `false` if the size would cause integer overflow
-#[allow(dead_code)]
-unsafe fn is_safe_buffer_size(size: usize, ptr: *const c_uchar) -> bool {
-    // Combined checks for early return - improves branch prediction
-    if size == 0 || size > isize::MAX as usize {
-        return false;
-    }
-
-    // Check if the buffer would extend beyond address space to fail fast
-    if !ptr.is_null() {
-        let end_ptr = ptr.add(size);
-        if end_ptr < ptr {
-            return false; // Wrapped around
-        }
-    }
-
-    true
-}
 
 // Work around limitations in cbindgen.
 mod cbindgen_fix {
@@ -259,11 +244,40 @@ pub struct C2paSigner {
     pub signer: Box<dyn crate::maybe_send_sync::C2paSignerObject>,
 }
 
-/// Defines a callback to read from a stream.
+/// Defines a callback to sign data.
 ///
 /// # Parameters
-/// * context: A generic context value to used by the C code, often a file or stream reference.
+/// * `context`: an opaque context value supplied to [`c2pa_signer_create`].
+/// * `data`: the bytes to sign.
+/// * `len`: the length of `data` in bytes.
+/// * `signed_bytes`: the buffer in which to write the signature.
+/// * `signed_len`: the capacity of `signed_bytes` in bytes.
+///
+/// # Returns
+/// The number of signature bytes written, which must not exceed `signed_len`, or a negative value
+/// on failure.
 pub type SignerCallback = unsafe extern "C" fn(
+    context: *const (),
+    data: *const c_uchar,
+    len: usize,
+    signed_bytes: *mut c_uchar,
+    signed_len: usize,
+) -> isize;
+
+/// Produces the `signature` field of a CAWG identity assertion for a
+/// credential holder that is not an X.509 certificate (for example an
+/// identity claims aggregation credential obtained from an aggregator).
+///
+/// Called by the SDK during signing, once the referenced assertions are final.
+/// `data` holds the CBOR serialization of the identity assertion's
+/// `signer_payload` (`len` bytes): the same bytes an X.509 holder signs.
+/// The callback writes the signature bytes into `signed_bytes` (capacity
+/// `signed_len`, the `reserve_size` given at creation) and returns the number
+/// of bytes written, or a negative value on failure.
+///
+/// The callback may block (for example on a network request) and must be
+/// safe to call more than once for one signing operation.
+pub type CredentialHolderCallback = unsafe extern "C" fn(
     context: *const (),
     data: *const c_uchar,
     len: usize,
@@ -287,13 +301,18 @@ pub struct C2paHttpRequest {
     pub body: *const c_uchar,
     /// Length of `body` in bytes
     pub body_len: usize,
+    /// Total time limit for this request in milliseconds, or 0 if none.
+    /// The callback must enforce it, including receiving the response body.
+    pub timeout_ms: u64,
 }
 
 /// HTTP response filled in by the resolver callback.
 ///
 /// The callback must set `status`, `body`, and `body_len`.
 /// `body` must be allocated with `malloc()`. Rust will call `free()` on it
-/// after copying the data.
+/// when the response body is dropped, without an intermediate body copy.
+/// The callback must not access the allocation after returning. A null body
+/// is treated as empty; a non-null body is freed even when `body_len` is zero.
 #[repr(C)]
 pub struct C2paHttpResponse {
     /// HTTP status code (e.g. 200, 404)
@@ -314,6 +333,7 @@ struct OwnedC2paHttpRequest {
     method: std::ffi::CString,
     headers: std::ffi::CString,
     body: Vec<u8>,
+    timeout_ms: u64,
 }
 
 impl TryFrom<c2pa::http::http::Request<Vec<u8>>> for OwnedC2paHttpRequest {
@@ -335,6 +355,13 @@ impl TryFrom<c2pa::http::http::Request<Vec<u8>>> for OwnedC2paHttpRequest {
             .collect();
         let headers =
             CString::new(headers_str).map_err(|e| HttpResolverError::Other(Box::new(e)))?;
+        // Round up so a sub-millisecond remainder is not reported as 0 (no limit).
+        let timeout_ms = request
+            .extensions()
+            .get::<c2pa::http::RequestTimeout>()
+            .map_or(0, |c2pa::http::RequestTimeout(timeout)| {
+                u64::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+            });
         let body = request.into_body();
 
         Ok(Self {
@@ -342,6 +369,7 @@ impl TryFrom<c2pa::http::http::Request<Vec<u8>>> for OwnedC2paHttpRequest {
             method,
             headers,
             body,
+            timeout_ms,
         })
     }
 }
@@ -361,33 +389,103 @@ impl OwnedC2paHttpRequest {
             headers: self.headers.as_ptr(),
             body,
             body_len,
+            timeout_ms: self.timeout_ms,
         }
     }
 }
 
-/// Converts a [`C2paHttpResponse`] into an `http::Response`.
-///
-/// Copies the body, then calls `free()` on the C-allocated `body` pointer.
-///
-/// # Safety
-/// `body` must have been allocated with `malloc()` (or be null).
-/// This impl is intentionally *not* marked `unsafe` because `TryFrom`
-/// does not support it; callers must uphold the `malloc` invariant.
-impl TryFrom<C2paHttpResponse> for c2pa::http::http::Response<Box<dyn std::io::Read>> {
-    type Error = c2pa::http::HttpResolverError;
+struct MallocBody {
+    ptr: *mut u8,
+    len: usize,
+    pos: usize,
+}
 
-    fn try_from(resp: C2paHttpResponse) -> Result<Self, Self::Error> {
-        let body_vec = if resp.body.is_null() || resp.body_len == 0 {
-            Vec::new()
-        } else {
-            let v = unsafe { std::slice::from_raw_parts(resp.body, resp.body_len) }.to_vec();
-            unsafe { libc::free(resp.body as *mut c_void) };
-            v
-        };
+impl MallocBody {
+    /// Adopts the response body's allocation.
+    ///
+    /// # Safety
+    /// The body must satisfy the ownership and allocation requirements of
+    /// [`C2paHttpResponse::into_http_response`].
+    unsafe fn from_raw(response: C2paHttpResponse) -> Self {
+        Self {
+            ptr: response.body,
+            len: if response.body.is_null() {
+                0
+            } else {
+                response.body_len
+            },
+            pos: 0,
+        }
+    }
+}
 
+impl std::io::Read for MallocBody {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = buf.len().min(self.len - self.pos);
+        if count > 0 {
+            // SAFETY: the callback transferred a malloc allocation readable for
+            // len bytes. The destination cannot alias this owned allocation.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.ptr.add(self.pos), buf.as_mut_ptr(), count);
+            }
+        }
+        self.pos += count;
+        Ok(count)
+    }
+}
+
+impl Drop for MallocBody {
+    fn drop(&mut self) {
+        // SAFETY: ownership came from the callback; free also accepts null.
+        unsafe { libc::free(self.ptr.cast()) };
+    }
+}
+
+impl C2paHttpResponse {
+    /// Converts this raw response into an `http::Response`.
+    ///
+    /// Retains the C allocation as a reader, calling `free()` when it is dropped,
+    /// including when response construction fails. A null body is treated as
+    /// empty regardless of `body_len`.
+    ///
+    /// # Safety
+    /// A non-null `body` must be a live allocation compatible with `libc::free`,
+    /// containing at least `body_len` initialized, readable bytes. Ownership of
+    /// the allocation must be exclusive and is transferred by this call, even
+    /// if it returns an error. The previous owner must not access or free the
+    /// allocation after calling this method.
+    ///
+    /// # Examples
+    /// Adopting a raw body requires an explicit unsafe call:
+    ///
+    /// ```compile_fail,E0133
+    /// use c2pa_c::C2paHttpResponse;
+    ///
+    /// fn convert(response: C2paHttpResponse) {
+    ///     let _ = response.into_http_response();
+    /// }
+    /// ```
+    ///
+    /// The previous safe `TryFrom` conversion is no longer available:
+    ///
+    /// ```compile_fail,E0277
+    /// use c2pa_c::C2paHttpResponse;
+    ///
+    /// fn convert(response: C2paHttpResponse) {
+    ///     let _: c2pa::http::http::Response<Box<dyn std::io::Read>> =
+    ///         response.try_into().unwrap();
+    /// }
+    /// ```
+    pub unsafe fn into_http_response(
+        self,
+    ) -> Result<c2pa::http::http::Response<Box<dyn std::io::Read>>, c2pa::http::HttpResolverError>
+    {
+        let status = self.status;
+        // SAFETY: the caller upholds this method's body ownership requirements.
+        let body = unsafe { MallocBody::from_raw(self) };
         c2pa::http::http::Response::builder()
-            .status(resp.status as u16)
-            .body(Box::new(std::io::Cursor::new(body_vec)) as Box<dyn std::io::Read>)
+            .status(status as u16)
+            .body(Box::new(body) as Box<dyn std::io::Read>)
             .map_err(c2pa::http::HttpResolverError::Http)
     }
 }
@@ -395,7 +493,8 @@ impl TryFrom<C2paHttpResponse> for c2pa::http::http::Response<Box<dyn std::io::R
 /// Callback type for custom HTTP request resolution.
 ///
 /// Called synchronously by Rust when an HTTP request is needed
-/// (remote manifest fetch, OCSP, timestamp, etc.).
+/// (remote manifest fetch, OCSP, timestamp, etc.). The SDK cannot interrupt
+/// the callback, so it must enforce `request->timeout_ms` when non-zero.
 ///
 /// Returns 0 on success, non-zero on error. On error, call
 /// `c2pa_error_set_last()` before returning.
@@ -449,7 +548,8 @@ impl c2pa::http::SyncHttpResolver for C2paHttpResolver {
             return Err(HttpResolverError::Other(msg.into()));
         }
 
-        c_response.try_into()
+        // SAFETY: a successful callback transfers its malloc-owned body to Rust.
+        unsafe { c_response.into_http_response() }
     }
 }
 
@@ -463,10 +563,10 @@ impl c2pa::http::SyncHttpResolver for C2paHttpResolver {
 //     }
 // }
 
-/// Returns a version string for logging.
+/// Returns a version string for logging, or NULL if the string can't be tracked.
 ///
 /// # Safety
-/// The returned value MUST be released by calling release_string
+/// The returned value must be released by calling c2pa_free,
 /// and it is no longer valid after that call.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_version() -> *mut c_char {
@@ -482,8 +582,11 @@ pub unsafe extern "C" fn c2pa_version() -> *mut c_char {
 
 /// Returns the last error message.
 ///
+/// # Returns
+/// A newly allocated C string, or NULL when no message could be allocated.
+///
 /// # Safety
-/// The returned value MUST be released by calling release_string
+/// The returned value must be released by calling c2pa_free,
 /// and it is no longer valid after that call.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_error() -> *mut c_char {
@@ -504,33 +607,6 @@ pub unsafe extern "C" fn c2pa_error_set_last(error_str: *const c_char) -> c_int 
     let error_str = cstr_or_return_int!(error_str);
     CimplError::from(Error::from(error_str)).set_last();
     0
-}
-
-/// Load Settings from a string.
-/// Sets thread-local settings.
-///
-/// # Errors
-/// Returns -1 if there were errors, otherwise returns 0.
-/// The error string can be retrieved by calling c2pa_error.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-#[no_mangle]
-#[deprecated(
-    note = "Use c2pa_settings_new() and c2pa_context_builder_set_settings() to configure a context explicitly."
-)]
-pub unsafe extern "C" fn c2pa_load_settings(
-    settings: *const c_char,
-    format: *const c_char,
-) -> c_int {
-    let settings = cstr_or_return_int!(settings);
-    let format = cstr_or_return_int!(format);
-    // The C API is inherently stateful: callers invoke c2pa_load_settings once and subsequent
-    // C API calls inherit those settings via thread-local storage. This is by design.
-    #[allow(deprecated)]
-    let result = C2paSettings::from_string(&settings, &format);
-    ok_or_return_int!(result);
-    0 // returns 0 on success
 }
 
 /// Creates a new C2PA settings object with default values.
@@ -568,7 +644,7 @@ pub unsafe extern "C" fn c2pa_settings_update_from_string(
     settings_str: *const c_char,
     format: *const c_char,
 ) -> c_int {
-    let settings = deref_mut_or_return_int!(settings, C2paSettings);
+    let mut settings = deref_mut_or_return_int!(settings, C2paSettings);
     let settings_str = cstr_or_return_int!(settings_str);
     let format = cstr_or_return_int!(format);
     let result = settings.update_from_str(&settings_str, &format);
@@ -598,7 +674,7 @@ pub unsafe extern "C" fn c2pa_settings_set_value(
     path: *const c_char,
     value: *const c_char,
 ) -> c_int {
-    let settings = deref_mut_or_return_int!(settings, C2paSettings);
+    let mut settings = deref_mut_or_return_int!(settings, C2paSettings);
     let path = cstr_or_return_int!(path);
     let value_str = cstr_or_return_int!(value);
 
@@ -609,12 +685,14 @@ pub unsafe extern "C" fn c2pa_settings_set_value(
     // Convert to appropriate type and set value
     let result = match parsed_value {
         serde_json::Value::Bool(b) => settings.set_value(&path, b),
-        serde_json::Value::Number(n) if n.is_i64() => {
-            settings.set_value(&path, n.as_i64().unwrap())
-        }
-        serde_json::Value::Number(n) if n.is_f64() => {
-            settings.set_value(&path, n.as_f64().unwrap())
-        }
+        serde_json::Value::Number(n) if n.is_i64() => n
+            .as_i64()
+            .ok_or_else(|| c2pa::Error::BadParam("Invalid number format".to_string()))
+            .and_then(|value| settings.set_value(&path, value)),
+        serde_json::Value::Number(n) if n.is_f64() => n
+            .as_f64()
+            .ok_or_else(|| c2pa::Error::BadParam("Invalid number format".to_string()))
+            .and_then(|value| settings.set_value(&path, value)),
         serde_json::Value::Number(_) => {
             Err(c2pa::Error::BadParam("Invalid number format".to_string()))
         }
@@ -696,9 +774,9 @@ pub unsafe extern "C" fn c2pa_context_builder_set_settings(
     builder: *mut C2paContextBuilder,
     settings: *mut C2paSettings,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
+    let mut builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
     let settings = deref_or_return_int!(settings, C2paSettings);
-    let result = builder.set_settings(settings);
+    let result = builder.set_settings(&*settings);
     ok_or_return_int!(result);
     0
 }
@@ -726,9 +804,9 @@ pub unsafe extern "C" fn c2pa_context_builder_set_signer(
     builder: *mut C2paContextBuilder,
     signer_ptr: *mut C2paSigner,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
+    let mut builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
     // Untrack the signer before taking ownership.
-    // This prevents double-free if C code later calls c2pa_signer_free().
+    // This prevents double-free if C code later calls c2pa_free().
     let c2pa_signer = untrack_or_return_int!(signer_ptr, C2paSigner);
     let result = builder.set_signer(c2pa_signer.signer);
     ok_or_return_int!(result);
@@ -783,7 +861,7 @@ pub unsafe extern "C" fn c2pa_context_builder_set_progress_callback(
     user_data: *const c_void,
     callback: ProgressCCallback,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
+    let mut builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
     let ud = user_data as usize;
     let c_callback = move |phase: ProgressPhase, step: u32, total: u32| unsafe {
         (callback)(ud as *const c_void, phase.into(), step, total) != 0
@@ -835,7 +913,7 @@ pub unsafe extern "C" fn c2pa_context_builder_set_http_resolver(
     builder: *mut C2paContextBuilder,
     resolver_ptr: *mut C2paHttpResolver,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
+    let mut builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
     let c2pa_resolver = untrack_or_return_int!(resolver_ptr, C2paHttpResolver);
     let result = builder.set_resolver(c2pa_resolver);
     ok_or_return_int!(result);
@@ -925,22 +1003,9 @@ pub struct C2paSignerInfo {
     pub ta_url: *const c_char,
 }
 
-/// Frees a string allocated by Rust.
-///
-/// # Safety
-/// The string must not have been modified in C.
-/// The string can only be freed once and is invalid after this call.
-#[no_mangle]
-#[deprecated(note = "Use c2pa_free() instead, which works for all pointer types.")]
-pub unsafe extern "C" fn c2pa_release_string(s: *mut c_char) {
-    cimpl_free!(s);
-}
-
 /// Frees any pointer allocated by this library.
 ///
-/// This is the **recommended** free function for all C2PA objects. It replaces the
-/// type-specific free functions (like `c2pa_string_free`, `c2pa_reader_free`, etc.)
-/// which are maintained only for backward compatibility.
+/// This is the recommended free function for every pointer allocated by this library.
 ///
 /// ## Why use c2pa_free?
 ///
@@ -965,11 +1030,10 @@ pub unsafe extern "C" fn c2pa_release_string(s: *mut c_char) {
 ///
 /// # Safety
 ///
-/// * The pointer must have been allocated by this library (e.g., from c2pa_context_new(),
-///   c2pa_settings_new(), c2pa_builder_from_json(), etc.)
+/// * The pointer must have been allocated by this library (e.g., from `c2pa_context_new()`,
+///   `c2pa_settings_new()`, `c2pa_builder_from_context()`, etc.).
 /// * The pointer must not have been modified in C.
 /// * The pointer can only be freed once and is invalid after this call.
-/// * Do not mix this with type-specific free functions for the same pointer.
 ///
 /// # Returns
 ///
@@ -978,62 +1042,38 @@ pub unsafe extern "C" fn c2pa_release_string(s: *mut c_char) {
 /// # Example (C)
 ///
 /// ```c
-/// // Create various objects
-/// C2paReader* reader = c2pa_reader_from_file("image.jpg", "json");
+/// // Create a reader and retrieve its JSON representation.
+/// C2paReader* reader = c2pa_reader_new();
 /// char* json = c2pa_reader_json(reader);
-/// C2paBuilder* builder = c2pa_builder_from_json(json);
 ///
-/// // Free everything with the same function
+/// // Free both pointers with the same function.
 /// c2pa_free(json);
 /// c2pa_free(reader);
-/// c2pa_free(builder);
 /// ```
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_free(ptr: *const c_void) -> c_int {
     cimpl_free!(ptr as *mut c_void)
 }
 
-/// Frees a string allocated by Rust.
-///
-/// **Note**: This function is maintained for backward compatibility. New code should
-/// use [`c2pa_free`] instead, which works for all pointer types.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-/// The string must not have been modified in C.
-/// The string can only be freed once and is invalid after this call.
-#[no_mangle]
-#[deprecated(note = "Use c2pa_free() instead, which works for all pointer types.")]
-pub unsafe extern "C" fn c2pa_string_free(s: *mut c_char) {
-    cimpl_free!(s);
-}
-
-/// Frees an array of char* pointers created by Rust.
+/// Frees an array of char* pointers created by Rust, and all of their contents.
 ///
 /// # Parameters
 /// * ptr: pointer to the array of char* pointers.
-/// * count: number of elements in the array.
+/// * count: kept for ABI compatibility. The array is now registry-tracked.
 ///
 /// # Safety
 /// * The ptr passed into this function must point to memory that was allocated
-///   by our library.
+///   by our library. Any other pointer, or a second free of the same array,
+///   is rejected by the pointer registry.
 /// * The array and its strings must not have been modified in C.
-/// * The array and its contents can only be freed once and is invalid after this call.
+/// * The array and its contents are invalid after this call.
+///
+/// [`c2pa_free`] also accepts the array pointer and behaves identically.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_free_string_array(ptr: *const *const c_char, count: usize) {
-    if ptr.is_null() {
-        return;
-    }
-
-    let mut_ptr = ptr as *mut *mut c_char;
-    // Free each string directly using the pointer.
-    #[allow(deprecated)]
-    for i in 0..count {
-        c2pa_string_free(*mut_ptr.add(i));
-    }
-
-    // Free the array.
-    Vec::from_raw_parts(mut_ptr, count, count);
+    let _ = count;
+    // Free strings, then the array.
+    cimpl_free(ptr as *mut c_void);
 }
 
 /// Creates a new C2paReader from a default context.
@@ -1065,38 +1105,7 @@ pub unsafe extern "C" fn c2pa_reader_new() -> *mut C2paReader {
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_reader_from_context(context: *mut C2paContext) -> *mut C2paReader {
     let context = deref_or_return_null!(context, C2paContext);
-    box_tracked!(C2paReader::from_shared_context(context))
-}
-
-/// # Example
-/// ```c
-/// auto result = c2pa_reader_from_stream("image/jpeg", stream);
-/// if (result == NULL) {
-///     let error = c2pa_error();
-///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
-/// }
-/// ```
-///
-/// # Safety
-/// format must be a valid NULL-terminated C string pointer.
-/// stream must be a valid pointer to a C2paStream.
-#[no_mangle]
-#[deprecated(
-    note = "Use c2pa_reader_from_context() with an explicit context instead of relying on thread-local settings."
-)]
-pub unsafe extern "C" fn c2pa_reader_from_stream(
-    format: *const c_char,
-    stream: *mut C2paStream,
-) -> *mut C2paReader {
-    let format = cstr_or_return_null!(format);
-    let stream = deref_mut_or_return_null!(stream, C2paStream);
-
-    // Legacy C API: inherits thread-local settings set by c2pa_load_settings.
-    // Prefer c2pa_reader_from_context for new C API usage.
-    #[allow(deprecated)]
-    let reader = ok_or_return_null!(C2paReader::from_stream(&format, stream));
-    box_tracked!(reader)
+    box_tracked!(C2paReader::from_shared_context(&context))
 }
 
 /// Configures an existing reader with a stream.
@@ -1127,9 +1136,9 @@ pub unsafe extern "C" fn c2pa_reader_with_stream(
     let reader = untrack_or_return_null!(reader, C2paReader);
 
     let format = cstr_or_return_null!(format);
-    let stream = deref_mut_or_return_null!(stream, C2paStream);
+    let mut stream = deref_mut_or_return_null!(stream, C2paStream);
 
-    let reader = ok_or_return_null!(reader.with_stream(&format, stream));
+    let reader = ok_or_return_null!(reader.with_stream(&format, &mut *stream));
     box_tracked!(reader)
 }
 
@@ -1165,11 +1174,14 @@ pub unsafe extern "C" fn c2pa_reader_with_manifest_data_and_stream(
     let reader = untrack_or_return_null!(reader, C2paReader);
 
     let format = cstr_or_return_null!(format);
-    let stream = deref_mut_or_return_null!(stream, C2paStream);
+    let mut stream = deref_mut_or_return_null!(stream, C2paStream);
     let manifest_bytes = bytes_or_return_null!(manifest_data, manifest_size, "manifest_data");
 
-    let reader =
-        ok_or_return_null!(reader.with_manifest_data_and_stream(manifest_bytes, &format, stream));
+    let reader = ok_or_return_null!(reader.with_manifest_data_and_stream(
+        manifest_bytes,
+        &format,
+        &mut *stream
+    ));
     box_tracked!(reader)
 }
 
@@ -1185,6 +1197,7 @@ pub unsafe extern "C" fn c2pa_reader_with_manifest_data_and_stream(
 /// * `format` must be a valid null-terminated string with the MIME type.
 /// * `stream` must be a valid pointer to a C2paStream (the main asset stream).
 /// * `fragment` must be a valid pointer to a C2paStream (the fragment stream).
+/// * `stream` and `fragment` must be distinct handles.
 /// * After calling this function, the `reader` pointer is INVALID.
 ///
 /// # Returns
@@ -1209,113 +1222,13 @@ pub unsafe extern "C" fn c2pa_reader_with_fragment(
     // `with_fragment`'s) drops it uniformly via scope-exit `Drop`.
     let reader = untrack_or_return_null!(reader, C2paReader);
 
+    distinct_or_return_null!(stream, fragment);
     let format = cstr_or_return_null!(format);
-    let stream = deref_mut_or_return_null!(stream, C2paStream);
-    let fragment = deref_mut_or_return_null!(fragment, C2paStream);
+    let mut stream = deref_mut_or_return_null!(stream, C2paStream);
+    let mut fragment = deref_mut_or_return_null!(fragment, C2paStream);
 
-    let reader = ok_or_return_null!(reader.with_fragment(&format, stream, fragment));
+    let reader = ok_or_return_null!(reader.with_fragment(&format, &mut *stream, &mut *fragment));
     box_tracked!(reader)
-}
-
-/// Creates a new C2paReader from a shared Context.
-///
-/// # Safety
-///
-/// * `context` must be a valid pointer to a C2paContext object.
-/// * The context pointer remains valid after this call and can be reused.
-///
-/// # Returns
-///
-/// A pointer to a newly allocated C2paReader, or NULL on error.
-/// Creates and verifies a C2paReader from a file path.
-/// This allows a client to use Rust's file I/O to read the file
-/// Parameters
-/// * path: pointer to a C string with the file path in UTF-8.
-///
-/// # Errors
-/// Returns NULL if there were errors, otherwise returns a pointer to a ManifestStore.
-/// The error string can be retrieved by calling c2pa_error.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-/// The returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
-///
-/// # Example
-/// ```c
-/// auto result = c2pa_reader_from_file("path/to/file.jpg");
-/// if (result == NULL) {
-///    let error = c2pa_error();
-///   printf("Error: %s\n", error);
-///   c2pa_string_free(error);
-/// }
-/// }
-/// ```
-#[cfg(feature = "file_io")]
-#[no_mangle]
-#[deprecated(
-    note = "Use c2pa_reader_from_context() with an explicit context instead of relying on thread-local settings."
-)]
-#[allow(deprecated)]
-pub unsafe fn c2pa_reader_from_file(path: *const c_char) -> *mut C2paReader {
-    let path = cstr_or_return_null!(path);
-    // Legacy C API: inherits thread-local settings set by c2pa_load_settings.
-    let result = C2paReader::from_file(&path);
-    box_tracked!(ok_or_return_null!(result))
-}
-
-/// Creates and verifies a C2paReader from an asset stream with the given format and manifest data.
-///
-/// Parameters
-/// * format: pointer to a C string with the mime type or extension.
-/// * stream: pointer to a C2paStream.
-/// * manifest_data: pointer to the manifest data bytes.
-/// * manifest_size: size of the manifest data bytes.
-///
-/// # Errors
-/// Returns NULL if there were errors, otherwise returns a pointer to a ManifestStore.
-/// The error string can be retrieved by calling c2pa_error.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-/// The returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
-#[no_mangle]
-#[deprecated(
-    note = "Use c2pa_reader_from_context() then c2pa_reader_with_manifest_data_and_stream() instead."
-)]
-pub unsafe extern "C" fn c2pa_reader_from_manifest_data_and_stream(
-    format: *const c_char,
-    stream: *mut C2paStream,
-    manifest_data: *const c_uchar,
-    manifest_size: usize,
-) -> *mut C2paReader {
-    let format = cstr_or_return_null!(format);
-    let stream = deref_mut_or_return_null!(stream, C2paStream);
-
-    let manifest_bytes = bytes_or_return_null!(manifest_data, manifest_size, "manifest_data");
-
-    // Legacy C API: inherits thread-local settings set by c2pa_load_settings.
-    #[allow(deprecated)]
-    let reader = ok_or_return_null!(C2paReader::from_manifest_data_and_stream(
-        manifest_bytes,
-        &format,
-        stream
-    ));
-    box_tracked!(reader)
-}
-
-/// Frees a C2paReader allocated by Rust.
-///
-/// **Note**: This function is maintained for backward compatibility. New code should
-/// use [`c2pa_free`] instead, which works for all pointer types.
-///
-/// # Safety
-/// The C2paReader can only be freed once and is invalid after this call.
-#[no_mangle]
-#[deprecated(note = "Use c2pa_free() instead, which works for all pointer types.")]
-pub unsafe extern "C" fn c2pa_reader_free(reader_ptr: *mut C2paReader) {
-    cimpl_free!(reader_ptr);
 }
 
 /// Returns a JSON string generated from a C2paReader.
@@ -1400,7 +1313,7 @@ pub unsafe extern "C" fn c2pa_reader_is_embedded(reader_ptr: *mut C2paReader) ->
 /// if (result < 0) {
 ///     auto error = c2pa_error();
 ///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
+///     c2pa_free(error);
 /// }
 /// ```
 #[no_mangle]
@@ -1410,7 +1323,8 @@ pub unsafe extern "C" fn c2pa_reader_resource_to_stream(
     stream: *mut C2paStream,
 ) -> i64 {
     let uri = cstr_or_return_int!(uri);
-    let reader = deref_mut_or_return_int!(reader_ptr, C2paReader);
+    let reader = deref_or_return_int!(reader_ptr, C2paReader);
+    let mut stream = deref_mut_or_return_int!(stream, C2paStream);
     let result = reader.resource_to_stream(&uri, &mut (*stream));
     let len = ok_or_return_int!(result);
     len as i64
@@ -1430,38 +1344,6 @@ pub unsafe extern "C" fn c2pa_reader_supported_mime_types(
     count: *mut usize,
 ) -> *const *const c_char {
     c2pa_mime_types_to_c_array(C2paReader::supported_mime_types(), count)
-}
-
-/// Creates a C2paBuilder from a JSON manifest definition string.
-///
-/// # Errors
-/// Returns NULL if there were errors, otherwise returns a pointer to a Builder.
-/// The error string can be retrieved by calling c2pa_error.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-/// The returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
-///
-/// # Example
-/// ```c
-/// auto result = c2pa_builder_from_json(manifest_json);
-/// if (result == NULL) {
-///     auto error = c2pa_error();
-///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
-/// }
-/// ```
-#[no_mangle]
-#[deprecated(note = "Use c2pa_builder_from_context() then c2pa_builder_set_definition() instead.")]
-pub unsafe extern "C" fn c2pa_builder_from_json(manifest_json: *const c_char) -> *mut C2paBuilder {
-    let manifest_json = cstr_or_return_null!(manifest_json);
-    // Legacy C API: inherits thread-local settings set by c2pa_load_settings.
-    // Prefer c2pa_builder_from_context for new C API usage.
-    #[allow(deprecated)]
-    let result = C2paBuilder::from_json(&manifest_json);
-    let result = ok_or_return_null!(result);
-    box_tracked!(result)
 }
 
 /// Creates a C2paBuilder from a shared Context.
@@ -1489,37 +1371,7 @@ pub unsafe extern "C" fn c2pa_builder_from_json(manifest_json: *const c_char) ->
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_builder_from_context(context: *mut C2paContext) -> *mut C2paBuilder {
     let context = deref_or_return_null!(context, C2paContext);
-    box_tracked!(C2paBuilder::from_shared_context(context))
-}
-
-/// Create a C2paBuilder from an archive stream.
-///
-/// # Errors
-/// Returns NULL if there were errors, otherwise returns a pointer to a Builder.
-/// The error string can be retrieved by calling c2pa_error.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-/// The returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
-///
-/// # Example
-/// ```c
-/// auto result = c2pa_builder_from_archive(stream);
-/// if (result == NULL) {
-///     auto error = c2pa_error();
-///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
-/// }
-/// ```
-#[no_mangle]
-#[deprecated(note = "Use c2pa_builder_from_context() then c2pa_builder_with_archive() instead.")]
-#[allow(deprecated)]
-pub unsafe extern "C" fn c2pa_builder_from_archive(stream: *mut C2paStream) -> *mut C2paBuilder {
-    let stream = deref_mut_or_return_null!(stream, C2paStream);
-    box_tracked!(ok_or_return_null!(C2paBuilder::from_archive(
-        &mut (*stream)
-    )))
+    box_tracked!(C2paBuilder::from_shared_context(&context))
 }
 
 /// Returns an array of char* pointers to the supported mime types.
@@ -1536,19 +1388,6 @@ pub unsafe extern "C" fn c2pa_builder_supported_mime_types(
     count: *mut usize,
 ) -> *const *const c_char {
     c2pa_mime_types_to_c_array(C2paBuilder::supported_mime_types(), count)
-}
-
-/// Frees a C2paBuilder allocated by Rust.
-///
-/// **Note**: This function is maintained for backward compatibility. New code should
-/// use [`c2pa_free`] instead, which works for all pointer types.
-///
-/// # Safety
-/// The C2paBuilder can only be freed once and is invalid after this call.
-#[no_mangle]
-#[deprecated(note = "Use c2pa_free() instead, which works for all pointer types.")]
-pub unsafe extern "C" fn c2pa_builder_free(builder_ptr: *mut C2paBuilder) {
-    cimpl_free!(builder_ptr);
 }
 
 /// Updates the builder with a new manifest definition.
@@ -1620,9 +1459,9 @@ pub unsafe extern "C" fn c2pa_builder_with_archive(
     // `with_archive`'s) drops it uniformly via scope-exit `Drop`.
     let builder = untrack_or_return_null!(builder, C2paBuilder);
 
-    let stream = deref_mut_or_return_null!(stream, C2paStream);
+    let mut stream = deref_mut_or_return_null!(stream, C2paStream);
 
-    let builder = ok_or_return_null!(builder.with_archive(stream));
+    let builder = ok_or_return_null!(builder.with_archive(&mut *stream));
     box_tracked!(builder)
 }
 
@@ -1655,7 +1494,7 @@ pub unsafe extern "C" fn c2pa_builder_set_intent(
     intent: C2paBuilderIntent,
     digital_source_type: C2paDigitalSourceType,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
 
     let builder_intent = match intent {
         C2paBuilderIntent::Create => c2pa::BuilderIntent::Create(digital_source_type.into()),
@@ -1677,7 +1516,7 @@ pub unsafe extern "C" fn c2pa_builder_set_intent(
 #[no_mangle]
 #[allow(clippy::unused_unit)] // clippy doesn't like the () return type on the macro
 pub unsafe extern "C" fn c2pa_builder_set_no_embed(builder_ptr: *mut C2paBuilder) {
-    let builder = deref_mut_or_return!(builder_ptr, C2paBuilder, ());
+    let mut builder = deref_mut_or_return!(builder_ptr, C2paBuilder, ());
     builder.set_no_embed(true);
 }
 
@@ -1697,9 +1536,62 @@ pub unsafe extern "C" fn c2pa_builder_set_remote_url(
     builder_ptr: *mut C2paBuilder,
     remote_url: *const c_char,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let remote_url = cstr_or_return_int!(remote_url);
     builder.set_remote_url(&remote_url);
+    0 as c_int
+}
+
+/// Gets the builder's manifest label.
+///
+/// # Parameters
+/// * builder_ptr: pointer to a Builder. The builder is not consumed.
+/// * label_ptr: receives the label, or NULL if none is set.
+///
+/// # Returns
+/// 1 if a label is set, 0 if none, or -1 on error (see c2pa_error).
+///
+/// # Safety
+/// A label returned through `label_ptr` MUST be released by calling c2pa_free.
+#[no_mangle]
+pub unsafe extern "C" fn c2pa_builder_label(
+    builder_ptr: *mut C2paBuilder,
+    label_ptr: *mut *mut c_char,
+) -> c_int {
+    ptr_or_return_int!(label_ptr);
+    *label_ptr = std::ptr::null_mut();
+    let builder = deref_or_return_int!(builder_ptr, C2paBuilder);
+    let Some(label) = builder.definition.label.as_deref() else {
+        return 0;
+    };
+    let label_c_string = to_c_string(label.to_owned());
+    if label_c_string.is_null() {
+        return -1;
+    }
+    *label_ptr = label_c_string;
+    1
+}
+
+/// Sets the manifest label to use for the Builder.
+///
+/// # Parameters
+/// * builder_ptr: pointer to a Builder. The builder is not consumed.
+/// * label: the label, copied. The caller may free it immediately after this call.
+///
+/// # Errors
+/// Returns -1 if there were errors, otherwise returns 0.
+/// The error string can be retrieved by calling c2pa_error.
+///
+/// # Safety
+/// Reads from a NULL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn c2pa_builder_set_label(
+    builder_ptr: *mut C2paBuilder,
+    label: *const c_char,
+) -> c_int {
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let label = cstr_or_return_int!(label);
+    builder.definition.label = Some(label);
     0 as c_int
 }
 
@@ -1722,7 +1614,7 @@ pub unsafe extern "C" fn c2pa_builder_set_base_path(
     builder_ptr: *mut C2paBuilder,
     base_path: *const c_char,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let base_path = cstr_or_return_int!(base_path);
     builder.set_base_path(&base_path);
     0 as c_int
@@ -1748,8 +1640,9 @@ pub unsafe extern "C" fn c2pa_builder_add_resource(
     uri: *const c_char,
     stream: *mut C2paStream,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let uri = cstr_or_return_int!(uri);
+    let mut stream = deref_mut_or_return_int!(stream, C2paStream);
     let result = builder.add_resource(&uri, &mut (*stream));
     ok_or_return_int!(result);
     0 // returns 0 on success
@@ -1776,10 +1669,10 @@ pub unsafe extern "C" fn c2pa_builder_add_ingredient_from_stream(
     format: *const c_char,
     source: *mut C2paStream,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let ingredient_json = cstr_or_return_int!(ingredient_json);
     let format = cstr_or_return_int!(format);
-    let source = deref_mut_or_return_int!(source, C2paStream);
+    let mut source = deref_mut_or_return_int!(source, C2paStream);
     let result = builder.add_ingredient_from_stream(&ingredient_json, &format, &mut (*source));
     ok_or_return_int!(result);
     0 // returns 0 on success
@@ -1801,7 +1694,10 @@ pub unsafe extern "C" fn c2pa_builder_add_ingredient_from_stream(
 /// # Example
 /// ```C
 /// const char* manifest_def = "{}";
-/// C2paBuilder* builder = c2pa_builder_from_json(manifest_def);
+/// C2paContext* ctx = c2pa_context_new();
+/// C2paBuilder* builder = c2pa_builder_from_context(ctx);
+/// c2pa_free(ctx);
+/// builder = c2pa_builder_with_definition(builder, manifest_def);
 ///
 /// const char* action_json = "{\n"
 ///     "    \"action\": \"com.example.test-action\",\n"
@@ -1843,7 +1739,7 @@ pub unsafe extern "C" fn c2pa_builder_add_action(
     builder_ptr: *mut C2paBuilder,
     action_json: *const c_char,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let action_json = cstr_or_return_int!(action_json);
 
     // Parse the JSON into a serde Value to use with the Builder
@@ -1873,7 +1769,7 @@ pub unsafe extern "C" fn c2pa_builder_add_action(
 /// if (result < 0) {
 ///     auto error = c2pa_error();
 ///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
+///     c2pa_free(error);
 /// }
 /// ```
 #[no_mangle]
@@ -1881,8 +1777,8 @@ pub unsafe extern "C" fn c2pa_builder_to_archive(
     builder_ptr: *mut C2paBuilder,
     stream: *mut C2paStream,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
-    let stream = deref_mut_or_return_int!(stream, C2paStream);
+    let builder = deref_or_return_int!(builder_ptr, C2paBuilder);
+    let mut stream = deref_mut_or_return_int!(stream, C2paStream);
     let result = builder.to_archive(&mut *stream);
     ok_or_return_int!(result);
     0 // returns 0 on success
@@ -1920,8 +1816,8 @@ pub unsafe extern "C" fn c2pa_builder_add_ingredient_from_archive(
     builder_ptr: *mut C2paBuilder,
     stream: *mut C2paStream,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
-    let stream = deref_mut_or_return_int!(stream, C2paStream);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut stream = deref_mut_or_return_int!(stream, C2paStream);
     let result = builder.add_ingredient_from_archive(&mut *stream);
     ok_or_return_int!(result);
     0 // returns 0 on success
@@ -1952,7 +1848,7 @@ pub unsafe extern "C" fn c2pa_builder_add_ingredient_from_archive(
 /// if (result < 0) {
 ///     char* error = c2pa_error();
 ///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
+///     c2pa_free(error);
 /// }
 /// ```
 #[no_mangle]
@@ -1961,9 +1857,9 @@ pub unsafe extern "C" fn c2pa_builder_write_ingredient_archive(
     ingredient_id: *const c_char,
     stream: *mut C2paStream,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let builder = deref_or_return_int!(builder_ptr, C2paBuilder);
     let ingredient_id = cstr_or_return_int!(ingredient_id);
-    let stream = deref_mut_or_return_int!(stream, C2paStream);
+    let mut stream = deref_mut_or_return_int!(stream, C2paStream);
     let result = builder.write_ingredient_archive(&ingredient_id, &mut *stream);
     ok_or_return_int!(result);
     0 // returns 0 on success
@@ -1976,6 +1872,7 @@ pub unsafe extern "C" fn c2pa_builder_write_ingredient_archive(
 /// * format: pointer to a C string with the mime type or extension.
 /// * source: pointer to a C2paStream.
 /// * dest: pointer to a writable C2paStream.
+/// * (source and dest must be distinct handles)
 /// * signer: pointer to a C2paSigner.
 /// * c2pa_bytes_ptr: pointer to a pointer to a c_uchar to return manifest_bytes (optional, can be NULL).
 ///
@@ -1985,8 +1882,9 @@ pub unsafe extern "C" fn c2pa_builder_write_ingredient_archive(
 ///
 /// # Safety
 /// Reads from NULL-terminated C strings
-/// If manifest_bytes_ptr is not NULL, the returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
+/// If manifest_bytes_ptr is not NULL, the returned bytes are the library's
+/// allocation. Treat them as read-only and release them exactly once with
+/// c2pa_free, never C free or realloc. They are invalid after release.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_builder_sign(
     builder_ptr: *mut C2paBuilder,
@@ -1996,12 +1894,12 @@ pub unsafe extern "C" fn c2pa_builder_sign(
     signer_ptr: *mut C2paSigner,
     manifest_bytes_ptr: *mut *const c_uchar,
 ) -> i64 {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    distinct_or_return_int!(source, dest);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let format = cstr_or_return_int!(format);
-    let source = deref_mut_or_return_int!(source, C2paStream);
-    let dest = deref_mut_or_return_int!(dest, C2paStream);
-    let c2pa_signer = deref_mut_or_return_int!(signer_ptr, C2paSigner);
-    ptr_or_return_int!(manifest_bytes_ptr);
+    let mut source = deref_mut_or_return_int!(source, C2paStream);
+    let mut dest = deref_mut_or_return_int!(dest, C2paStream);
+    let c2pa_signer = deref_or_return_int!(signer_ptr, C2paSigner);
 
     let result = builder.sign(
         c2pa_signer.signer.as_ref(),
@@ -2010,11 +1908,7 @@ pub unsafe extern "C" fn c2pa_builder_sign(
         &mut *dest,
     );
     let manifest_bytes = ok_or_return_int!(result);
-    let len = manifest_bytes.len() as i64;
-    if !manifest_bytes_ptr.is_null() {
-        *manifest_bytes_ptr = to_c_bytes(manifest_bytes);
-    }
-    len
+    out_bytes_or_return_int!(manifest_bytes, manifest_bytes_ptr)
 }
 
 /// Sign using the Signer from the Context.
@@ -2032,12 +1926,15 @@ pub unsafe extern "C" fn c2pa_builder_sign(
 /// * `format` - MIME type or file extension (null-terminated C string).
 /// * `source` - pointer to a readable C2paStream.
 /// * `dest` - pointer to a read+write+seek C2paStream.
+/// * (`source` and `dest` must be distinct handles)
 /// * `manifest_bytes_ptr` - out-pointer for the manifest bytes.
 ///
 /// # Safety
 ///
 /// Reads from NULL-terminated C strings.
-/// The returned bytes MUST be released by calling `c2pa_free`.
+/// If `manifest_bytes_ptr` is not NULL, the returned bytes are the library's
+/// allocation. Treat them as read-only and release them exactly once with
+/// `c2pa_free`, never C `free` or `realloc`. They are invalid after release.
 ///
 /// # Returns
 ///
@@ -2050,124 +1947,15 @@ pub unsafe extern "C" fn c2pa_builder_sign_context(
     dest: *mut C2paStream,
     manifest_bytes_ptr: *mut *const c_uchar,
 ) -> i64 {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    distinct_or_return_int!(source, dest);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let format = cstr_or_return_int!(format);
-    let source = deref_mut_or_return_int!(source, C2paStream);
-    let dest = deref_mut_or_return_int!(dest, C2paStream);
-    ptr_or_return_int!(manifest_bytes_ptr);
+    let mut source = deref_mut_or_return_int!(source, C2paStream);
+    let mut dest = deref_mut_or_return_int!(dest, C2paStream);
 
     let result = builder.save_to_stream(&format, &mut *source, &mut *dest);
     let manifest_bytes = ok_or_return_int!(result);
-    let len = manifest_bytes.len() as i64;
-    if !manifest_bytes_ptr.is_null() {
-        *manifest_bytes_ptr = to_c_bytes(manifest_bytes);
-    }
-    len
-}
-
-/// Frees a C2PA manifest returned by c2pa_builder_sign.
-///
-/// **Note**: This function is maintained for backward compatibility. New code should
-/// use [`c2pa_free`] instead, which works for all pointer types.
-///
-/// # Safety
-/// The bytes can only be freed once and are invalid after this call.
-#[no_mangle]
-#[deprecated(note = "Use c2pa_free() instead, which works for all pointer types.")]
-pub unsafe extern "C" fn c2pa_manifest_bytes_free(manifest_bytes_ptr: *const c_uchar) {
-    cimpl_free!(manifest_bytes_ptr);
-}
-
-/// Creates a hashed placeholder from a Builder.
-/// The placeholder is used to reserve size in an asset for later signing.
-///
-/// # Parameters
-/// * builder_ptr: pointer to a Builder.
-/// * reserved_size: the size required for a signature from the intended signer.
-/// * format: pointer to a C string with the mime type or extension.
-/// * manifest_bytes_ptr: pointer to a pointer to a c_uchar to return manifest_bytes.
-///
-/// # Errors
-/// Returns -1 if there were errors, otherwise returns the size of the manifest_bytes.
-/// The error string can be retrieved by calling c2pa_error.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-/// If manifest_bytes_ptr is not NULL, the returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
-#[no_mangle]
-pub unsafe extern "C" fn c2pa_builder_data_hashed_placeholder(
-    builder_ptr: *mut C2paBuilder,
-    reserved_size: usize,
-    format: *const c_char,
-    manifest_bytes_ptr: *mut *const c_uchar,
-) -> i64 {
-    ptr_or_return_int!(manifest_bytes_ptr);
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
-    let format = cstr_or_return_int!(format);
-    let result = builder.data_hashed_placeholder(reserved_size, &format);
-    let manifest_bytes = ok_or_return_int!(result);
-    let len = manifest_bytes.len() as i64;
-    if !manifest_bytes_ptr.is_null() {
-        *manifest_bytes_ptr = to_c_bytes(manifest_bytes);
-    }
-    len
-}
-
-/// Sign a Builder using the specified signer and data hash.
-/// The data hash is a JSON string containing DataHash information for the asset.
-/// This is a low-level method for advanced use cases where the caller handles embedding the manifest.
-///
-/// # Parameters
-/// * builder_ptr: pointer to a Builder.
-/// * signer: pointer to a C2paSigner.
-/// * data_hash: pointer to a C string with the JSON data hash.
-/// * format: pointer to a C string with the mime type or extension.
-/// * asset: pointer to a C2paStream (may be NULL to use pre calculated hashes).
-/// * manifest_bytes_ptr: pointer to a pointer to a c_uchar to return manifest_bytes (optional, can be NULL).
-///
-/// # Errors
-/// Returns -1 if there were errors, otherwise returns the size of the manifest_bytes.
-/// The error string can be retrieved by calling c2pa_error.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-/// If manifest_bytes_ptr is not NULL, the returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
-#[no_mangle]
-pub unsafe extern "C" fn c2pa_builder_sign_data_hashed_embeddable(
-    builder_ptr: *mut C2paBuilder,
-    signer_ptr: *mut C2paSigner,
-    data_hash: *const c_char,
-    format: *const c_char,
-    asset: *mut C2paStream,
-    manifest_bytes_ptr: *mut *const c_uchar,
-) -> i64 {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
-    let c2pa_signer = deref_mut_or_return_int!(signer_ptr, C2paSigner);
-    let data_hash_json = cstr_or_return_int!(data_hash);
-    let format = cstr_or_return_int!(format);
-    ptr_or_return_int!(manifest_bytes_ptr);
-
-    let mut data_hash: DataHash = ok_or_return_int!(serde_json::from_str(&data_hash_json)
-        .map_err(|e| Error::from_c2pa_error(c2pa::Error::JsonError(e))));
-
-    if !asset.is_null() {
-        // calc hashes from the asset stream
-        ok_or_return_int!(data_hash
-            .gen_hash_from_stream(&mut *asset)
-            .map_err(Error::from_c2pa_error));
-    }
-
-    let result =
-        builder.sign_data_hashed_embeddable(c2pa_signer.signer.as_ref(), &data_hash, &format);
-
-    let manifest_bytes = ok_or_return_int!(result);
-    let len = manifest_bytes.len() as i64;
-    if !manifest_bytes_ptr.is_null() {
-        *manifest_bytes_ptr = to_c_bytes(manifest_bytes);
-    }
-    len
+    out_bytes_or_return_int!(manifest_bytes, manifest_bytes_ptr)
 }
 
 /// Returns whether a placeholder manifest is required for the given format.
@@ -2187,7 +1975,7 @@ pub unsafe extern "C" fn c2pa_builder_needs_placeholder(
     builder_ptr: *mut C2paBuilder,
     format: *const c_char,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let builder = deref_or_return_int!(builder_ptr, C2paBuilder);
     let format = cstr_or_return_int!(format);
     if builder.needs_placeholder(&format) {
         1
@@ -2214,7 +2002,7 @@ pub unsafe extern "C" fn c2pa_builder_hash_type(
     format: *const c_char,
     out_hash_type: *mut C2paHashType,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let builder = deref_or_return_int!(builder_ptr, C2paBuilder);
     let format = cstr_or_return_int!(format);
     if out_hash_type.is_null() {
         return -1;
@@ -2243,7 +2031,7 @@ pub unsafe extern "C" fn c2pa_builder_hash_type(
 /// * builder_ptr: pointer to a Builder.
 /// * format: pointer to a C string with the mime type or extension.
 /// * manifest_bytes_ptr: pointer to a pointer to a c_uchar to return the composed placeholder bytes.
-/// * (the pointer may be NULL if the caller does not want to receive the bytes)
+/// * (pass NULL to query only the length; nothing is allocated or written)
 ///
 /// # Errors
 /// Returns -1 on error (call c2pa_error() for the message).
@@ -2251,22 +2039,20 @@ pub unsafe extern "C" fn c2pa_builder_hash_type(
 ///
 /// # Safety
 /// Reads from NULL-terminated C strings.
-/// The returned bytes MUST be released by calling c2pa_free.
+/// If manifest_bytes_ptr is not NULL, the returned bytes are the library's
+/// allocation. Treat them as read-only and release them exactly once with
+/// c2pa_free, never C free or realloc. They are invalid after release.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_builder_placeholder(
     builder_ptr: *mut C2paBuilder,
     format: *const c_char,
     manifest_bytes_ptr: *mut *const c_uchar,
 ) -> i64 {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let format = cstr_or_return_int!(format);
     let result = builder.placeholder(&format);
     let manifest_bytes = ok_or_return_int!(result);
-    let len = manifest_bytes.len() as i64;
-    if !manifest_bytes_ptr.is_null() {
-        *manifest_bytes_ptr = to_c_bytes(manifest_bytes);
-    }
-    len
+    out_bytes_or_return_int!(manifest_bytes, manifest_bytes_ptr)
 }
 
 /// Signs the manifest and returns composed bytes ready for embedding.
@@ -2288,6 +2074,7 @@ pub unsafe extern "C" fn c2pa_builder_placeholder(
 /// * builder_ptr: pointer to a Builder.
 /// * format: pointer to a C string with the mime type or extension.
 /// * manifest_bytes_ptr: pointer to a pointer to a c_uchar to return the signed manifest bytes.
+/// * (pass NULL to query only the length; nothing is allocated or written)
 ///
 /// # Errors
 /// Returns -1 on error (call c2pa_error() for the message).
@@ -2296,23 +2083,20 @@ pub unsafe extern "C" fn c2pa_builder_placeholder(
 ///
 /// # Safety
 /// Reads from NULL-terminated C strings.
-/// The returned bytes MUST be released by calling c2pa_free.
+/// If manifest_bytes_ptr is not NULL, the returned bytes are the library's
+/// allocation. Treat them as read-only and release them exactly once with
+/// c2pa_free, never C free or realloc. They are invalid after release.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_builder_sign_embeddable(
     builder_ptr: *mut C2paBuilder,
     format: *const c_char,
     manifest_bytes_ptr: *mut *const c_uchar,
 ) -> i64 {
-    ptr_or_return_int!(manifest_bytes_ptr);
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let builder = deref_or_return_int!(builder_ptr, C2paBuilder);
     let format = cstr_or_return_int!(format);
     let result = builder.sign_embeddable(&format);
     let manifest_bytes = ok_or_return_int!(result);
-    let len = manifest_bytes.len() as i64;
-    if !manifest_bytes_ptr.is_null() {
-        *manifest_bytes_ptr = to_c_bytes(manifest_bytes);
-    }
-    len
+    out_bytes_or_return_int!(manifest_bytes, manifest_bytes_ptr)
 }
 
 /// Sets the byte exclusion ranges on the DataHash assertion in a Builder.
@@ -2346,11 +2130,24 @@ pub unsafe extern "C" fn c2pa_builder_set_data_hash_exclusions(
     exclusions_ptr: *const u64,
     exclusion_count: usize,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
 
     if exclusion_count == 0 || exclusions_ptr.is_null() {
         ok_or_return_int!(builder.set_data_hash_exclusions(vec![]));
         return 0;
+    }
+
+    // Make sure counts don't wrap.
+    let byte_len = exclusion_count
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+    let Some(byte_len) = byte_len else {
+        CimplError::invalid_buffer_size(exclusion_count, "exclusion_count").set_last();
+        return -1;
+    };
+    if !is_safe_buffer_size(byte_len, exclusions_ptr as *const c_uchar) {
+        CimplError::invalid_buffer_size(exclusion_count, "exclusion_count").set_last();
+        return -1;
     }
 
     let flat = std::slice::from_raw_parts(exclusions_ptr, exclusion_count * 2);
@@ -2384,7 +2181,7 @@ pub unsafe extern "C" fn c2pa_builder_set_fixed_size_merkle(
     builder_ptr: *mut C2paBuilder,
     fixed_size_kb: usize,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
 
     builder.set_bmff_hash_fixed_leaf_size(fixed_size_kb);
 
@@ -2430,7 +2227,7 @@ pub unsafe extern "C" fn c2pa_builder_hash_mdat_bytes(
 
     let data = bytes_or_return_int!(data_ptr, data_len, "mdat_data");
 
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
 
     // save to hasher to build Merkle trees during final save
     ok_or_return_int!(builder.hash_bmff_mdat_bytes(mdat_id, data, large_size));
@@ -2474,62 +2271,11 @@ pub unsafe extern "C" fn c2pa_builder_update_hash_from_stream(
     format: *const c_char,
     stream: *mut C2paStream,
 ) -> c_int {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let mut builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
     let format = cstr_or_return_int!(format);
-    let stream = deref_mut_or_return_int!(stream, C2paStream);
+    let mut stream = deref_mut_or_return_int!(stream, C2paStream);
     ok_or_return_int!(builder.update_hash_from_stream(&format, &mut *stream));
     0
-}
-
-/// Convert a binary c2pa manifest into an embeddable version for the given format.
-/// A raw manifest (in application/c2pa format) can be uploaded to the cloud but
-/// it cannot be embedded directly into an asset without extra processing.
-/// This method converts the raw manifest into an embeddable version that can be
-/// embedded into an asset.
-///
-/// # Parameters
-/// * format: pointer to a C string with the mime type or extension.
-/// * manifest_bytes_ptr: pointer to a c_uchar with the raw manifest bytes.
-/// * manifest_bytes_size: the size of the manifest_bytes.
-/// * result_bytes_ptr: pointer to a pointer to a c_uchar to return the embeddable manifest bytes.
-///
-/// # Errors
-/// Returns -1 if there were errors, otherwise returns the size of the result_bytes.
-/// The error string can be retrieved by calling c2pa_error.
-///
-/// # Safety
-/// Reads from NULL-terminated C strings.
-/// The returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
-#[no_mangle]
-#[deprecated(
-    note = "Use c2pa_builder_compose_manifest() instead, so custom asset I/O handlers registered on the builder's Context are consulted. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-)]
-pub unsafe extern "C" fn c2pa_format_embeddable(
-    format: *const c_char,
-    manifest_bytes_ptr: *const c_uchar,
-    manifest_bytes_size: usize,
-    result_bytes_ptr: *mut *const c_uchar,
-) -> i64 {
-    let format = cstr_or_return_int!(format);
-    ptr_or_return_int!(manifest_bytes_ptr);
-    ptr_or_return_int!(result_bytes_ptr);
-
-    let bytes = bytes_or_return_int!(
-        manifest_bytes_ptr,
-        manifest_bytes_size,
-        "manifest_bytes_ptr"
-    );
-
-    // Legacy C API: no Builder/Context available, so only the built-in global registry is used.
-    #[allow(deprecated)]
-    let result = c2pa::Builder::composed_manifest(bytes, &format);
-    let result_bytes = ok_or_return_int!(result);
-    let len = result_bytes.len() as i64;
-    if !result_bytes_ptr.is_null() {
-        *result_bytes_ptr = to_c_bytes(result_bytes);
-    }
-    len
 }
 
 /// Convert a binary C2PA manifest into an embeddable version for the given format.
@@ -2551,8 +2297,9 @@ pub unsafe extern "C" fn c2pa_format_embeddable(
 ///
 /// # Safety
 /// Reads from NULL-terminated C strings.
-/// The returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
+/// The returned bytes are the library's allocation. Treat them as read-only
+/// and release them exactly once with c2pa_free, never C free or realloc.
+/// They are invalid after release.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_builder_compose_manifest(
     builder_ptr: *mut C2paBuilder,
@@ -2561,7 +2308,7 @@ pub unsafe extern "C" fn c2pa_builder_compose_manifest(
     manifest_bytes_size: usize,
     result_bytes_ptr: *mut *const c_uchar,
 ) -> i64 {
-    let builder = deref_mut_or_return_int!(builder_ptr, C2paBuilder);
+    let builder = deref_or_return_int!(builder_ptr, C2paBuilder);
     let format = cstr_or_return_int!(format);
     ptr_or_return_int!(manifest_bytes_ptr);
     ptr_or_return_int!(result_bytes_ptr);
@@ -2574,16 +2321,13 @@ pub unsafe extern "C" fn c2pa_builder_compose_manifest(
 
     let result = builder.compose_manifest(bytes, &format);
     let result_bytes = ok_or_return_int!(result);
-    let len = result_bytes.len() as i64;
-    if !result_bytes_ptr.is_null() {
-        *result_bytes_ptr = to_c_bytes(result_bytes);
-    }
-    len
+    out_bytes_or_return_int!(result_bytes, result_bytes_ptr)
 }
 
 /// Creates a C2paSigner from a callback and configuration.
 ///
 /// # Parameters
+/// * context: an opaque context value passed to the callback.
 /// * callback: a callback function to sign data.
 /// * alg: the signing algorithm.
 /// * certs: a pointer to a NULL-terminated string containing the certificate chain in PEM format.
@@ -2600,14 +2344,30 @@ pub unsafe extern "C" fn c2pa_builder_compose_manifest(
 /// When binding through the C API to other languages, the callback must live long
 /// enough, possibly being re-used and called multiple times. The callback is logically
 /// owned by the host/caller.
+/// `context` must be safe to use from any thread
+/// (caller upholds `Send + Sync` for the pointed-to data).
+///
+/// # Callback contract
+///
+/// A callback must not block forever:
+/// the handles it borrowed stay borrowed (during the run).
+/// Not returning from the callback means handles can't be freed anymore.
+///
+/// Apply a timeout inside the callback, to avoid spinning forever.
+/// Return a negative value to propagate an error on failure. A successful return value must not
+/// exceed the `signed_len` supplied to the callback.
+///
+/// A signer is borrowed shared for the duration of a sign call, so any number
+/// of concurrent calls may use the same signer and its callback may run in
+/// parallel.
 ///
 /// # Example
 /// ```c
-/// auto result = c2pa_signer_create(callback, alg, certs, tsa_url);
+/// auto result = c2pa_signer_create(context, callback, alg, certs, tsa_url);
 /// if (result == NULL) {
 ///     auto error = c2pa_error();
 ///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
+///     c2pa_free(error);
 /// }
 /// ```
 #[no_mangle]
@@ -2627,7 +2387,9 @@ pub unsafe extern "C" fn c2pa_signer_create(
     // the context set on the CallbackSigner closure
     let c_callback = move |context: *const (), data: &[u8]| {
         // we need to guess at a max signed size, the callback must verify this is big enough or fail.
-        let signed_len_max = data.len() * 2;
+        let signed_len_max = data.len().checked_mul(2).ok_or_else(|| {
+            c2pa::Error::BadParam("signer callback buffer length overflow".to_string())
+        })?;
         let mut signed_bytes: Vec<u8> = vec![0; signed_len_max];
         let signed_size = unsafe {
             (callback)(
@@ -2641,7 +2403,13 @@ pub unsafe extern "C" fn c2pa_signer_create(
         if signed_size < 0 {
             return Err(c2pa::Error::CoseSignature); // todo:: return errors from callback
         }
-        signed_bytes.set_len(signed_size as usize);
+        let signed_size = signed_size as usize;
+        if signed_size > signed_len_max {
+            return Err(c2pa::Error::BadParam(format!(
+                "signer callback returned {signed_size} bytes for a buffer with capacity {signed_len_max}"
+            )));
+        }
+        signed_bytes.truncate(signed_size);
         Ok(signed_bytes)
     };
 
@@ -2677,7 +2445,11 @@ pub unsafe extern "C" fn c2pa_signer_create(
 ///
 /// # Safety
 /// Both signer pointers must have been created by a `c2pa_signer_*` function and not yet freed.
-/// After this call they are invalid — do NOT pass them to `c2pa_free`.
+/// The two signer handles must be different objects; one signer can't be both
+/// signer and identity signer at the same time.
+/// Both are consumed by a successful call and are invalid afterward. On
+/// failure nothing is consumed: both handles are validated before either is
+/// taken, so a rejected call leaves the caller owning both, still freeable.
 /// The returned value MUST be released by calling `c2pa_free`.
 /// `referenced_assertions` and `roles`, if non-NULL, must each point to a NULL-terminated array
 /// of NULL-terminated UTF-8 strings that remain valid for the duration of this call.
@@ -2691,7 +2463,7 @@ pub unsafe extern "C" fn c2pa_signer_create(
 /// if (signer == NULL) {
 ///     char* error = c2pa_error();
 ///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
+///     c2pa_free(error);
 /// }
 /// ```
 #[no_mangle]
@@ -2701,11 +2473,16 @@ pub unsafe extern "C" fn c2pa_identity_signer_create(
     referenced_assertions: *const *const c_char,
     roles: *const *const c_char,
 ) -> *mut C2paSigner {
-    let c2pa_signer = untrack_or_return_null!(c2pa_signer_ptr, C2paSigner);
-    let identity_signer = untrack_or_return_null!(identity_signer_ptr, C2paSigner);
-
     let referenced_assertions = cstr_array_or_return_null!(referenced_assertions);
     let roles = cstr_array_or_return_null!(roles);
+
+    ok_or_return_null!(ensure_trackable());
+
+    // Consume both signers, or none.
+    let (c2pa_signer, identity_signer) = ok_or_return_null!(untrack_owned_pair::<C2paSigner>(
+        c2pa_signer_ptr,
+        identity_signer_ptr
+    ));
 
     let refs: Vec<&str> = referenced_assertions.iter().map(|s| s.as_str()).collect();
     let role_refs: Vec<&str> = roles.iter().map(|s| s.as_str()).collect();
@@ -2713,6 +2490,166 @@ pub unsafe extern "C" fn c2pa_identity_signer_create(
     let signer = create_signer::from_x509_identity(
         Box::new(c2pa_signer.signer),
         Box::new(identity_signer.signer),
+        &refs,
+        &role_refs,
+    );
+
+    box_tracked!(C2paSigner {
+        signer: Box::new(signer),
+    })
+}
+
+/// A [`CredentialHolder`] backed by a C callback.
+struct CallbackCredentialHolder {
+    context: *const (),
+    sig_type: &'static str,
+    reserve_size: usize,
+    callback: CredentialHolderCallback,
+}
+
+// Safety: the caller guarantees that `context` is safe to use from any thread
+// for as long as the signer lives.
+unsafe impl Send for CallbackCredentialHolder {}
+unsafe impl Sync for CallbackCredentialHolder {}
+
+impl CredentialHolder for CallbackCredentialHolder {
+    fn sig_type(&self) -> &'static str {
+        self.sig_type
+    }
+
+    fn reserve_size(&self) -> usize {
+        self.reserve_size
+    }
+
+    fn sign(&self, signer_payload: &SignerPayload) -> Result<Vec<u8>, IdentityBuilderError> {
+        let mut payload_cbor: Vec<u8> = vec![];
+        c2pa_cbor::to_writer(&mut payload_cbor, signer_payload)
+            .map_err(|e| IdentityBuilderError::CborGenerationError(e.to_string()))?;
+
+        let mut signed_bytes: Vec<u8> = vec![0; self.reserve_size];
+        let signed_size = unsafe {
+            (self.callback)(
+                self.context,
+                payload_cbor.as_ptr(),
+                payload_cbor.len(),
+                signed_bytes.as_mut_ptr(),
+                self.reserve_size,
+            )
+        };
+        if signed_size < 0 {
+            return Err(IdentityBuilderError::SignerError(format!(
+                "credential holder callback failed ({signed_size})"
+            )));
+        }
+        let signed_size = signed_size as usize;
+        if signed_size > self.reserve_size {
+            return Err(IdentityBuilderError::BoxSizeTooSmall);
+        }
+        signed_bytes.truncate(signed_size);
+        Ok(signed_bytes)
+    }
+}
+
+/// Creates a C2paSigner that signs the C2PA claim with an existing [`C2paSigner`] and
+/// embeds one CAWG identity assertion whose `signature` is produced by a callback.
+///
+/// Use this for credential types other than X.509, such as an identity claims
+/// aggregation credential (`sig_type` = `cawg.identity_claims_aggregation`) that an
+/// aggregator issues at signing time. The callback receives the CBOR `signer_payload`
+/// (referenced assertions with their final hashes, `sig_type`, roles) and returns the
+/// bytes to place in the assertion's `signature` field (for an ICA credential: the
+/// COSE_Sign1 over the verifiable credential).
+///
+/// Dynamic assertions already carried by `c2pa_signer` are kept, so a signer from
+/// [`c2pa_identity_signer_create`] can be passed here to emit both the X.509 and the
+/// callback-backed identity assertions.
+///
+/// The input signer is **consumed** by this call: ownership transfers to the returned
+/// signer and the caller MUST NOT free it afterward.
+///
+/// # Parameters
+/// * `c2pa_signer`: A `C2paSigner` used to sign the C2PA claim. Consumed by this call.
+/// * `sig_type`: The identity assertion's `sig_type` (NULL-terminated UTF-8), for example
+///   `cawg.identity_claims_aggregation`.
+/// * `reserve_size`: The maximum size in bytes of the signature the callback will return.
+///   Signing fails if the callback returns more.
+/// * `context`: An opaque pointer passed back to the callback.
+/// * `callback`: The [`CredentialHolderCallback`].
+/// * `referenced_assertions`: A NULL-terminated array of NULL-terminated UTF-8 strings naming
+///   assertions to reference in the identity assertion, or NULL if none. The hard binding
+///   assertion is always referenced.
+/// * `roles`: A NULL-terminated array of NULL-terminated UTF-8 strings specifying the named
+///   actor's roles, or NULL if none.
+///
+/// # Errors
+/// Returns NULL if the signer pointer is NULL, `sig_type` is NULL or empty, or
+/// `reserve_size` is 0; call `c2pa_error` to retrieve the error string. On failure the
+/// input signer is NOT consumed.
+///
+/// # Safety
+/// `c2pa_signer_ptr` must have been created by a `c2pa_signer_*` function and not yet freed.
+/// After a successful call it is invalid — do NOT pass it to `c2pa_free`.
+/// The returned value MUST be released by calling `c2pa_free`.
+/// `sig_type`, `referenced_assertions` and `roles` are read during this call only.
+/// `context` and `callback` must stay valid for as long as the returned signer lives and
+/// may be used from the thread that signs.
+///
+/// # Example
+/// ```c
+/// isize ica_credential(const void* ctx, const unsigned char* payload, size_t len,
+///                      unsigned char* out, size_t out_len) {
+///     // POST payload to the aggregator, copy the COSE_Sign1 it returns into out
+///     ...
+/// }
+/// C2paSigner* c2pa = c2pa_signer_create(c2pa_ctx, c2pa_sign_cb, C2PA_SIGNING_ALG_ES256, c2pa_certs, NULL);
+/// const char* refs[] = { "c2pa.actions", NULL };
+/// C2paSigner* signer = c2pa_identity_signer_create_with_credential_holder(
+///     c2pa, "cawg.identity_claims_aggregation", 8192, my_ctx, ica_credential, refs, NULL);
+/// ```
+#[no_mangle]
+pub unsafe extern "C" fn c2pa_identity_signer_create_with_credential_holder(
+    c2pa_signer_ptr: *mut C2paSigner,
+    sig_type: *const c_char,
+    reserve_size: usize,
+    context: *const c_void,
+    callback: CredentialHolderCallback,
+    referenced_assertions: *const *const c_char,
+    roles: *const *const c_char,
+) -> *mut C2paSigner {
+    let sig_type = cstr_or_return_null!(sig_type);
+    if sig_type.is_empty() {
+        CimplError::null_parameter("sig_type (empty)").set_last();
+        return std::ptr::null_mut();
+    }
+    if reserve_size == 0 {
+        CimplError::null_parameter("reserve_size (0)").set_last();
+        return std::ptr::null_mut();
+    }
+    // Every parameter is validated before the signer is consumed, so a failed
+    // call leaves `c2pa_signer_ptr` usable.
+    let referenced_assertions = cstr_array_or_return_null!(referenced_assertions);
+    let roles = cstr_array_or_return_null!(roles);
+    ptr_or_return_null!(c2pa_signer_ptr);
+    let c2pa_signer = untrack_or_return_null!(c2pa_signer_ptr, C2paSigner);
+
+    let refs: Vec<&str> = referenced_assertions.iter().map(|s| s.as_str()).collect();
+    let role_refs: Vec<&str> = roles.iter().map(|s| s.as_str()).collect();
+
+    // `CredentialHolder::sig_type` returns `&'static str`; the value is owned by
+    // the holder for the life of the signer, so leaking one small string per
+    // signer creation is the cost of matching that trait.
+    let sig_type: &'static str = Box::leak(sig_type.into_boxed_str());
+
+    let holder = CallbackCredentialHolder {
+        context: context as *const (),
+        sig_type,
+        reserve_size,
+        callback,
+    };
+
+    let signer = create_signer::from_credential_holder(
+        Box::new(c2pa_signer.signer),
+        Box::new(holder),
         &refs,
         &role_refs,
     );
@@ -2741,7 +2678,7 @@ pub unsafe extern "C" fn c2pa_identity_signer_create(
 /// if (result == NULL) {
 ///     auto error = c2pa_error();
 ///     printf("Error: %s\n", error);
-///     c2pa_string_free(error);
+///     c2pa_free(error);
 /// }
 /// ```
 #[no_mangle]
@@ -2765,28 +2702,6 @@ pub unsafe extern "C" fn c2pa_signer_from_info(signer_info: &C2paSignerInfo) -> 
     }
 }
 
-/// Creates a C2paSigner from the settings.
-/// The signer is created from the settings defined in the c2pa_settings.json file.
-///
-/// # Errors
-/// Returns NULL if there were errors, otherwise returns a pointer to a C2paSigner.
-/// The error string can be retrieved by calling c2pa_error.
-/// # Safety
-/// The returned value MUST be released by calling c2pa_free
-/// and it is no longer valid after that call.
-#[no_mangle]
-#[deprecated(
-    note = "Use c2pa_context_builder_set_signer() to configure a signer on a context instead."
-)]
-pub unsafe extern "C" fn c2pa_signer_from_settings() -> *mut C2paSigner {
-    // Legacy C API: reads signer configuration from thread-local settings (set by c2pa_load_settings).
-    #[allow(deprecated)]
-    let signer = ok_or_return_null!(C2paSettings::signer());
-    box_tracked!(C2paSigner {
-        signer: Box::new(signer),
-    })
-}
-
 /// Returns the size to reserve for the signature for this signer.
 ///
 /// # Parameters
@@ -2800,28 +2715,67 @@ pub unsafe extern "C" fn c2pa_signer_from_settings() -> *mut C2paSigner {
 /// The signer_ptr must be a valid pointer to a C2paSigner.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_signer_reserve_size(signer_ptr: *mut C2paSigner) -> i64 {
-    let c2pa_signer = deref_mut_or_return_int!(signer_ptr, C2paSigner);
+    let c2pa_signer = deref_or_return_int!(signer_ptr, C2paSigner);
     c2pa_signer.signer.reserve_size() as i64
 }
 
-/// Frees a C2paSigner allocated by Rust.
+/// Staples a DER-encoded OCSP response into every signature the signer produces
+/// (the `rVals.ocspVals` COSE header).
 ///
-/// **Note**: This function is maintained for backward compatibility. New code should
-/// use [`c2pa_free`] instead, which works for all pointer types.
+/// Calls stack: call once per certificate along the chain, signing certificate
+/// first, since validators check the first response against the signing certificate.
+/// The caller fetches the responses and keeps them fresh; OCSP responses expire, so
+/// create a new signer when they are refreshed.
+///
+/// This consumes the original signer and returns a new signer.
+///
+/// # Errors
+/// Returns NULL if the signer pointer is NULL or `ocsp_response` is NULL or empty;
+/// call `c2pa_error` to retrieve the error string. On failure the input signer is
+/// NOT consumed.
 ///
 /// # Safety
-/// The C2paSigner can only be freed once and is invalid after this call.
+/// `signer_ptr` must have been created by a `c2pa_signer_*` function and not yet freed.
+/// After a successful call it is invalid — do NOT pass it to `c2pa_free`.
+/// `ocsp_response` is read during this call only.
+/// The returned value MUST be released by calling `c2pa_free`.
+///
+/// # Example
+/// ```c
+/// C2paSigner* signer = c2pa_signer_create(ctx, sign_cb, C2PA_SIGNING_ALG_ES256, certs, NULL);
+/// C2paSigner* stapled = c2pa_signer_with_ocsp_response(signer, leaf_ocsp, leaf_ocsp_len);
+/// if (stapled == NULL) {
+///     // signer is still owned and usable
+///     auto error = c2pa_error();
+///     printf("Error: %s\n", error);
+///     c2pa_free(error);
+/// } else {
+///     signer = stapled; // repeat with each intermediate CA's response
+/// }
+/// ```
 #[no_mangle]
-#[deprecated(note = "Use c2pa_free() instead, which works for all pointer types.")]
-pub unsafe extern "C" fn c2pa_signer_free(signer_ptr: *const C2paSigner) {
-    cimpl_free!(signer_ptr);
+pub unsafe extern "C" fn c2pa_signer_with_ocsp_response(
+    signer_ptr: *mut C2paSigner,
+    ocsp_response: *const c_uchar,
+    ocsp_response_len: usize,
+) -> *mut C2paSigner {
+    let ocsp_response = bytes_or_return_null!(ocsp_response, ocsp_response_len, "ocsp_response");
+    let c2pa_signer = untrack_or_return_null!(signer_ptr, C2paSigner);
+    let signer = create_signer::with_ocsp_responses(
+        Box::new(c2pa_signer.signer),
+        vec![ocsp_response.to_vec()],
+    );
+    box_tracked!(C2paSigner {
+        signer: Box::new(signer),
+    })
 }
 
 #[no_mangle]
 /// Signs a byte array using the Ed25519 algorithm.
 /// # Safety
-/// The returned value MUST be freed by calling c2pa_free
-/// and it is no longer valid after that call.
+/// The returned bytes are the library's allocation. Treat them as read-only
+/// and release them exactly once with c2pa_free, never C free or realloc.
+/// They are invalid after release.
 pub unsafe extern "C" fn c2pa_ed25519_sign(
     bytes: *const c_uchar,
     len: usize,
@@ -2838,18 +2792,6 @@ pub unsafe extern "C" fn c2pa_ed25519_sign(
 }
 
 #[no_mangle]
-/// Frees a signature allocated by Rust.
-///
-/// **Note**: This function is maintained for backward compatibility. New code should
-/// use [`c2pa_free`] instead, which works for all pointer types.
-///
-/// # Safety
-/// The signature can only be freed once and is invalid after this call.
-#[deprecated(note = "Use c2pa_free() instead, which works for all pointer types.")]
-pub unsafe extern "C" fn c2pa_signature_free(signature_ptr: *const u8) {
-    cimpl_free!(signature_ptr);
-}
-
 /// Returns a [*const *const c_char] with the contents of of the provided [Vec<String>].
 ///
 /// # Parameters
@@ -2868,31 +2810,56 @@ pub unsafe extern "C" fn c2pa_signature_free(signature_ptr: *const u8) {
 /// # Note
 /// This should be used internally. We don't want to support this as a public API.
 unsafe fn c2pa_mime_types_to_c_array(strs: Vec<String>, count: *mut usize) -> *const *const c_char {
+    if count.is_null() {
+        return std::ptr::null();
+    }
     // Even if the array is exposed as a `*const *const c_char` for read-only access,
     // the underlying memory must be allocated as `*mut *mut c_char` because freeing
     // or deallocating memory requires a mutable pointer. This ensures the caller can
     // safely release ownership of both the array and its strings.
-    let mut mime_ptrs: Vec<*mut c_char> = strs.into_iter().map(to_c_string).collect();
-    mime_ptrs.shrink_to_fit();
+    let mime_ptrs: Vec<*mut c_char> = strs.into_iter().map(to_c_string).collect();
 
-    // verify that the length and capacity of the vector are identitical, as we rely on this later
-    // when de-allocating the memory associated to this vector.
-    debug_assert_eq!(mime_ptrs.len(), mime_ptrs.capacity());
+    // to_c_string returns NULL when it cannot track the buffer.
+    if mime_ptrs.iter().any(|p| p.is_null()) {
+        for ptr in mime_ptrs {
+            if !ptr.is_null() {
+                cimpl_free(ptr as *mut c_void);
+            }
+        }
+        CimplError::other("could not allocate mime type strings").set_last();
+        *count = 0;
+        return std::ptr::null();
+    }
 
-    *count = mime_ptrs.len();
+    if mime_ptrs.is_empty() {
+        *count = 0;
+        return std::ptr::null();
+    }
 
-    let ptr = mime_ptrs.as_ptr();
-    std::mem::forget(mime_ptrs);
-
-    ptr as *const *const c_char
+    let len = mime_ptrs.len();
+    let ptr = track_string_array(mime_ptrs);
+    if ptr.is_null() {
+        CimplError::other("could not track mime type array").set_last();
+        *count = 0;
+        return ptr;
+    }
+    *count = len;
+    ptr
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::CString, io::Seek, panic::catch_unwind};
+    use std::{
+        ffi::{CStr, CString},
+        io::{Read, Seek},
+        panic::catch_unwind,
+    };
 
     use super::*;
-    use crate::TestStream;
+    use crate::{
+        c2pa_create_stream, checkout_exclusive, checkout_shared, C2paSeekMode, StreamContext,
+        TestStream,
+    };
 
     macro_rules! fixture_path {
         ($path:expr) => {
@@ -2900,9 +2867,314 @@ mod tests {
         };
     }
 
+    unsafe fn assert_returned_bytes_and_free(ptr: *const c_uchar, len: i64) {
+        assert!(len > 0, "byte API failed: {:?}", CimplError::last_message());
+        assert!(!ptr.is_null());
+        let bytes = std::slice::from_raw_parts(ptr, usize::try_from(len).unwrap());
+        assert!(bytes.iter().any(|byte| *byte != 0));
+        assert_eq!(c2pa_free(ptr.cast()), 0);
+    }
+
+    #[test]
+    fn test_byte_return_adapter_allocation_identity() {
+        unsafe fn return_bytes(bytes: Vec<u8>, out: *mut *const c_uchar) -> i64 {
+            out_bytes_or_return_int!(bytes, out)
+        }
+
+        for capacity in [5, 64, 4096] {
+            for use_out_param in [false, true] {
+                let mut bytes = Vec::with_capacity(capacity);
+                bytes.extend_from_slice(&[1, 2, 3, 4, 5]);
+                let original = bytes.as_ptr();
+                let mut returned = std::ptr::null();
+                let len = if use_out_param {
+                    unsafe { return_bytes(bytes, &mut returned) }
+                } else {
+                    returned = crate::to_c_bytes(bytes);
+                    5
+                };
+                assert_eq!(len, 5);
+                assert!(!returned.is_null());
+                if (original as usize).is_multiple_of(2) {
+                    assert_eq!(returned, original);
+                } else {
+                    assert_ne!(returned, original);
+                }
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(returned, 5) },
+                    [1, 2, 3, 4, 5]
+                );
+                unsafe { assert_returned_bytes_and_free(returned, len) };
+            }
+        }
+        let mut returned = std::ptr::dangling();
+        assert_eq!(unsafe { return_bytes(Vec::new(), &mut returned) }, 0);
+        assert!(returned.is_null());
+        assert_eq!(
+            unsafe { return_bytes(vec![1, 2, 3], std::ptr::null_mut()) },
+            3
+        );
+    }
+
+    fn malloc_http_response(status: i32, bytes: &[u8]) -> C2paHttpResponse {
+        let body = unsafe { libc::malloc(bytes.len().max(1)) }.cast::<u8>();
+        assert!(!body.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), body, bytes.len()) };
+        C2paHttpResponse {
+            status,
+            body,
+            body_len: bytes.len(),
+        }
+    }
+
+    #[test]
+    fn test_http_body_allocation_identity_and_partial_reads() {
+        let response = malloc_http_response(200, b"hello");
+        let original = response.body;
+        let mut body = unsafe { MallocBody::from_raw(response) };
+        assert_eq!(body.ptr, original);
+        assert_eq!(body.read(&mut []).unwrap(), 0);
+        let mut first = [0; 2];
+        assert_eq!(body.read(&mut first).unwrap(), 2);
+        assert_eq!(&first, b"he");
+        let mut rest = Vec::new();
+        body.read_to_end(&mut rest).unwrap();
+        assert_eq!(&rest, b"llo");
+        assert_eq!(body.read(&mut first).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_http_body_empty_and_null() {
+        let responses = [
+            malloc_http_response(200, b""),
+            C2paHttpResponse {
+                status: 200,
+                body: std::ptr::null_mut(),
+                body_len: 0,
+            },
+            C2paHttpResponse {
+                status: 200,
+                body: std::ptr::null_mut(),
+                body_len: 10,
+            },
+        ];
+        for response in responses {
+            let mut response = unsafe { response.into_http_response() }.unwrap();
+            let mut bytes = Vec::new();
+            assert_eq!(response.body_mut().read_to_end(&mut bytes).unwrap(), 0);
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_http_body_resolver_success_and_error_cleanup() {
+        unsafe extern "C" fn callback(
+            context: *mut c_void,
+            _request: *const C2paHttpRequest,
+            response: *mut C2paHttpResponse,
+        ) -> c_int {
+            let (source, rc) = &mut *context.cast::<(C2paHttpResponse, c_int)>();
+            response.write(C2paHttpResponse {
+                status: source.status,
+                body: std::mem::replace(&mut source.body, std::ptr::null_mut()),
+                body_len: source.body_len,
+            });
+            if *rc != 0 {
+                CimplError::other("test HTTP callback failure").set_last();
+            }
+            *rc
+        }
+
+        for (status, rc) in [(200, 0), (0, 0), (200, -1)] {
+            let mut context = (malloc_http_response(status, b"hello"), rc);
+            let resolver = C2paHttpResolver {
+                context: (&mut context as *mut (C2paHttpResponse, c_int)).cast(),
+                callback,
+            };
+            let request = c2pa::http::http::Request::builder()
+                .uri("https://example.com/manifest")
+                .body(Vec::new())
+                .unwrap();
+            let response = c2pa::http::SyncHttpResolver::http_resolve(&resolver, request);
+            assert!(context.0.body.is_null());
+            if status == 200 && rc == 0 {
+                let mut response = response.unwrap();
+                assert_eq!(response.status(), 200);
+                let mut bytes = Vec::new();
+                response.body_mut().read_to_end(&mut bytes).unwrap();
+                assert_eq!(&bytes, b"hello");
+            } else {
+                assert!(response.is_err());
+                if rc != 0 {
+                    assert!(response
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("test HTTP callback failure"));
+                    CimplError::take_last();
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn capture_timeout(
+        context: *mut c_void,
+        request: *const C2paHttpRequest,
+        response: *mut C2paHttpResponse,
+    ) -> c_int {
+        unsafe {
+            *(context as *mut u64) = (*request).timeout_ms;
+            (*response).status = 200;
+        }
+        0
+    }
+
+    #[test]
+    fn test_http_resolver_callback_receives_timeout_ms() {
+        use std::time::Duration;
+
+        use c2pa::http::{RequestTimeout, SyncHttpResolver};
+
+        for (timeout, expected) in [
+            (None, 0),
+            (Some(Duration::from_millis(2_000)), 2_000),
+            (Some(Duration::from_micros(1)), 1),
+            (Some(Duration::from_micros(1_500)), 2),
+            (Some(Duration::MAX), u64::MAX),
+        ] {
+            let mut seen = u64::MAX - 1;
+            let resolver = C2paHttpResolver {
+                context: &mut seen as *mut u64 as *const c_void,
+                callback: capture_timeout,
+            };
+            let mut request = c2pa::http::http::Request::get("https://example.com/manifest");
+            if let Some(timeout) = timeout {
+                request = request.extension(RequestTimeout(timeout));
+            }
+            let response = resolver.http_resolve(request.body(Vec::new()).unwrap());
+            assert_eq!(response.unwrap().status(), 200);
+            assert_eq!(seen, expected);
+        }
+    }
+
+    #[test]
+    fn test_http_body_drop_before_eof() {
+        let response = malloc_http_response(200, b"hello");
+        let mut response = unsafe { response.into_http_response() }.unwrap();
+        let mut byte = [0];
+        assert_eq!(response.body_mut().read(&mut byte).unwrap(), 1);
+        assert_eq!(&byte, b"h");
+    }
+
+    fn setup_builder_with_context_signer() -> *mut C2paBuilder {
+        unsafe {
+            let settings = c2pa_settings_new();
+            assert!(!settings.is_null());
+            let data = CString::new(include_str!(fixture_path!("test_settings.json"))).unwrap();
+            let format = CString::new("json").unwrap();
+            assert_eq!(
+                c2pa_settings_update_from_string(settings, data.as_ptr(), format.as_ptr()),
+                0
+            );
+            let context_builder = c2pa_context_builder_new();
+            assert!(!context_builder.is_null());
+            assert_eq!(
+                c2pa_context_builder_set_settings(context_builder, settings),
+                0
+            );
+            let context = c2pa_context_builder_build(context_builder);
+            assert!(!context.is_null());
+            let builder = c2pa_builder_from_context(context);
+            assert!(!builder.is_null());
+            assert_eq!(c2pa_free(settings.cast()), 0);
+            assert_eq!(c2pa_free(context.cast()), 0);
+            builder
+        }
+    }
+
+    #[test]
+    fn test_c2pa_builder_sign_context_returned_bytes() {
+        let builder = setup_builder_with_context_signer();
+        let format = CString::new("image/jpeg").unwrap();
+        let mut source = TestStream::new(include_bytes!(fixture_path!("IMG_0003.jpg")).to_vec());
+        let mut dest = TestStream::new(Vec::new());
+        let mut bytes = std::ptr::null();
+        unsafe {
+            let len = c2pa_builder_sign_context(
+                builder,
+                format.as_ptr(),
+                source.as_ptr(),
+                dest.as_ptr(),
+                &mut bytes,
+            );
+            assert_returned_bytes_and_free(bytes, len);
+            assert_eq!(c2pa_free(builder.cast()), 0);
+        }
+    }
+
+    #[test]
+    fn test_c2pa_builder_placeholder_returned_bytes() {
+        let builder = setup_builder_with_context_signer();
+        let format = CString::new("image/jpeg").unwrap();
+        let mut bytes = std::ptr::null();
+        unsafe {
+            let len = c2pa_builder_placeholder(builder, format.as_ptr(), &mut bytes);
+            assert_returned_bytes_and_free(bytes, len);
+            assert_eq!(c2pa_free(builder.cast()), 0);
+        }
+    }
+
+    #[test]
+    fn test_remote_manifest_timeout_reaches_c_callback() {
+        for (setting, expected) in [(None, 10_000), (Some("2500"), 2_500)] {
+            let mut seen = 0u64;
+            let builder = unsafe { c2pa_context_builder_new() };
+            if let Some(setting) = setting {
+                let settings = unsafe { c2pa_settings_new() };
+                let path = CString::new("core.http_request_timeout_in_ms").unwrap();
+                let value = CString::new(setting).unwrap();
+                assert_eq!(
+                    unsafe { c2pa_settings_set_value(settings, path.as_ptr(), value.as_ptr()) },
+                    0
+                );
+                assert_eq!(
+                    unsafe { c2pa_context_builder_set_settings(builder, settings) },
+                    0
+                );
+                assert_eq!(unsafe { c2pa_free(settings as *const c_void) }, 0);
+            }
+            let resolver = unsafe {
+                c2pa_http_resolver_create(&mut seen as *mut u64 as *const c_void, capture_timeout)
+            };
+            assert_eq!(
+                unsafe { c2pa_context_builder_set_http_resolver(builder, resolver) },
+                0
+            );
+            let context = unsafe { c2pa_context_builder_build(builder) };
+            assert!(!context.is_null());
+
+            let mut stream = TestStream::new(include_bytes!(fixture_path!("cloud.jpg")).to_vec());
+            let format = CString::new("image/jpeg").unwrap();
+            let reader = unsafe {
+                c2pa_reader_with_stream(
+                    c2pa_reader_from_context(context),
+                    format.as_ptr(),
+                    stream.as_ptr(),
+                )
+            };
+            if !reader.is_null() {
+                assert_eq!(unsafe { c2pa_free(reader as *const c_void) }, 0);
+            }
+            assert_eq!(unsafe { c2pa_free(context as *const c_void) }, 0);
+            assert!(
+                (expected - 100..=expected).contains(&seen),
+                "expected about {expected} ms, got {seen}"
+            );
+        }
+    }
+
     /// Helper to create a signer and builder for testing
     /// Returns (signer, builder)
-    #[allow(deprecated)]
     fn setup_signer_and_builder_for_signing_tests() -> (*mut C2paSigner, *mut C2paBuilder) {
         let certs = include_str!(fixture_path!("certs/ed25519.pub"));
         let private_key = include_bytes!(fixture_path!("certs/ed25519.pem"));
@@ -2919,14 +3191,18 @@ mod tests {
         assert!(!signer.is_null());
 
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         (signer, builder)
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_ed25519_sign() {
         let bytes = b"test";
         let private_key = include_bytes!(fixture_path!("certs/ed25519.pem"));
@@ -2934,11 +3210,10 @@ mod tests {
         let signature =
             unsafe { c2pa_ed25519_sign(bytes.as_ptr(), bytes.len(), private_key.as_ptr()) };
         assert!(!signature.is_null());
-        unsafe { c2pa_signature_free(signature) };
+        unsafe { assert_eq!(c2pa_free(signature as *const c_void), 0) };
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_signer_from_info() {
         let certs = include_str!(fixture_path!("certs/ed25519.pub"));
         let private_key = include_bytes!(fixture_path!("certs/ed25519.pem"));
@@ -2953,7 +3228,7 @@ mod tests {
         };
         let signer = unsafe { c2pa_signer_from_info(&signer_info) };
         assert!(!signer.is_null());
-        unsafe { c2pa_signer_free(signer) };
+        unsafe { assert_eq!(c2pa_free(signer as *const c_void), 0) };
     }
 
     #[test]
@@ -2970,12 +3245,98 @@ mod tests {
         let signer = unsafe { c2pa_signer_from_info(&signer_info) };
         assert!(signer.is_null());
         let error = unsafe { c2pa_error() };
-        let error = unsafe { CString::from_raw(error) };
+        let error_owned = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
+        let error = error_owned;
         assert_eq!(error.to_str().unwrap(), "Other: Invalid signing algorithm");
     }
 
     #[test]
-    #[allow(deprecated)]
+    fn test_set_signer_leaves_signer_alone_when_builder_is_invalid() {
+        // A signer must be usable even after being called on a broken builder.
+        let certs = include_str!(fixture_path!("certs/ed25519.pub"));
+        let private_key = include_bytes!(fixture_path!("certs/ed25519.pem"));
+        let alg = CString::new("Ed25519").unwrap();
+        let sign_cert = CString::new(certs).unwrap();
+        let private_key = CString::new(private_key).unwrap();
+        let signer_info = C2paSignerInfo {
+            alg: alg.as_ptr(),
+            sign_cert: sign_cert.as_ptr(),
+            private_key: private_key.as_ptr(),
+            ta_url: std::ptr::null(),
+        };
+        let signer = unsafe { c2pa_signer_from_info(&signer_info) };
+        assert!(!signer.is_null());
+
+        // On purpose untracked to trigger an error.
+        let bogus_builder = 0xdead_beef_usize as *mut C2paContextBuilder;
+        let result = unsafe { c2pa_context_builder_set_signer(bogus_builder, signer) };
+        assert_eq!(result, -1, "an invalid builder must be rejected");
+
+        // Signer must still be usable.
+        assert_eq!(
+            unsafe { c2pa_free(signer as *const c_void) },
+            0,
+            "signer must still be freeable after the builder was rejected"
+        );
+    }
+
+    #[test]
+    fn test_failing_callback_leaves_handles_alone() {
+        unsafe extern "C" fn failing_read(
+            _ctx: *mut StreamContext,
+            _data: *mut u8,
+            _len: isize,
+        ) -> isize {
+            -1
+        }
+        unsafe extern "C" fn noop_seek(
+            _ctx: *mut StreamContext,
+            _offset: isize,
+            _mode: C2paSeekMode,
+        ) -> isize {
+            0
+        }
+        unsafe extern "C" fn noop_write(
+            _ctx: *mut StreamContext,
+            _data: *const u8,
+            len: isize,
+        ) -> isize {
+            len
+        }
+        unsafe extern "C" fn noop_flush(_ctx: *mut StreamContext) -> isize {
+            0
+        }
+
+        let context = box_tracked!(()) as *mut StreamContext;
+        let source =
+            unsafe { c2pa_create_stream(context, failing_read, noop_seek, noop_write, noop_flush) };
+        let mut dest_stream = TestStream::new(Vec::new());
+
+        let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+
+        let format = CString::new("image/jpeg").unwrap();
+        let mut manifest_bytes_ptr = std::ptr::null();
+        let result = unsafe {
+            c2pa_builder_sign(
+                builder,
+                format.as_ptr(),
+                source,
+                dest_stream.as_ptr(),
+                signer,
+                &mut manifest_bytes_ptr,
+            )
+        };
+        assert_eq!(result, -1, "sign should have failed");
+
+        assert!(checkout_exclusive::<C2paBuilder>(builder).is_ok());
+        assert!(checkout_exclusive::<C2paSigner>(signer).is_ok());
+        assert_eq!(unsafe { c2pa_free(source as *const c_void) }, 0);
+        assert_eq!(unsafe { c2pa_free(builder as *const c_void) }, 0);
+        assert_eq!(unsafe { c2pa_free(signer as *const c_void) }, 0);
+    }
+
+    #[test]
     fn test_sign_with_info() {
         let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
         let mut source_stream = TestStream::new(source_image.to_vec());
@@ -2984,38 +3345,14 @@ mod tests {
 
         let (signer, builder) = setup_signer_and_builder_for_signing_tests();
 
-        let format = CString::new("image/jpeg").unwrap();
-        let mut manifest_bytes_ptr = std::ptr::null();
-        let _ = unsafe {
-            c2pa_builder_sign(
+        let result = unsafe {
+            c2pa_builder_set_intent(
                 builder,
-                format.as_ptr(),
-                source_stream.as_ptr(),
-                dest_stream.as_ptr(),
-                signer,
-                &mut manifest_bytes_ptr,
+                C2paBuilderIntent::Create,
+                C2paDigitalSourceType::DigitalCreation,
             )
         };
-        // let error = unsafe { c2pa_error() };
-        // let error = unsafe { CString::from_raw(error) };
-        // assert_eq!(error.to_str().unwrap(), "Other Invalid signing algorithm");
-        // assert_eq!(result, 65485);
-        unsafe {
-            c2pa_manifest_bytes_free(manifest_bytes_ptr);
-        }
-        unsafe { c2pa_builder_free(builder) };
-        unsafe { c2pa_signer_free(signer) };
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn builder_add_actions_and_sign() {
-        let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
-        let mut source_stream = TestStream::new(source_image.to_vec());
-        let dest_vec = Vec::new();
-        let mut dest_stream = TestStream::new(dest_vec);
-
-        let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+        assert_eq!(result, 0);
 
         let action_json = CString::new(
             r#"{
@@ -3028,13 +3365,12 @@ mod tests {
         )
         .unwrap();
 
-        // multiple calls add multiple actions
         let result = unsafe { c2pa_builder_add_action(builder, action_json.as_ptr()) };
         assert_eq!(result, 0);
 
         let format = CString::new("image/jpeg").unwrap();
         let mut manifest_bytes_ptr = std::ptr::null();
-        let _ = unsafe {
+        let result = unsafe {
             c2pa_builder_sign(
                 builder,
                 format.as_ptr(),
@@ -3044,36 +3380,40 @@ mod tests {
                 &mut manifest_bytes_ptr,
             )
         };
+        assert!(
+            result > 0,
+            "signing failed: {:?}",
+            CimplError::last_message()
+        );
+        assert!(!manifest_bytes_ptr.is_null());
 
-        // Verify we can read the signed data back
         dest_stream.stream_mut().rewind().unwrap();
-
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), dest_stream.as_ptr()) };
-        if reader.is_null() {
-            if let Some(msg) = CimplError::last_message() {
-                panic!("Reader creation failed: {}", msg);
-            }
-        }
-        assert!(!reader.is_null());
-
+        let reader = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), dest_stream.as_ptr())
+        };
+        assert!(
+            !reader.is_null(),
+            "reader creation failed: {:?}",
+            CimplError::last_message()
+        );
         let json = unsafe { c2pa_reader_json(reader) };
         assert!(!json.is_null());
-        let json_str = unsafe { CString::from_raw(json) };
+        let json_str = unsafe { CStr::from_ptr(json) }.to_owned();
+        assert_eq!(unsafe { c2pa_free(json as *const c_void) }, 0);
         let json_content = json_str.to_str().unwrap();
-
         assert!(json_content.contains("manifest"));
+        assert!(json_content.contains("c2pa.created"));
         assert!(json_content.contains("com.example.test-action"));
 
         unsafe {
-            c2pa_manifest_bytes_free(manifest_bytes_ptr);
-            c2pa_builder_free(builder);
-            c2pa_signer_free(signer);
-            c2pa_reader_free(reader);
+            assert_eq!(c2pa_free(manifest_bytes_ptr as *const c_void), 0);
+            assert_eq!(c2pa_free(reader as *const c_void), 0);
         }
+        unsafe { assert_eq!(c2pa_free(builder as *const c_void), 0) };
+        unsafe { assert_eq!(c2pa_free(signer as *const c_void), 0) };
     }
 
     #[test]
-    #[allow(deprecated)]
     fn builder_create_intent_digital_creation_and_sign() {
         let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
         let mut source_stream = TestStream::new(source_image.to_vec());
@@ -3109,13 +3449,16 @@ mod tests {
         dest_stream.stream_mut().rewind().unwrap();
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), dest_stream.as_ptr()) };
+        let reader = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), dest_stream.as_ptr())
+        };
         assert!(!reader.is_null());
 
         let json = unsafe { c2pa_reader_json(reader) };
         assert!(!json.is_null());
 
-        let json_str = unsafe { CString::from_raw(json) };
+        let json_str = unsafe { CStr::from_ptr(json) }.to_owned();
+        unsafe { c2pa_free(json as *const c_void) };
         let json_content = json_str.to_str().unwrap();
 
         assert!(json_content.contains("c2pa.created"));
@@ -3129,15 +3472,14 @@ mod tests {
         );
 
         unsafe {
-            c2pa_manifest_bytes_free(manifest_bytes_ptr);
-            c2pa_builder_free(builder);
-            c2pa_signer_free(signer);
-            c2pa_reader_free(reader);
+            assert_eq!(c2pa_free(manifest_bytes_ptr as *const c_void), 0);
+            assert_eq!(c2pa_free(builder as *const c_void), 0);
+            assert_eq!(c2pa_free(signer as *const c_void), 0);
+            assert_eq!(c2pa_free(reader as *const c_void), 0);
         }
     }
 
     #[test]
-    #[allow(deprecated)]
     fn builder_create_intent_empty_and_sign() {
         let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
         let mut source_stream = TestStream::new(source_image.to_vec());
@@ -3173,13 +3515,15 @@ mod tests {
         dest_stream.stream_mut().rewind().unwrap();
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), dest_stream.as_ptr()) };
+        let reader = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), dest_stream.as_ptr())
+        };
         assert!(!reader.is_null());
 
         let json = unsafe { c2pa_reader_json(reader) };
         assert!(!json.is_null());
-
-        let json_str = unsafe { CString::from_raw(json) };
+        let json_str = unsafe { CStr::from_ptr(json) }.to_owned();
+        unsafe { c2pa_free(json as *const c_void) };
         let json_content = json_str.to_str().unwrap();
 
         assert!(json_content.contains("c2pa.created"));
@@ -3187,15 +3531,14 @@ mod tests {
         assert!(json_content.contains("digitalsourcetype/empty"));
 
         unsafe {
-            c2pa_manifest_bytes_free(manifest_bytes_ptr);
-            c2pa_builder_free(builder);
-            c2pa_signer_free(signer);
-            c2pa_reader_free(reader);
+            assert_eq!(c2pa_free(manifest_bytes_ptr as *const c_void), 0);
+            assert_eq!(c2pa_free(builder as *const c_void), 0);
+            assert_eq!(c2pa_free(signer as *const c_void), 0);
+            assert_eq!(c2pa_free(reader as *const c_void), 0);
         }
     }
 
     #[test]
-    #[allow(deprecated)]
     fn builder_edit_intent_and_sign() {
         // Use an already-signed image as the source for editing
         let signed_source_image = include_bytes!(fixture_path!("C.jpg"));
@@ -3233,12 +3576,15 @@ mod tests {
         dest_stream.stream_mut().rewind().unwrap();
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), dest_stream.as_ptr()) };
+        let reader = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), dest_stream.as_ptr())
+        };
         assert!(!reader.is_null());
 
         let json = unsafe { c2pa_reader_json(reader) };
         assert!(!json.is_null());
-        let json_str = unsafe { CString::from_raw(json) };
+        let json_str = unsafe { CStr::from_ptr(json) }.to_owned();
+        unsafe { c2pa_free(json as *const c_void) };
         let json_content = json_str.to_str().unwrap();
 
         assert!(json_content.contains("c2pa.opened"));
@@ -3247,10 +3593,10 @@ mod tests {
         assert!(!json_content.contains("digitalsourcetype/empty"));
 
         unsafe {
-            c2pa_manifest_bytes_free(manifest_bytes_ptr);
-            c2pa_builder_free(builder);
-            c2pa_signer_free(signer);
-            c2pa_reader_free(reader);
+            assert_eq!(c2pa_free(manifest_bytes_ptr as *const c_void), 0);
+            assert_eq!(c2pa_free(builder as *const c_void), 0);
+            assert_eq!(c2pa_free(signer as *const c_void), 0);
+            assert_eq!(c2pa_free(reader as *const c_void), 0);
         }
     }
 
@@ -3267,52 +3613,215 @@ mod tests {
         let result = unsafe { c2pa_builder_set_remote_url(builder, remote_url.as_ptr()) };
         assert_eq!(result, -1);
         let error = unsafe { c2pa_error() };
-        let error = unsafe { CString::from_raw(error) };
+        let error_owned = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
+        let error = error_owned;
         assert_eq!(error.to_str().unwrap(), "NullParameter: builder_ptr");
     }
 
     #[test]
-    #[allow(deprecated)]
+    fn test_c2pa_builder_signs_with_configured_label() {
+        let image_to_sign = include_bytes!(fixture_path!("IMG_0003.jpg"));
+        let mut source_stream = TestStream::new(image_to_sign.to_vec());
+        let mut dest_stream = TestStream::new(Vec::new());
+        let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+
+        unsafe {
+            c2pa_builder_set_intent(
+                builder,
+                C2paBuilderIntent::Edit,
+                C2paDigitalSourceType::Empty,
+            )
+        };
+        let configured_label =
+            CString::new("urn:c2pa:00000000-0000-4000-8000-000000000000").unwrap();
+        assert_eq!(
+            unsafe { c2pa_builder_set_label(builder, configured_label.as_ptr()) },
+            0
+        );
+
+        let format = CString::new("image/jpeg").unwrap();
+        let mut manifest_bytes_ptr = std::ptr::null();
+        let sign_result = unsafe {
+            c2pa_builder_sign(
+                builder,
+                format.as_ptr(),
+                source_stream.as_ptr(),
+                dest_stream.as_ptr(),
+                signer,
+                &mut manifest_bytes_ptr,
+            )
+        };
+        assert!(
+            sign_result > 0,
+            "signing failed: {:?}",
+            CimplError::last_message()
+        );
+
+        dest_stream.stream_mut().rewind().unwrap();
+        let reader = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), dest_stream.as_ptr())
+        };
+        assert!(!reader.is_null());
+        let reader_json_ptr = unsafe { c2pa_reader_json(reader) };
+        assert!(!reader_json_ptr.is_null());
+        let reader_json_str = unsafe { CStr::from_ptr(reader_json_ptr) }.to_owned();
+        unsafe { c2pa_free(reader_json_ptr as *const c_void) };
+        let reader_json: serde_json::Value =
+            serde_json::from_str(reader_json_str.to_str().unwrap()).unwrap();
+        assert_eq!(
+            reader_json["active_manifest"],
+            "urn:c2pa:00000000-0000-4000-8000-000000000000"
+        );
+
+        unsafe {
+            assert_returned_bytes_and_free(manifest_bytes_ptr, sign_result);
+            c2pa_free(reader as *mut c_void);
+            c2pa_free(builder as *mut c_void);
+            c2pa_free(signer as *mut c_void);
+        }
+    }
+
+    #[test]
+    fn test_c2pa_builder_archive_roundtrips_configured_label() {
+        let context = unsafe { c2pa_context_new() };
+        let builder = unsafe { c2pa_builder_from_context(context) };
+        assert!(!builder.is_null());
+        let configured_label =
+            CString::new("urn:c2pa:00000000-0000-4000-8000-000000000000").unwrap();
+        assert_eq!(
+            unsafe { c2pa_builder_set_label(builder, configured_label.as_ptr()) },
+            0
+        );
+
+        let mut builder_archive_stream = TestStream::new(Vec::new());
+        let to_archive_result =
+            unsafe { c2pa_builder_to_archive(builder, builder_archive_stream.as_ptr()) };
+        assert_eq!(to_archive_result, 0, "{:?}", CimplError::last_message());
+        unsafe { c2pa_free(builder as *mut c_void) };
+
+        builder_archive_stream.stream_mut().rewind().unwrap();
+        let builder_to_load = unsafe { c2pa_builder_from_context(context) };
+        let loaded_builder =
+            unsafe { c2pa_builder_with_archive(builder_to_load, builder_archive_stream.as_ptr()) };
+        assert!(
+            !loaded_builder.is_null(),
+            "{:?}",
+            CimplError::last_message()
+        );
+
+        let mut label_from_archive: *mut c_char = std::ptr::null_mut();
+        let get_label_result =
+            unsafe { c2pa_builder_label(loaded_builder, &mut label_from_archive) };
+        assert_eq!(get_label_result, 1);
+        assert!(!label_from_archive.is_null());
+        let label_from_archive_owned = unsafe { CStr::from_ptr(label_from_archive) }.to_owned();
+        unsafe { c2pa_free(label_from_archive as *const c_void) };
+        assert_eq!(
+            label_from_archive_owned.to_str().unwrap(),
+            "urn:c2pa:00000000-0000-4000-8000-000000000000"
+        );
+
+        unsafe { c2pa_free(loaded_builder as *mut c_void) };
+        unsafe { c2pa_free(context as *mut c_void) };
+    }
+
+    #[test]
     fn test_c2pa_builder_no_embed() {
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
         unsafe { c2pa_builder_set_no_embed(builder) };
-        unsafe { c2pa_builder_free(builder) };
+        unsafe { assert_eq!(c2pa_free(builder as *const c_void), 0) };
     }
 
     #[test]
     fn test_c2pa_version() {
         let version = unsafe { c2pa_version() };
         assert!(!version.is_null());
-        let version_str = unsafe { CString::from_raw(version) };
+        let version_str = unsafe { CStr::from_ptr(version) }.to_owned();
+        unsafe { c2pa_free(version as *const c_void) };
         assert!(!version_str.to_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_identity_signer_and_signer_consumed_together_or_left_together() {
+        // untrack_owned is irreversible.
+        let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+        let empty: [*const c_char; 1] = [std::ptr::null()];
+
+        let out =
+            unsafe { c2pa_identity_signer_create(signer, signer, empty.as_ptr(), empty.as_ptr()) };
+        assert!(out.is_null(), "one signer cannot fill both roles");
+
+        // Nothing got invalidated.
+        assert!(
+            unsafe { c2pa_signer_reserve_size(signer) } > 0,
+            "the signer was destroyed by a call that reported failure: {:?}",
+            unsafe { CStr::from_ptr(c2pa_error()) }
+        );
+        assert_eq!(
+            unsafe { c2pa_free(signer as *mut c_void) },
+            0,
+            "the caller's handle must still be freeable"
+        );
+
+        unsafe { c2pa_free(builder as *mut c_void) };
     }
 
     #[test]
     fn test_c2pa_error_no_error() {
         let error = unsafe { c2pa_error() };
         assert!(!error.is_null());
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "");
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_load_settings() {
-        let settings = CString::new("{}").unwrap();
-        let format = CString::new("json").unwrap();
-        let result = unsafe { c2pa_load_settings(settings.as_ptr(), format.as_ptr()) };
-        assert_eq!(result, 0);
+    fn test_c2pa_error_preserves_handle_error_prefixes() {
+        let settings = unsafe { c2pa_settings_new() };
+        assert!(!settings.is_null());
+
+        let reader_json = unsafe { c2pa_reader_json(settings as *mut C2paReader) };
+        assert!(reader_json.is_null());
+        let expected = format!("Other: WrongPointerType: 0x{:x}", settings as usize);
+        for _ in 0..2 {
+            let error = unsafe { c2pa_error() };
+            assert!(!error.is_null());
+            let message = unsafe { CStr::from_ptr(error) }.to_owned();
+            assert_eq!(unsafe { c2pa_free(error as *const c_void) }, 0);
+            assert_eq!(message.to_str().unwrap(), expected);
+        }
+
+        assert_eq!(unsafe { c2pa_free(settings as *const c_void) }, 0);
+        assert_eq!(unsafe { c2pa_free(settings as *const c_void) }, -1);
+        let expected = format!("Other: UntrackedPointer: 0x{:x}", settings as usize);
+        for _ in 0..2 {
+            let error = unsafe { c2pa_error() };
+            assert!(!error.is_null());
+            let message = unsafe { CStr::from_ptr(error) }.to_owned();
+            assert_eq!(unsafe { c2pa_free(error as *const c_void) }, 0);
+            assert_eq!(message.to_str().unwrap(), expected);
+        }
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[cfg_attr(
+        not(feature = "http"),
+        ignore = "fetches a remote manifest over the network"
+    )]
     fn test_c2pa_reader_remote_url() {
         let mut stream = TestStream::new(include_bytes!(fixture_path!("cloud.jpg")).to_vec());
 
         let format = CString::new("image/jpeg").unwrap();
-        let result = unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+        let result =
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         if result.is_null() {
             if let Some(msg) = CimplError::last_message() {
                 panic!("Reader creation failed: {}", msg);
@@ -3325,12 +3834,11 @@ mod tests {
         assert!(!remote_url.is_null());
         let remote_url = unsafe { std::ffi::CStr::from_ptr(remote_url) };
         assert_eq!(remote_url, c"https://cai-manifests.adobe.com/manifests/adobe-urn-uuid-5f37e182-3687-462e-a7fb-573462780391");
-        unsafe { c2pa_reader_free(result) };
+        unsafe { assert_eq!(c2pa_free(result as *const c_void), 0) };
     }
 
     // cargo test test_reader_file_with_wrong_label -- --nocapture
     #[test]
-    #[allow(deprecated)]
     fn test_reader_file_with_wrong_label() {
         let mut stream = TestStream::new(
             include_bytes!(fixture_path!("adobe-20220124-E-clm-CAICAI.jpg")).to_vec(),
@@ -3338,26 +3846,27 @@ mod tests {
 
         let format = CString::new("image/jpeg").unwrap();
         let result: *mut C2paReader =
-            unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         assert!(!result.is_null());
-        unsafe { c2pa_reader_free(result) };
+        unsafe { assert_eq!(c2pa_free(result as *const c_void), 0) };
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_reader_from_stream_null_format() {
+    fn test_c2pa_reader_with_stream_null_format() {
         let mut stream = TestStream::new(Vec::new());
 
-        let result = unsafe { c2pa_reader_from_stream(std::ptr::null(), stream.as_ptr()) };
+        let result = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), std::ptr::null(), stream.as_ptr())
+        };
         assert!(result.is_null());
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: format");
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_reader_from_stream_cawg() {
+    fn test_c2pa_reader_with_stream_cawg() {
         // This fixture's identity claims aggregation (ICA) credential is signed
         // by a `did:jwk` issuer. ICA issuers are untrusted by default, so we must
         // add that issuer to `trust.anchors[n].trusted_ica_issuers` for the credential
@@ -3405,7 +3914,8 @@ mod tests {
 
         let json = unsafe { c2pa_reader_json(configured_reader) };
         assert!(!json.is_null());
-        let json_str = unsafe { CString::from_raw(json) };
+        let json_str = unsafe { CStr::from_ptr(json) }.to_owned();
+        unsafe { c2pa_free(json as *const c_void) };
         assert!(json_str.to_str().unwrap().contains("Silly Cats 929"));
         assert!(json_str
             .to_str()
@@ -3415,7 +3925,7 @@ mod tests {
         unsafe {
             c2pa_free(settings as *mut c_void);
             c2pa_free(context as *mut c_void);
-            c2pa_reader_free(configured_reader);
+            assert_eq!(c2pa_free(configured_reader as *const c_void), 0);
         };
     }
 
@@ -3462,7 +3972,8 @@ mod tests {
         // Verify we can read the manifest
         let json = unsafe { c2pa_reader_json(configured_reader) };
         assert!(!json.is_null());
-        let json_str = unsafe { CString::from_raw(json) };
+        let json_str = unsafe { CStr::from_ptr(json) }.to_owned();
+        unsafe { c2pa_free(json as *const c_void) };
         let json_content = json_str.to_str().unwrap();
         // Verify the manifest has expected content (the fixture contains Adobe claims)
         assert!(
@@ -3562,53 +4073,69 @@ mod tests {
         let result = unsafe { c2pa_reader_json(std::ptr::null_mut()) };
         assert!(result.is_null());
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: reader_ptr");
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_add_resource_null_uri() {
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
         let mut stream = TestStream::new(Vec::new());
         let result =
             unsafe { c2pa_builder_add_resource(builder, std::ptr::null(), stream.as_ptr()) };
         assert_eq!(result, -1);
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: uri");
-        unsafe { c2pa_builder_free(builder) };
+        unsafe { assert_eq!(c2pa_free(builder as *const c_void), 0) };
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_to_archive_null_stream() {
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
         let result = unsafe { c2pa_builder_to_archive(builder, std::ptr::null_mut()) };
         assert_eq!(result, -1);
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: stream");
-        unsafe { c2pa_builder_free(builder) };
+        unsafe { assert_eq!(c2pa_free(builder as *const c_void), 0) };
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_add_ingredient_from_archive_null_stream() {
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
         let result =
             unsafe { c2pa_builder_add_ingredient_from_archive(builder, std::ptr::null_mut()) };
         assert_eq!(result, -1);
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: stream");
-        unsafe { c2pa_builder_free(builder) };
+        unsafe { assert_eq!(c2pa_free(builder as *const c_void), 0) };
     }
 
     #[test]
@@ -3622,10 +4149,14 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_write_ingredient_archive_null_stream() {
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
         let ingredient_id = CString::new("test-ingredient").unwrap();
         let result = unsafe {
@@ -3637,16 +4168,21 @@ mod tests {
         };
         assert_eq!(result, -1);
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: stream");
-        unsafe { c2pa_builder_free(builder) };
+        unsafe { assert_eq!(c2pa_free(builder as *const c_void), 0) };
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_write_ingredient_archive_null_ingredient_id() {
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
         let archive_bytes = vec![0u8; 0];
         let mut stream = TestStream::new(archive_bytes);
@@ -3655,9 +4191,10 @@ mod tests {
         };
         assert_eq!(result, -1);
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: ingredient_id");
-        unsafe { c2pa_builder_free(builder) };
+        unsafe { assert_eq!(c2pa_free(builder as *const c_void), 0) };
     }
 
     #[test]
@@ -3679,6 +4216,88 @@ mod tests {
     }
 
     #[test]
+    fn test_string_array_survives_double_free() {
+        // The array is registry-tracked, so a second free is a recorded error.
+        let mut count = 0;
+        let mime_types = unsafe { c2pa_reader_supported_mime_types(&mut count) };
+        assert!(!mime_types.is_null());
+        assert!(count > 0);
+
+        unsafe { c2pa_free_string_array(mime_types, count) };
+        unsafe { c2pa_free_string_array(mime_types, count) };
+    }
+
+    #[test]
+    fn test_string_array_frees_each_string() {
+        let mut count = 0;
+        let mime_types = unsafe { c2pa_reader_supported_mime_types(&mut count) };
+        assert!(!mime_types.is_null());
+        let first_string = unsafe { *mime_types };
+        assert!(!first_string.is_null());
+
+        unsafe { c2pa_free_string_array(mime_types, count) };
+        assert_eq!(
+            unsafe { c2pa_free(first_string as *mut c_void) },
+            -1,
+            "the array free must have already freed its strings"
+        );
+    }
+
+    #[test]
+    fn test_string_freed_individually_then_array() {
+        let mut count = 0;
+        let mime_types = unsafe { c2pa_reader_supported_mime_types(&mut count) };
+        assert!(!mime_types.is_null());
+        assert!(count > 0);
+        let first_string = unsafe { *mime_types };
+        assert_eq!(unsafe { c2pa_free(first_string as *mut c_void) }, 0);
+
+        unsafe { c2pa_free_string_array(mime_types, count) };
+    }
+
+    #[test]
+    fn test_free_string_array_ignores_count() {
+        // Check that the field left for ABI compatibility causes no side-effect.
+        let mut count = 0;
+        let mime_types = unsafe { c2pa_reader_supported_mime_types(&mut count) };
+        assert!(!mime_types.is_null());
+        unsafe { c2pa_free_string_array(mime_types, count + 5) };
+        // Freed for real despite the bogus count: a second free is rejected.
+        assert_eq!(unsafe { c2pa_free(mime_types as *mut c_void) }, -1);
+    }
+
+    #[test]
+    fn test_c2pa_free_works_on_string_array() {
+        let mut count = 0;
+        let mime_types = unsafe { c2pa_reader_supported_mime_types(&mut count) };
+        assert!(!mime_types.is_null());
+        let first_string = unsafe { *mime_types };
+
+        assert_eq!(unsafe { c2pa_free(mime_types as *mut c_void) }, 0);
+        assert_eq!(unsafe { c2pa_free(first_string as *mut c_void) }, -1);
+    }
+
+    #[test]
+    fn test_concurrent_string_array_frees_do_not_crash() {
+        let mut count = 0;
+        let mime_types = unsafe { c2pa_reader_supported_mime_types(&mut count) };
+        assert!(!mime_types.is_null());
+        let addr = mime_types as usize;
+
+        let results: Vec<i32> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| scope.spawn(move || unsafe { c2pa_free(addr as *mut c_void) }))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            results.iter().filter(|&&r| r == 0).count(),
+            1,
+            "only one free should run"
+        );
+    }
+
+    #[test]
     fn test_c2pa_free_string_array_with_nullptr() {
         assert!(catch_unwind(|| {
             unsafe {
@@ -3689,23 +4308,123 @@ mod tests {
     }
 
     #[test]
-    fn test_c2pa_free_string_array_with_count_1() {
+    fn test_c2pa_free_string_array_rejects_untracked_array() {
+        // An unknown array is rejected by the registry.
         let mut ptrs = vec![to_c_string("image/jpeg".to_string())];
+        let string = ptrs[0];
+        assert!(!string.is_null());
         let count = ptrs.len();
         let ptr = ptrs.as_mut_ptr() as *const *const c_char;
-        std::mem::forget(ptrs);
 
-        // Assert the function doesn't panic
         assert!(catch_unwind(|| {
             unsafe {
                 c2pa_free_string_array(ptr, count);
             }
         })
         .is_ok());
+
+        assert_eq!(unsafe { c2pa_free(string as *mut c_void) }, 0);
+        drop(ptrs);
+    }
+
+    fn sign_with_callback(callback: SignerCallback, data: &[u8]) -> c2pa::Result<Vec<u8>> {
+        let certs = include_str!(fixture_path!("certs/ed25519.pub"));
+        let certs_cstr = CString::new(certs).unwrap();
+        let signer_ptr = unsafe {
+            c2pa_signer_create(
+                std::ptr::null(),
+                callback,
+                C2paSigningAlg::Ed25519,
+                certs_cstr.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!signer_ptr.is_null());
+
+        let signer = checkout_shared::<C2paSigner>(signer_ptr).expect("valid signer handle");
+        let result = signer.signer.sign(data);
+        drop(signer);
+
+        assert_eq!(unsafe { c2pa_free(signer_ptr as *const c_void) }, 0);
+        result
     }
 
     #[test]
-    #[allow(deprecated)]
+    fn test_callback_signer_rejects_negative_size() {
+        extern "C" fn callback(
+            _context: *const (),
+            _data: *const c_uchar,
+            _len: usize,
+            _signed_bytes: *mut c_uchar,
+            _signed_len: usize,
+        ) -> isize {
+            -1
+        }
+
+        assert!(matches!(
+            sign_with_callback(callback, b"test"),
+            Err(c2pa::Error::CoseSignature)
+        ));
+    }
+
+    #[test]
+    fn test_callback_signer_accepts_exact_capacity() {
+        extern "C" fn callback(
+            _context: *const (),
+            _data: *const c_uchar,
+            _len: usize,
+            signed_bytes: *mut c_uchar,
+            signed_len: usize,
+        ) -> isize {
+            unsafe { std::ptr::write_bytes(signed_bytes, 0xa5, signed_len) };
+            signed_len.try_into().expect("test buffer fits in isize")
+        }
+
+        let signature = sign_with_callback(callback, b"test").expect("exact capacity is valid");
+        assert_eq!(signature, vec![0xa5; 8]);
+    }
+
+    #[test]
+    fn test_callback_signer_rejects_capacity_plus_one() {
+        extern "C" fn callback(
+            _context: *const (),
+            _data: *const c_uchar,
+            _len: usize,
+            _signed_bytes: *mut c_uchar,
+            signed_len: usize,
+        ) -> isize {
+            (signed_len + 1)
+                .try_into()
+                .expect("test buffer fits in isize")
+        }
+
+        let err = sign_with_callback(callback, b"test").unwrap_err();
+        assert!(
+            matches!(&err, c2pa::Error::BadParam(message) if message.contains("returned 9 bytes") && message.contains("capacity 8")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_callback_signer_rejects_isize_max_size() {
+        extern "C" fn callback(
+            _context: *const (),
+            _data: *const c_uchar,
+            _len: usize,
+            _signed_bytes: *mut c_uchar,
+            _signed_len: usize,
+        ) -> isize {
+            isize::MAX
+        }
+
+        let err = sign_with_callback(callback, b"test").unwrap_err();
+        assert!(
+            matches!(&err, c2pa::Error::BadParam(message) if message.contains("capacity 8")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
     fn test_create_callback_signer() {
         extern "C" fn test_callback(
             _context: *const (),
@@ -3734,11 +4453,10 @@ mod tests {
         // verify signer is not null (aka could be created)
         assert!(!signer.is_null());
 
-        unsafe { c2pa_signer_free(signer) };
+        unsafe { assert_eq!(c2pa_free(signer as *const c_void), 0) };
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_sign_with_callback_signer() {
         // Create an example callback that uses the Ed25519 signing function,
         // since we have it around. It is important a "real" callback returns -1 on error.
@@ -3765,7 +4483,7 @@ mod tests {
             let signature_len = 64;
             if signed_len < signature_len {
                 // This should not happen either, but in a real callback implementation we should check
-                unsafe { c2pa_signature_free(signature) };
+                unsafe { assert_eq!(c2pa_free(signature as *const c_void), 0) };
                 return -1;
             }
 
@@ -3774,14 +4492,14 @@ mod tests {
                 match unsafe { safe_slice_from_raw_parts(signature, signature_len, "signature") } {
                     Ok(slice) => slice,
                     Err(_) => {
-                        unsafe { c2pa_signature_free(signature) };
+                        unsafe { assert_eq!(c2pa_free(signature as *const c_void), 0) };
                         return -1;
                     }
                 };
 
             // Validate signed_bytes bounds
-            if !unsafe { is_safe_buffer_size(signed_len, signed_bytes) } {
-                unsafe { c2pa_signature_free(signature) };
+            if !is_safe_buffer_size(signed_len, signed_bytes) {
+                unsafe { assert_eq!(c2pa_free(signature as *const c_void), 0) };
                 return -1;
             }
 
@@ -3790,11 +4508,11 @@ mod tests {
             if signature_len <= signed_slice.len() {
                 signed_slice[..signature_len].copy_from_slice(signature_slice);
             } else {
-                unsafe { c2pa_signature_free(signature) };
+                unsafe { assert_eq!(c2pa_free(signature as *const c_void), 0) };
                 return -1;
             }
 
-            unsafe { c2pa_signature_free(signature) };
+            unsafe { assert_eq!(c2pa_free(signature as *const c_void), 0) };
             signature_len as isize
         }
 
@@ -3820,7 +4538,12 @@ mod tests {
         assert!(!signer.is_null());
 
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         let result = unsafe {
@@ -3852,7 +4575,9 @@ mod tests {
         dest_stream.stream_mut().rewind().unwrap();
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), dest_stream.as_ptr()) };
+        let reader = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), dest_stream.as_ptr())
+        };
         if reader.is_null() {
             if let Some(msg) = CimplError::last_message() {
                 panic!("Reader creation failed: {}", msg);
@@ -3862,62 +4587,68 @@ mod tests {
 
         let json = unsafe { c2pa_reader_json(reader) };
         assert!(!json.is_null());
-        let json_str = unsafe { CString::from_raw(json) };
+        let json_str = unsafe { CStr::from_ptr(json) }.to_owned();
+        unsafe { c2pa_free(json as *const c_void) };
         let json_content = json_str.to_str().unwrap();
 
         assert!(json_content.contains("manifest"));
 
         unsafe {
-            c2pa_manifest_bytes_free(manifest_bytes_ptr);
-            c2pa_reader_free(reader);
+            assert_eq!(c2pa_free(manifest_bytes_ptr as *const c_void), 0);
+            assert_eq!(c2pa_free(reader as *const c_void), 0);
         }
-        unsafe { c2pa_builder_free(builder) };
-        unsafe { c2pa_signer_free(signer) };
+        unsafe { assert_eq!(c2pa_free(builder as *const c_void), 0) };
+        unsafe { assert_eq!(c2pa_free(signer as *const c_void), 0) };
     }
 
     #[test]
-    #[cfg(feature = "file_io")]
-    #[allow(deprecated)]
-    fn test_reader_from_file_cawg_identity() {
-        let settings = CString::new(include_bytes!(
-            "../../cli/tests/fixtures/trust/cawg_test_settings.toml"
+    fn test_reader_from_stream_cawg_identity() {
+        let builder = unsafe { c2pa_context_builder_new() };
+        assert!(!builder.is_null());
+
+        let settings = unsafe { c2pa_settings_new() };
+        assert!(!settings.is_null());
+        let format = CString::new("toml").unwrap();
+        let settings_data = CString::new(include_str!(
+            "../tests/fixtures/trust/cawg_test_settings.toml"
         ))
         .unwrap();
-        let format = CString::new("toml").unwrap();
-        let result = unsafe { c2pa_load_settings(settings.as_ptr(), format.as_ptr()) };
-        assert_eq!(result, 0);
+        assert_eq!(
+            unsafe {
+                c2pa_settings_update_from_string(settings, settings_data.as_ptr(), format.as_ptr())
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { c2pa_context_builder_set_settings(builder, settings) },
+            0
+        );
 
-        let base = env!("CARGO_MANIFEST_DIR");
-        let path =
-            CString::new(format!("{base}/../sdk/tests/fixtures/C_with_CAWG_data.jpg")).unwrap();
-        let reader = unsafe { c2pa_reader_from_file(path.as_ptr()) };
-        if reader.is_null() {
-            let error = unsafe { c2pa_error() };
-            let error_str = unsafe { CString::from_raw(error) };
-            panic!("Failed to create reader: {}", error_str.to_str().unwrap());
-        }
+        let context = unsafe { c2pa_context_builder_build(builder) };
+        assert!(!context.is_null());
+        let reader = unsafe { c2pa_reader_from_context(context) };
         assert!(!reader.is_null());
+
+        let image = include_bytes!("../../sdk/tests/fixtures/C_with_CAWG_data.jpg");
+        let mut stream = TestStream::new(image.to_vec());
+        let format = CString::new("image/jpeg").unwrap();
+        let reader = unsafe { c2pa_reader_with_stream(reader, format.as_ptr(), stream.as_ptr()) };
+        assert!(!reader.is_null());
+
         let json = unsafe { c2pa_reader_json(reader) };
         assert!(!json.is_null());
-        let json_str = unsafe { CString::from_raw(json) };
-        println!("JSON Report: {}", json_str.to_str().unwrap());
-        let json_report = json_str.to_str().unwrap();
-        assert!(json_report.contains("cawg.identity"));
-        assert!(json_report.contains("cawg.identity.well-formed"));
-        unsafe { c2pa_reader_free(reader) };
-    }
+        let json_str = unsafe { CStr::from_ptr(json) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(json_str.contains("cawg.identity"));
+        assert!(json_str.contains("cawg.identity.well-formed"));
 
-    #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_signer_from_settings() {
-        const SETTINGS: &str = include_str!("../../sdk/tests/fixtures/test_settings.json");
-        let settings = CString::new(SETTINGS).unwrap();
-        let format = CString::new("json").unwrap();
-        let result = unsafe { c2pa_load_settings(settings.as_ptr(), format.as_ptr()) };
-        assert_eq!(result, 0);
-        let signer = unsafe { c2pa_signer_from_settings() };
-        assert!(!signer.is_null());
-        unsafe { c2pa_signer_free(signer) };
+        unsafe {
+            assert_eq!(c2pa_free(json as *const c_void), 0);
+            assert_eq!(c2pa_free(settings as *const c_void), 0);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            assert_eq!(c2pa_free(reader as *const c_void), 0);
+        }
     }
 
     #[test]
@@ -4221,7 +4952,6 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_reader_detailed_json() {
         use std::ffi::CStr;
 
@@ -4229,7 +4959,8 @@ verify_after_sign = true
         let mut stream = TestStream::new(source_image.to_vec());
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+        let reader =
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         assert!(!reader.is_null());
 
         // Get detailed JSON
@@ -4251,14 +4982,14 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_reader_is_embedded() {
         // Test with embedded manifest
         let source_image = include_bytes!(fixture_path!("C.jpg"));
         let mut stream = TestStream::new(source_image.to_vec());
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+        let reader =
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         assert!(!reader.is_null());
 
         // Just test that the function executes without crashing
@@ -4293,35 +5024,90 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_format_embeddable() {
-        // This function requires manifest bytes, which is complex to set up.
-        // For now, test with minimal setup to verify it doesn't crash
-        let jpeg_format = CString::new("image/jpeg").unwrap();
-        let placeholder_bytes = b"placeholder";
-        let mut result_ptr: *const c_uchar = std::ptr::null();
+    fn test_c2pa_builder_compose_manifest() {
+        const SETTINGS: &str = include_str!(fixture_path!("test_settings.json"));
 
-        let _result = unsafe {
-            c2pa_format_embeddable(
-                jpeg_format.as_ptr(),
-                placeholder_bytes.as_ptr(),
-                placeholder_bytes.len(),
-                &mut result_ptr,
+        let settings = unsafe { c2pa_settings_new() };
+        assert!(!settings.is_null());
+        let settings_data = CString::new(SETTINGS).unwrap();
+        let settings_format = CString::new("json").unwrap();
+        assert_eq!(
+            unsafe {
+                c2pa_settings_update_from_string(
+                    settings,
+                    settings_data.as_ptr(),
+                    settings_format.as_ptr(),
+                )
+            },
+            0
+        );
+
+        let context_builder = unsafe { c2pa_context_builder_new() };
+        assert!(!context_builder.is_null());
+        assert_eq!(
+            unsafe { c2pa_context_builder_set_settings(context_builder, settings) },
+            0
+        );
+        let context = unsafe { c2pa_context_builder_build(context_builder) };
+        assert!(!context.is_null());
+
+        let builder = unsafe { c2pa_builder_from_context(context) };
+        assert!(!builder.is_null());
+        let format = CString::new("image/jpeg").unwrap();
+        let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
+        let mut source_stream = TestStream::new(source_image.to_vec());
+        let mut dest_stream = TestStream::new(Vec::new());
+
+        // compose_manifest takes a raw manifest, which signing returns alongside the
+        // asset (sign_embeddable returns one that is already composed).
+        let mut manifest_bytes = std::ptr::null();
+        let manifest_size = unsafe {
+            c2pa_builder_sign_context(
+                builder,
+                format.as_ptr(),
+                source_stream.as_ptr(),
+                dest_stream.as_ptr(),
+                &mut manifest_bytes,
             )
         };
+        assert!(
+            manifest_size > 0,
+            "signing failed: {:?}",
+            CimplError::last_message()
+        );
+        assert!(!manifest_bytes.is_null());
 
-        // Function should execute without crashing - that's the main test
-        // The result value depends on whether the placeholder is valid
-        if !result_ptr.is_null() {
-            unsafe { c2pa_free(result_ptr as *const c_void) };
+        let mut composed_bytes = std::ptr::null();
+        let composed_size = unsafe {
+            c2pa_builder_compose_manifest(
+                builder,
+                format.as_ptr(),
+                manifest_bytes,
+                manifest_size as usize,
+                &mut composed_bytes,
+            )
+        };
+        assert!(composed_size > 0, "compose_manifest should succeed");
+        assert!(!composed_bytes.is_null());
+
+        unsafe {
+            assert_returned_bytes_and_free(manifest_bytes, manifest_size);
+            assert_returned_bytes_and_free(composed_bytes, composed_size);
+            assert_eq!(c2pa_free(settings as *const c_void), 0);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            assert_eq!(c2pa_free(builder as *const c_void), 0);
         }
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_add_ingredient_from_stream() {
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         // Create ingredient stream
@@ -4348,11 +5134,15 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_with_definition() {
         // Create initial builder
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         // Add definition to builder (this consumes the builder and returns a new one)
@@ -4371,11 +5161,15 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_with_definition_null_json() {
         // Create initial builder
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         // Test with null JSON: returns null, and the builder IS consumed -- the
@@ -4391,11 +5185,27 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
+    fn test_c2pa_builder_with_definition_null_builder() {
+        let manifest_def = CString::new("{}").unwrap();
+        let new_builder =
+            unsafe { c2pa_builder_with_definition(std::ptr::null_mut(), manifest_def.as_ptr()) };
+        assert!(new_builder.is_null());
+        let error = unsafe { c2pa_error() };
+        let error_owned = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
+        assert_eq!(error_owned.to_str().unwrap(), "NullParameter: builder");
+    }
+
+    #[test]
     fn test_c2pa_builder_with_archive() {
         // Create initial builder
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         // Create archive stream (using a simple image as placeholder)
@@ -4418,11 +5228,15 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_with_archive_null_stream() {
         // Create initial builder
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         // Test with null stream: returns null, and the builder IS consumed -- the
@@ -4438,14 +5252,14 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_reader_with_fragment() {
         // Create initial reader
         let source_image = include_bytes!(fixture_path!("C.jpg"));
         let mut stream = TestStream::new(source_image.to_vec());
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+        let reader =
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         assert!(!reader.is_null());
 
         // Create fragment stream
@@ -4476,14 +5290,14 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_reader_with_fragment_null_format() {
         // Create initial reader
         let source_image = include_bytes!(fixture_path!("C.jpg"));
         let mut stream = TestStream::new(source_image.to_vec());
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+        let reader =
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         assert!(!reader.is_null());
 
         let mut fragment_stream = TestStream::new(source_image.to_vec());
@@ -4555,10 +5369,14 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_builder_add_action_null_action() {
         let manifest_def = CString::new("{}").unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         let result = unsafe { c2pa_builder_add_action(builder, std::ptr::null()) };
@@ -4597,51 +5415,113 @@ verify_after_sign = true
     }
 
     #[test]
+    fn test_signer_reserve_size_can_handle_parallel_handles() {
+        let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+
+        let signer_addr = signer as usize;
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || unsafe {
+                    c2pa_signer_reserve_size(signer_addr as *mut C2paSigner)
+                })
+            })
+            .collect();
+
+        for handle in threads {
+            let size = handle.join().expect("thread panicked");
+            assert!(
+                size > 0,
+                "concurrent reserve_size returned {size}: {:?}",
+                unsafe { CStr::from_ptr(c2pa_error()) }
+            );
+        }
+
+        unsafe {
+            c2pa_free(signer as *mut c_void);
+            c2pa_free(builder as *mut c_void);
+        }
+    }
+
+    #[test]
     fn test_c2pa_signer_reserve_size_null() {
         let size = unsafe { c2pa_signer_reserve_size(std::ptr::null_mut()) };
         assert_eq!(size, -1, "Null signer should return -1");
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_string_free_backward_compat() {
-        // Test that string_free works for backward compatibility
-        let test_str = CString::new("test string").unwrap();
-        let c_str = to_c_string(test_str.to_str().unwrap().to_string());
-        assert!(!c_str.is_null());
+    fn test_signer_with_ocsp_response() {
+        let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
+        let mut source_stream = TestStream::new(source_image.to_vec());
+        let mut dest_stream = TestStream::new(Vec::new());
+        let first = include_bytes!(fixture_path!("ocsp_good.data"));
+        let second = include_bytes!(fixture_path!("crypto/ocsp/response_good.der"));
 
-        // Should not crash
+        let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+        let action_json = CString::new(r#"{"action": "c2pa.created", "digitalSourceType": "http://c2pa.org/digitalsourcetype/empty"}"#).unwrap();
+        assert_eq!(
+            unsafe { c2pa_builder_add_action(builder, action_json.as_ptr()) },
+            0
+        );
+        let reserve_size = unsafe { c2pa_signer_reserve_size(signer) };
+        let signer = unsafe { c2pa_signer_with_ocsp_response(signer, first.as_ptr(), first.len()) };
+        assert!(!signer.is_null());
+        let signer =
+            unsafe { c2pa_signer_with_ocsp_response(signer, second.as_ptr(), second.len()) };
+        assert!(!signer.is_null());
+        assert_eq!(
+            unsafe { c2pa_signer_reserve_size(signer) },
+            reserve_size + (first.len() + second.len()) as i64
+        );
+
+        let format = CString::new("image/jpeg").unwrap();
+        let mut manifest_bytes_ptr = std::ptr::null();
+        let result = unsafe {
+            c2pa_builder_sign(
+                builder,
+                format.as_ptr(),
+                source_stream.as_ptr(),
+                dest_stream.as_ptr(),
+                signer,
+                &mut manifest_bytes_ptr,
+            )
+        };
+        assert!(
+            result > 0,
+            "signing failed: {:?}",
+            CimplError::last_message()
+        );
+        let manifest_bytes =
+            unsafe { std::slice::from_raw_parts(manifest_bytes_ptr, result as usize) };
+        let position = |der: &[u8]| {
+            manifest_bytes
+                .windows(der.len())
+                .position(|w| w == der)
+                .unwrap()
+        };
+        assert!(position(first) < position(second));
+
         unsafe {
-            c2pa_string_free(c_str);
+            c2pa_free(manifest_bytes_ptr as *const c_void);
+            c2pa_free(signer as *const c_void);
+            c2pa_free(builder as *const c_void);
         }
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_string_free_null() {
-        // Should handle null gracefully
-        unsafe {
-            c2pa_string_free(std::ptr::null_mut());
-        }
-        // If we get here, it handled null without crashing
-    }
+    fn test_signer_with_ocsp_response_empty_leaves_signer_alone() {
+        let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+        let ocsp_response: [u8; 0] = [];
+        let result = unsafe { c2pa_signer_with_ocsp_response(signer, ocsp_response.as_ptr(), 0) };
+        assert!(result.is_null());
+        assert!(checkout_exclusive::<C2paSigner>(signer).is_ok());
 
-    #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_release_string() {
-        // Test the deprecated c2pa_release_string function
-        let test_str = CString::new("test string for release").unwrap();
-        let c_str = to_c_string(test_str.to_str().unwrap().to_string());
-        assert!(!c_str.is_null());
-
-        // Should not crash
         unsafe {
-            c2pa_release_string(c_str);
+            c2pa_free(signer as *const c_void);
+            c2pa_free(builder as *const c_void);
         }
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_ed25519_sign_actually_calls_function() {
         // Fix: The existing test_ed25519_sign doesn't call c2pa_ed25519_sign!
         let bytes = b"test data to sign";
@@ -4654,7 +5534,10 @@ verify_after_sign = true
         assert!(!signature.is_null(), "Should return signature");
 
         unsafe {
-            c2pa_signature_free(signature);
+            let expected = CallbackSigner::ed25519_sign(bytes, private_key_pem).unwrap();
+            assert_eq!(expected.len(), 64);
+            assert_eq!(std::slice::from_raw_parts(signature, 64), expected);
+            assert_returned_bytes_and_free(signature, 64);
         }
     }
 
@@ -4669,7 +5552,6 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_ed25519_sign_null_key() {
         let bytes = b"test data";
 
@@ -4681,7 +5563,7 @@ verify_after_sign = true
         let error = unsafe { c2pa_error() };
         assert!(!error.is_null());
         unsafe {
-            c2pa_string_free(error);
+            assert_eq!(c2pa_free(error as *const c_void), 0);
         }
     }
 
@@ -4692,14 +5574,14 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_reader_json_better_coverage() {
         // The existing test only tests null, let's test with valid reader
         let source_image = include_bytes!(fixture_path!("C.jpg"));
         let mut stream = TestStream::new(source_image.to_vec());
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+        let reader =
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         assert!(!reader.is_null());
 
         let json = unsafe { c2pa_reader_json(reader) };
@@ -4712,8 +5594,8 @@ verify_after_sign = true
         let _: serde_json::Value = serde_json::from_str(json_str).unwrap();
 
         unsafe {
-            c2pa_free(json as *mut c_void);
-            c2pa_free(reader as *mut c_void);
+            c2pa_free(json as *const c_void);
+            c2pa_free(reader as *const c_void);
         }
     }
 
@@ -4729,7 +5611,8 @@ verify_after_sign = true
             !error.is_null(),
             "Error should be retrievable after set_last"
         );
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         // Error messages are prefixed with "Other: "
         assert_eq!(
             error_str.to_str().unwrap(),
@@ -4748,8 +5631,7 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_reader_from_manifest_data_and_stream() {
+    fn test_c2pa_reader_with_manifest_data_and_stream_signed_asset() {
         // First, create a signed image to get manifest bytes
         let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
         let mut source_stream = TestStream::new(source_image.to_vec());
@@ -4789,12 +5671,13 @@ verify_after_sign = true
 
         let manifest_size = result as usize;
 
-        // Now test c2pa_reader_from_manifest_data_and_stream
+        // Now test c2pa_reader_with_manifest_data_and_stream
         // Reset the source stream for validation
         let mut validation_stream = TestStream::new(source_image.to_vec());
 
         let reader = unsafe {
-            c2pa_reader_from_manifest_data_and_stream(
+            c2pa_reader_with_manifest_data_and_stream(
+                c2pa_reader_new(),
                 format.as_ptr(),
                 validation_stream.as_ptr(),
                 manifest_bytes_ptr,
@@ -4822,14 +5705,14 @@ verify_after_sign = true
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_c2pa_reader_from_manifest_data_and_stream_null_format() {
+    fn test_c2pa_reader_with_manifest_data_and_stream_null_format() {
         let source_image = include_bytes!(fixture_path!("C.jpg"));
         let mut stream = TestStream::new(source_image.to_vec());
         let manifest_data = [0u8; 100];
 
         let reader = unsafe {
-            c2pa_reader_from_manifest_data_and_stream(
+            c2pa_reader_with_manifest_data_and_stream(
+                c2pa_reader_new(),
                 std::ptr::null(),
                 stream.as_ptr(),
                 manifest_data.as_ptr(),
@@ -4839,19 +5722,20 @@ verify_after_sign = true
 
         assert!(reader.is_null(), "Reader should be null for null format");
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: format");
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_reader_resource_to_stream() {
         // Use an existing fixture with C2PA data
         let source_image = include_bytes!(fixture_path!("C.jpg"));
         let mut stream = TestStream::new(source_image.to_vec());
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+        let reader =
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         assert!(
             !reader.is_null(),
             "Reader should be created from C2PA image"
@@ -4894,19 +5778,20 @@ verify_after_sign = true
             "resource_to_stream should return -1 for null reader"
         );
         let error = unsafe { c2pa_error() };
-        let error_str = unsafe { CString::from_raw(error) };
+        let error_str = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
         assert_eq!(error_str.to_str().unwrap(), "NullParameter: reader_ptr");
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_reader_resource_to_stream_null_uri() {
         // Use an existing fixture with C2PA data
         let source_image = include_bytes!(fixture_path!("C.jpg"));
         let mut stream = TestStream::new(source_image.to_vec());
         let format = CString::new("image/jpeg").unwrap();
 
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), stream.as_ptr()) };
+        let reader =
+            unsafe { c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), stream.as_ptr()) };
         assert!(!reader.is_null());
 
         let mut output_stream = TestStream::new(Vec::new());
@@ -4978,12 +5863,11 @@ verify_after_sign = true
             c2pa_free(signed_bytes_ptr as *mut c_void);
             c2pa_free(settings as *mut c_void);
             c2pa_free(context as *mut c_void);
-            c2pa_free(builder as *mut c_void);
+            c2pa_free(builder as *const c_void);
         }
     }
 
     #[test]
-
     fn test_bmff_embeddable_workflow_with_mdat_hashes() {
         // Build a context with signer + Merkle chunk size for the external-mdat-hash workflow.
         const SETTINGS: &str = include_str!(fixture_path!("test_settings.json"));
@@ -5045,7 +5929,7 @@ verify_after_sign = true
         // Supply a single dummy SHA-256 leaf hash for one mdat box (1 chunk).
         // The Merkle leaves is derived from these; the video will not validate but
         // this exercises the full C API call path.
-        let leaf_data: [u8; 4096] = [0xab; 4096];
+        let leaf_data: Vec<u8> = vec![0xab; 4096];
         let result = unsafe {
             c2pa_builder_hash_mdat_bytes(builder, 0, leaf_data.as_ptr(), leaf_data.len(), true)
         };
@@ -5262,7 +6146,6 @@ verify_after_sign = true
     /// Verify that `c2pa_identity_signer_create` produces a combined signer
     /// that embeds a valid X.509 identity assertion in the signed manifest.
     #[test]
-    #[allow(deprecated)]
     fn test_c2pa_identity_signer_create() {
         let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
         let mut source_stream = TestStream::new(source_image.to_vec());
@@ -5321,7 +6204,12 @@ verify_after_sign = true
             .to_string(),
         )
         .unwrap();
-        let builder = unsafe { c2pa_builder_from_json(manifest_def.as_ptr()) };
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
         assert!(!builder.is_null());
 
         let format = CString::new("image/jpeg").unwrap();
@@ -5342,11 +6230,13 @@ verify_after_sign = true
             result,
             CimplError::last_message()
         );
-        unsafe { c2pa_manifest_bytes_free(manifest_bytes_ptr) };
+        unsafe { assert_eq!(c2pa_free(manifest_bytes_ptr as *const c_void), 0) };
 
         // Read the signed output back and verify a cawg.identity assertion is present.
         dest_stream.stream_mut().rewind().unwrap();
-        let reader = unsafe { c2pa_reader_from_stream(format.as_ptr(), dest_stream.as_ptr()) };
+        let reader = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), dest_stream.as_ptr())
+        };
         assert!(
             !reader.is_null(),
             "reader creation failed: {:?}",
@@ -5355,7 +6245,8 @@ verify_after_sign = true
 
         let json_ptr = unsafe { c2pa_reader_json(reader) };
         assert!(!json_ptr.is_null());
-        let json_str = unsafe { CString::from_raw(json_ptr) };
+        let json_str = unsafe { CStr::from_ptr(json_ptr) }.to_owned();
+        unsafe { c2pa_free(json_ptr as *const c_void) };
         let json = json_str.to_str().unwrap();
 
         assert!(
@@ -5364,10 +6255,274 @@ verify_after_sign = true
         );
 
         unsafe {
-            c2pa_builder_free(builder);
-            c2pa_signer_free(combined);
-            c2pa_reader_free(reader);
+            assert_eq!(c2pa_free(builder as *const c_void), 0);
+            assert_eq!(c2pa_free(combined as *const c_void), 0);
+            assert_eq!(c2pa_free(reader as *const c_void), 0);
         }
+    }
+
+    /// The credential holder callback used by the tests below: records the
+    /// `signer_payload` CBOR it was handed and returns a recognizable signature.
+    static HOLDER_CALLS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn test_credential_holder(
+        context: *const (),
+        data: *const c_uchar,
+        len: usize,
+        signed_bytes: *mut c_uchar,
+        signed_len: usize,
+    ) -> isize {
+        let payload = safe_slice_from_raw_parts(data, len, "data")
+            .unwrap()
+            .to_vec();
+        HOLDER_CALLS.lock().unwrap().push(payload);
+        let marker: &[u8] = unsafe { &*(context as *const &[u8]) };
+        if marker.len() > signed_len {
+            return -1;
+        }
+        std::ptr::copy_nonoverlapping(marker.as_ptr(), signed_bytes, marker.len());
+        marker.len() as isize
+    }
+
+    /// Sign with a signer that carries BOTH an X.509 identity assertion and a
+    /// callback-backed one, and check that the callback saw a `signer_payload`
+    /// with its `sig_type` and the hard binding, that its bytes landed in the
+    /// second `cawg.identity` assertion, and that the manifest reads back.
+    #[test]
+    fn test_c2pa_identity_signer_create_with_credential_holder() {
+        let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
+        let mut source_stream = TestStream::new(source_image.to_vec());
+        let mut dest_stream = TestStream::new(Vec::new());
+
+        let make_signer = || {
+            let certs = include_str!(fixture_path!("certs/ed25519.pub"));
+            let private_key = include_bytes!(fixture_path!("certs/ed25519.pem"));
+            let alg = CString::new("Ed25519").unwrap();
+            let sign_cert = CString::new(certs).unwrap();
+            let private_key = CString::new(private_key).unwrap();
+            let signer_info = C2paSignerInfo {
+                alg: alg.as_ptr(),
+                sign_cert: sign_cert.as_ptr(),
+                private_key: private_key.as_ptr(),
+                ta_url: std::ptr::null(),
+            };
+            let signer = unsafe { c2pa_signer_from_info(&signer_info) };
+            assert!(!signer.is_null());
+            signer
+        };
+
+        let ref_c2pa_actions = CString::new("c2pa.actions").unwrap();
+        let refs: [*const c_char; 2] = [ref_c2pa_actions.as_ptr(), std::ptr::null()];
+        let role_creator = CString::new("cawg.creator").unwrap();
+        let roles: [*const c_char; 2] = [role_creator.as_ptr(), std::ptr::null()];
+        let no_roles: [*const c_char; 1] = [std::ptr::null()];
+
+        // X.509 identity signer first, then the callback holder on top of it.
+        let x509 = unsafe {
+            c2pa_identity_signer_create(
+                make_signer(),
+                make_signer(),
+                refs.as_ptr(),
+                no_roles.as_ptr(),
+            )
+        };
+        assert!(!x509.is_null());
+
+        let marker: &[u8] = b"CALLBACK-CREDENTIAL-SIGNATURE";
+        let sig_type = CString::new("INVALID.identity.c_callback").unwrap();
+        HOLDER_CALLS.lock().unwrap().clear();
+        let combined = unsafe {
+            c2pa_identity_signer_create_with_credential_holder(
+                x509,
+                sig_type.as_ptr(),
+                256,
+                &marker as *const &[u8] as *const c_void,
+                test_credential_holder,
+                refs.as_ptr(),
+                roles.as_ptr(),
+            )
+        };
+        assert!(
+            !combined.is_null(),
+            "c2pa_identity_signer_create_with_credential_holder returned NULL: {:?}",
+            CimplError::last_message()
+        );
+
+        let manifest_def = CString::new(
+            serde_json::json!({
+                "assertions": [{
+                    "label": "c2pa.actions",
+                    "data": {
+                        "actions": [{
+                            "action": "c2pa.created",
+                            "digitalSourceType": "http://c2pa.org/digitalsourcetype/empty"
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let builder = unsafe {
+            let context = c2pa_context_new();
+            let builder = c2pa_builder_from_context(context);
+            assert_eq!(c2pa_free(context as *const c_void), 0);
+            c2pa_builder_with_definition(builder, manifest_def.as_ptr())
+        };
+        assert!(!builder.is_null());
+
+        let format = CString::new("image/jpeg").unwrap();
+        let mut manifest_bytes_ptr = std::ptr::null();
+        let result = unsafe {
+            c2pa_builder_sign(
+                builder,
+                format.as_ptr(),
+                source_stream.as_ptr(),
+                dest_stream.as_ptr(),
+                combined,
+                &mut manifest_bytes_ptr,
+            )
+        };
+        assert!(
+            result > 0,
+            "signing failed (result={}): {:?}",
+            result,
+            CimplError::last_message()
+        );
+        unsafe { c2pa_free(manifest_bytes_ptr as *const c_void) };
+
+        // The callback saw a signer_payload carrying its sig_type, role and the hard binding.
+        let calls = HOLDER_CALLS.lock().unwrap();
+        assert!(
+            !calls.is_empty(),
+            "credential holder callback was never called"
+        );
+        let payload: c2pa::identity::SignerPayload =
+            c2pa_cbor::from_slice(calls.last().unwrap()).unwrap();
+        assert_eq!(payload.sig_type, "INVALID.identity.c_callback");
+        assert_eq!(payload.roles, vec!["cawg.creator".to_string()]);
+        assert!(payload
+            .referenced_assertions
+            .iter()
+            .any(|a| a.url().contains("c2pa.assertions/c2pa.hash.")));
+        drop(calls);
+
+        // Read back: two identity assertions, the second carrying the callback's bytes.
+        dest_stream.stream_mut().rewind().unwrap();
+        let reader = unsafe {
+            c2pa_reader_with_stream(c2pa_reader_new(), format.as_ptr(), dest_stream.as_ptr())
+        };
+        assert!(
+            !reader.is_null(),
+            "reader creation failed: {:?}",
+            CimplError::last_message()
+        );
+        let json_ptr = unsafe { c2pa_reader_json(reader) };
+        assert!(!json_ptr.is_null());
+        let json = unsafe { CStr::from_ptr(json_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { c2pa_free(json_ptr as *const c_void) };
+        assert!(
+            json.contains("\"cawg.identity\""),
+            "missing first identity assertion"
+        );
+        assert!(
+            json.contains("cawg.identity__1"),
+            "missing second identity assertion: {json}"
+        );
+        assert!(
+            json.contains("INVALID.identity.c_callback"),
+            "callback sig_type not in manifest: {json}"
+        );
+
+        dest_stream.stream_mut().rewind().unwrap();
+        let mut signed: Vec<u8> = Vec::new();
+        dest_stream.stream_mut().read_to_end(&mut signed).unwrap();
+        assert!(
+            signed.windows(marker.len()).any(|w| w == marker),
+            "callback signature bytes not embedded"
+        );
+
+        unsafe {
+            c2pa_free(builder as *const c_void);
+            c2pa_free(combined as *const c_void);
+            c2pa_free(reader as *const c_void);
+        }
+    }
+
+    /// NULL signer, empty sig_type and zero reserve size are refused with an error set.
+    #[test]
+    fn test_c2pa_identity_signer_create_with_credential_holder_bad_params() {
+        let refs: [*const c_char; 1] = [std::ptr::null()];
+        let sig_type = CString::new("cawg.identity_claims_aggregation").unwrap();
+        let empty = CString::new("").unwrap();
+        let marker: &[u8] = b"";
+
+        let result = unsafe {
+            c2pa_identity_signer_create_with_credential_holder(
+                std::ptr::null_mut(),
+                sig_type.as_ptr(),
+                256,
+                &marker as *const &[u8] as *const c_void,
+                test_credential_holder,
+                refs.as_ptr(),
+                refs.as_ptr(),
+            )
+        };
+        assert!(result.is_null(), "expected NULL for null c2pa_signer_ptr");
+        let error = unsafe { c2pa_error() };
+        assert!(!error.is_null());
+        unsafe { c2pa_free(error as *const c_void) };
+
+        let certs = include_str!(fixture_path!("certs/ed25519.pub"));
+        let private_key = include_bytes!(fixture_path!("certs/ed25519.pem"));
+        let alg = CString::new("Ed25519").unwrap();
+        let sign_cert = CString::new(certs).unwrap();
+        let private_key = CString::new(private_key).unwrap();
+        let signer_info = C2paSignerInfo {
+            alg: alg.as_ptr(),
+            sign_cert: sign_cert.as_ptr(),
+            private_key: private_key.as_ptr(),
+            ta_url: std::ptr::null(),
+        };
+        let signer = unsafe { c2pa_signer_from_info(&signer_info) };
+        assert!(!signer.is_null());
+        let result = unsafe {
+            c2pa_identity_signer_create_with_credential_holder(
+                signer,
+                empty.as_ptr(),
+                256,
+                &marker as *const &[u8] as *const c_void,
+                test_credential_holder,
+                refs.as_ptr(),
+                refs.as_ptr(),
+            )
+        };
+        assert!(result.is_null(), "expected NULL for empty sig_type");
+        let error = unsafe { c2pa_error() };
+        let message = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
+        assert!(message.to_str().unwrap().contains("sig_type"));
+        // The signer was NOT consumed by the failed call.
+        let result = unsafe {
+            c2pa_identity_signer_create_with_credential_holder(
+                signer,
+                sig_type.as_ptr(),
+                0,
+                &marker as *const &[u8] as *const c_void,
+                test_credential_holder,
+                refs.as_ptr(),
+                refs.as_ptr(),
+            )
+        };
+        assert!(result.is_null(), "expected NULL for reserve_size 0");
+        let error = unsafe { c2pa_error() };
+        let message = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
+        assert!(message.to_str().unwrap().contains("reserve_size"));
+        unsafe { c2pa_free(signer as *const c_void) };
     }
 
     /// Verify that `c2pa_identity_signer_create` fails gracefully when either
@@ -5389,6 +6544,7 @@ verify_after_sign = true
 
         let error = unsafe { c2pa_error() };
         assert!(!error.is_null());
-        let _ = unsafe { CString::from_raw(error) };
+        let _ = unsafe { CStr::from_ptr(error) }.to_owned();
+        unsafe { c2pa_free(error as *const c_void) };
     }
 }

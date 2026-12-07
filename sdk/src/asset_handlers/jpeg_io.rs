@@ -44,6 +44,9 @@ const PHOTOSHOP_SIGNATURE: &[u8] = b"Photoshop 3.0\0"; // APP13 Image Resource B
 
 const MAX_JPEG_MARKER_SIZE: usize = 64000; // technically it's 64K but a bit smaller is fine
 
+// Max JPEG segment payload: the u16 length field counts itself plus the payload.
+const MAX_JPEG_SEGMENT_PAYLOAD: usize = u16::MAX as usize - 2;
+
 const C2PA_MARKER: [u8; 4] = [0x63, 0x32, 0x70, 0x61];
 
 fn vec_compare(va: &[u8], vb: &[u8]) -> bool {
@@ -232,6 +235,15 @@ impl C2paReader for JpegIO {
             return Err(Error::JumbfNotFound);
         }
 
+        let declared_size = Cursor::new(&buffer).read_u32::<BigEndian>()?;
+        if u64::from(declared_size) > buffer.len() as u64 {
+            return Err(Error::InvalidAsset(format!(
+                "Incomplete JPEG C2PA manifest: JUMBF box declares {declared_size} bytes, \
+                 but APP11 segments provide {}; missing or malformed APP11 continuation segments",
+                buffer.len()
+            )));
+        }
+
         Ok(buffer)
     }
 
@@ -389,10 +401,21 @@ impl C2paWriter for JpegIO {
                         let mut raw_vec = raw_bytes.to_vec();
                         let _ci = raw_vec.as_mut_slice()[0..2].to_vec();
                         let en = raw_vec.as_mut_slice()[2..4].to_vec();
+                        let mut z_vec = Cursor::new(raw_vec.as_mut_slice()[4..8].to_vec());
+                        let z = z_vec.read_u32::<BigEndian>()?;
 
                         let is_cai_continuation = vec_compare(&cai_en, &en);
 
                         if cai_seg_cnt > 0 && is_cai_continuation {
+                            // Per C2PA 15.12.1 the exclusion must cover only the manifest
+                            // store; reject an out-of-sequence z index (mirrors read_c2pa) or
+                            // a non-contiguous continuation that would otherwise enclose the
+                            // intervening (foreign) bytes.
+                            if z <= cai_seg_cnt || curr_offset != cai_loc.offset + cai_loc.length {
+                                return Err(Error::InvalidAsset(
+                                    "C2PA APP11 manifest segments are not contiguous".to_string(),
+                                ));
+                            }
                             cai_seg_cnt += 1;
                             cai_loc.length += seg.len_with_entropy() as u64;
                         } else {
@@ -545,6 +568,13 @@ impl WriteXmp for JpegIO {
 
         // add the JPEG XMP signature prefix
         let xmp = format!("{XMP_SIGNATURE}\0{xmp}");
+        // A single APP1 segment can't hold more than the u16 length limit; reject
+        // rather than letting the encoder panic on the oversized segment.
+        if xmp.len() > MAX_JPEG_SEGMENT_PAYLOAD {
+            return Err(Error::InvalidAsset(
+                "XMP does not fit in a JPEG APP1 segment".to_owned(),
+            ));
+        }
         let segment = JpegSegment::new_with_contents(markers::APP1, Bytes::from(xmp));
         // insert or replace the segment
         match xmp_index {
@@ -1046,10 +1076,53 @@ pub mod tests {
     use wasm_bindgen_test::*;
 
     use super::*;
+
+    /// A new handler for `format`, of the implementation these tests run
+    /// against: asset-io's adapter with the `unstable_asset_io` feature, the legacy
+    /// handler without it. Tests of the legacy handler's own internals
+    /// construct it directly.
+    #[cfg(not(feature = "unstable_asset_io"))]
+    fn test_handler(format: &str) -> JpegIO {
+        JpegIO::new(format)
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    fn test_handler(format: &str) -> crate::asset_handlers::asset_io_adapter::AssetIoAdapter {
+        crate::asset_handlers::asset_io_adapter::AssetIoAdapter::new(format)
+    }
     use crate::{
         assertions::ExclusionKind,
         utils::io_utils::{safe_vec, tempdirectory},
     };
+    // An XMP whose signature-prefixed content exceeds the JPEG APP1 u16 payload
+    // limit must be rejected with an error, not crash the encoder (previously the
+    // oversized segment panicked in img-parts via `(len-2).try_into().unwrap()`).
+    #[test]
+    #[cfg_attr(
+        feature = "unstable_asset_io",
+        ignore = "asset-io writes XMP over one segment as extended XMP"
+    )]
+    fn write_xmp_oversized_is_rejected_not_panic() {
+        use crate::asset_io::WriteXmp;
+        let jpeg_io = test_handler("jpg");
+        let src = include_bytes!("../../tests/fixtures/C.jpg");
+
+        // One byte too big: signature prefix + xmp == MAX_JPEG_SEGMENT_PAYLOAD + 1.
+        let over = "x".repeat(MAX_JPEG_SEGMENT_PAYLOAD + 1 - XMP_SIGNATURE_BUFFER_SIZE);
+        let mut input = Cursor::new(src.to_vec());
+        let mut output = Cursor::new(Vec::new());
+        assert!(matches!(
+            jpeg_io.write_xmp(&mut input, &mut output, &over),
+            Err(Error::InvalidAsset(_))
+        ));
+
+        // Largest XMP that still fits must succeed (don't over-block).
+        let fits = "x".repeat(MAX_JPEG_SEGMENT_PAYLOAD - XMP_SIGNATURE_BUFFER_SIZE);
+        let mut input = Cursor::new(src.to_vec());
+        let mut output = Cursor::new(Vec::new());
+        jpeg_io.write_xmp(&mut input, &mut output, &fits).unwrap();
+    }
+
     #[test]
     fn test_extract_xmp() {
         let contents = Bytes::from_static(b"http://ns.adobe.com/xap/1.0/\0stuff");
@@ -1129,7 +1202,7 @@ pub mod tests {
         let output = crate::utils::test::temp_dir_path(&temp_dir, "CA_test.jpg");
 
         std::fs::copy(source, &output).unwrap();
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         jpeg_io.remove_c2pa_store(&output).unwrap();
 
@@ -1148,7 +1221,7 @@ pub mod tests {
         let source_bytes = std::fs::read(source).unwrap();
         let mut source_stream = Cursor::new(source_bytes);
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
         let jpg_writer = jpeg_io.get_writer("jpg").unwrap();
 
         let output_bytes = Vec::new();
@@ -1176,7 +1249,7 @@ pub mod tests {
         std::fs::copy(source, &output).unwrap();
 
         let test_msg = "this some test xmp data";
-        let handler = JpegIO::new("");
+        let handler = test_handler("jpg");
 
         // write xmp
         let assetio_handler = handler.get_handler("jpg");
@@ -1205,7 +1278,7 @@ pub mod tests {
         let source_bytes = include_bytes!("../../tests/fixtures/CA.jpg");
 
         let test_msg = "this some test xmp data";
-        let handler = JpegIO::new("");
+        let handler = test_handler("jpg");
 
         let assetio_handler = handler.get_handler("jpg");
 
@@ -1234,7 +1307,7 @@ pub mod tests {
 
     #[test]
     fn test_embeddable_manifest() {
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         let source = crate::utils::test::fixture_path("CA.jpg");
 
@@ -1293,10 +1366,14 @@ pub mod tests {
 
         let mut stream = Cursor::new(&data);
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         let result = jpeg_io.get_object_locations(&mut stream);
+        // asset-io reads it as SOI, fill bytes and EOI followed by trailing data.
+        #[cfg(not(feature = "unstable_asset_io"))]
         assert!(matches!(result, Err(Error::InvalidAsset(_))));
+        #[cfg(feature = "unstable_asset_io")]
+        assert!(result.is_ok());
     }
 
     #[test]
@@ -1339,7 +1416,7 @@ pub mod tests {
 
         let mut stream = Cursor::new(&data);
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         let result = jpeg_io.get_object_locations(&mut stream);
         assert!(matches!(result, Err(Error::InvalidAsset(_))));
@@ -1369,7 +1446,7 @@ pub mod tests {
 
         let mut stream = Cursor::new(&data);
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         let _ = jpeg_io.get_object_locations(&mut stream);
     }
@@ -1380,10 +1457,184 @@ pub mod tests {
         let source = crate::utils::test::fixture_path("CA.jpg");
         let mut source_stream = std::fs::File::open(source).unwrap();
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
         let output = Vec::new();
         let mut output_stream = Cursor::new(output);
 
         let _ = jpeg_io.write_c2pa(&mut source_stream, &mut output_stream, &some_data);
+    }
+
+    #[test]
+    fn read_c2pa_reports_missing_or_resegmented_continuations() {
+        let jpeg_io = JpegIO {};
+        let source = include_bytes!("../../tests/fixtures/CA.jpg");
+        let store = jpeg_io
+            .read_c2pa(&mut Cursor::new(source.as_slice()))
+            .unwrap();
+        let mut output = Cursor::new(Vec::new());
+        jpeg_io
+            .write_c2pa(&mut Cursor::new(source.as_slice()), &mut output, &store)
+            .unwrap();
+        assert_eq!(jpeg_io.read_c2pa(&mut output).unwrap(), store);
+
+        let jpeg = Jpeg::from_bytes(output.into_inner().into()).unwrap();
+        let cai_segments = get_cai_segments(&jpeg).unwrap();
+        assert!(cai_segments.len() >= 2);
+        let insertion_point = cai_segments[0];
+        let payload: Vec<u8> = cai_segments
+            .iter()
+            .flat_map(|&index| jpeg.segments()[index].contents().iter().copied())
+            .collect();
+
+        for resegment in [false, true] {
+            let mut damaged = jpeg.clone();
+            delete_cai_segments(&mut damaged).unwrap();
+            let extracted_size = if resegment {
+                // Simulate a metadata rewriter that splits concatenated APP11 payloads
+                // without moving each JPEG XT continuation header to its new segment.
+                for (index, chunk) in payload.chunks(MAX_JPEG_SEGMENT_PAYLOAD).enumerate() {
+                    damaged.segments_mut().insert(
+                        insertion_point + index,
+                        JpegSegment::new_with_contents(
+                            markers::APP11,
+                            Bytes::copy_from_slice(chunk),
+                        ),
+                    );
+                }
+                MAX_JPEG_SEGMENT_PAYLOAD - 8
+            } else {
+                damaged
+                    .segments_mut()
+                    .insert(insertion_point, jpeg.segments()[insertion_point].clone());
+                MAX_JPEG_MARKER_SIZE
+            };
+            let mut stream = Cursor::new(Vec::new());
+            damaged.encoder().write_to(&mut stream).unwrap();
+            let expected = format!(
+                "Incomplete JPEG C2PA manifest: JUMBF box declares {} bytes, \
+                 but APP11 segments provide {extracted_size}; missing or malformed APP11 continuation segments",
+                store.len()
+            );
+            assert!(
+                matches!(jpeg_io.read_c2pa(&mut stream), Err(Error::InvalidAsset(message)) if message == expected)
+            );
+        }
+    }
+
+    // A foreign segment placed between two CAI APP11 segments breaks contiguity,
+    // which would otherwise let the manifest-store exclusion enclose non-manifest
+    // (unhashed) bytes. get_object_locations must reject it (C2PA 15.12.1).
+    #[test]
+    fn noncontiguous_cai_segments_rejected() {
+        let jpeg_io = test_handler("jpg");
+        let source = crate::utils::test::fixture_path("CA.jpg");
+        let mut buf = Vec::new();
+        std::fs::File::open(&source)
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+
+        let mut jpeg = Jpeg::from_bytes(buf.clone().into()).unwrap();
+        let cai_segs = get_cai_segments(&jpeg).unwrap();
+        // CA.jpg's manifest spans multiple contiguous CAI APP11 segments.
+        assert!(cai_segs.len() >= 2);
+
+        // Positive: the untampered, contiguous manifest resolves normally.
+        let mut base_stream = Cursor::new(buf);
+        let base = jpeg_io.get_object_locations(&mut base_stream).unwrap();
+        assert!(base.iter().any(|o| o.htype == ObjectType::C2pa));
+
+        // Insert a foreign APP11 segment (different EN, non-c2pa body) between the
+        // first and second CAI segment, breaking contiguity.
+        let mut foreign = vec![0u8; 40];
+        foreign[2] = 0xab;
+        foreign[3] = 0xcd;
+        let foreign_seg = JpegSegment::new_with_contents(markers::APP11, Bytes::from(foreign));
+        jpeg.segments_mut().insert(cai_segs[1], foreign_seg);
+
+        let mut out = Cursor::new(Vec::new());
+        jpeg.encoder().write_to(&mut out).unwrap();
+        out.rewind().unwrap();
+
+        assert!(matches!(
+            jpeg_io.get_object_locations(&mut out),
+            Err(Error::InvalidAsset(_))
+        ));
+    }
+
+    // End-to-end: a signed update-manifest asset with a non-contiguous CAI
+    // injection must not validate as Valid/Trusted through the Reader
+    // (either Invalid, or refused as having two manifest stores).
+    #[test]
+    fn noncontiguous_cai_injection_rejected_by_reader() {
+        use crate::{Context, Reader, ValidationState};
+
+        let mut buf = Vec::new();
+        std::fs::File::open(crate::utils::test::fixture_path("update_manifest.jpg"))
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+
+        // Baseline: the untampered update-manifest asset is not Invalid.
+        let base = Reader::from_context(Context::new())
+            .with_stream("image/jpeg", Cursor::new(buf.clone()))
+            .unwrap();
+        assert_ne!(base.validation_state(), ValidationState::Invalid);
+
+        // Inject [foreign APP11, CAI copy] after the single CAI segment so the
+        // manifest still reads from the first segment but the CAI segments are
+        // no longer contiguous.
+        let mut jpeg = Jpeg::from_bytes(buf.into()).unwrap();
+        let cai_idx = get_cai_segments(&jpeg).unwrap()[0];
+        let cai_copy = jpeg.segments()[cai_idx].clone();
+        let mut foreign = vec![0u8; 40];
+        foreign[2] = 0xab;
+        foreign[3] = 0xcd;
+        let foreign_seg = JpegSegment::new_with_contents(markers::APP11, Bytes::from(foreign));
+        jpeg.segments_mut().insert(cai_idx + 1, cai_copy);
+        jpeg.segments_mut().insert(cai_idx + 1, foreign_seg);
+
+        let mut out = Cursor::new(Vec::new());
+        jpeg.encoder().write_to(&mut out).unwrap();
+
+        // Rejected either way: the reader reports the asset as Invalid, or (when the
+        // JPEG is read through asset-io) refuses it for having two manifest stores.
+        match Reader::from_context(Context::new()).with_stream("image/jpeg", out) {
+            Ok(tampered) => assert_eq!(tampered.validation_state(), ValidationState::Invalid),
+            Err(e) => assert!(matches!(e, Error::TooManyManifestStores), "{e:?}"),
+        }
+    }
+
+    // End-to-end: a real box-hash-signed JPEG with a PDF appended after the EOI
+    // marker (a polyglot) must be rejected, not reported Valid/Trusted. Per C2PA
+    // 2.5 §16.3.3.2 the trailing bytes are an unlisted `c2pa.after` box, so
+    // validation fails with `assertion.boxesHash.unknownBox` (§14.12.3).
+    #[test]
+    fn polyglot_data_after_eoi_rejected_by_reader() {
+        use crate::{
+            validation_results::validation_codes::ASSERTION_BOXHASH_UNKNOWN_BOX, Context, Reader,
+            ValidationState,
+        };
+
+        let mut buf = Vec::new();
+        std::fs::File::open(crate::utils::test::fixture_path("polyglot_signed.jpg"))
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+
+        let reader = Reader::from_context(Context::new())
+            .with_stream("image/jpeg", Cursor::new(buf))
+            .unwrap();
+
+        assert_eq!(reader.validation_state(), ValidationState::Invalid);
+        assert!(
+            reader
+                .validation_status()
+                .unwrap_or_default()
+                .iter()
+                .any(|s| s.code() == ASSERTION_BOXHASH_UNKNOWN_BOX),
+            "expected unknownBox failure, got: {:?}",
+            reader.validation_status()
+        );
     }
 }
