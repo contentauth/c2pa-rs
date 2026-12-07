@@ -163,8 +163,9 @@ disables both specialty-purpose and empty-list emailProtection bypasses; all
 fields are overrideable. No clock or configuration is consulted. Validity
 remains inclusive at Unix-second resolution, converted at the backend boundary.
 Returned evaluation times identify host inputs, not verified timestamps.
-Every `ProfileError` has an explicit diagnostic while retaining its constructible
-`kind` and `diagnostic: Option<&'static str>` shape and rejection precedence;
+Parsing and profile rejections include explicit diagnostics while retaining
+`ProfileError`'s constructible `kind` and `diagnostic: Option<&'static str>` shape
+and rejection precedence;
 SDK error/status mapping remains host-side.
 
 Reuse the same parsed certificate for purpose and profile checks:

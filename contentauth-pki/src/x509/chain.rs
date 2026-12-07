@@ -32,8 +32,9 @@ mod openssl;
 /// A cryptographically verified sequence of certificate signatures.
 ///
 /// This does not establish CA authorization, validity periods, certificate
-/// profiles, issuer/subject name linkage, revocation, anchor association, or trust. The last certificate's
-/// own signature is not checked, because its issuer is not in the sequence.
+/// profiles, issuer/subject name linkage, revocation, anchor association, or
+/// trust. The last certificate's own signature is not checked, because its
+/// issuer is not in the sequence.
 #[derive(Debug)]
 pub struct SignatureVerifiedChain<'c, 'a> {
     context: &'c ParsedChain<'a>,
@@ -284,6 +285,7 @@ pub(crate) fn check_anchor_association(
 pub struct ChainFailure {
     /// Existing typed chain failure; its variants are unchanged.
     pub kind: ChainError,
+
     /// Explicit diagnostic, never an application status code.
     pub diagnostic: &'static str,
 }
