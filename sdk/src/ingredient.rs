@@ -1096,39 +1096,43 @@ impl Ingredient {
                 let manifest_data = get_resource(&resource_ref.identifier)?;
 
                 // have Store check and load ingredients and add them to a claim
-                let ingredient_store =
+                let new_ingredient_active_manifest_label =
                     Store::load_ingredient_to_claim(claim, &manifest_data, redactions, context)?;
 
-                let ingredient_active_claim = ingredient_store
-                    .provenance_claim()
+                let ingredient_provenance_claim = claim
+                    .claim_ingredient(&new_ingredient_active_manifest_label)
                     .ok_or(Error::JumbfNotFound)?;
 
-                let manifest_label = ingredient_active_claim.label();
-                // get the ingredient map loaded in previous
+                let hash = Store::calc_manifest_box_hash(
+                    ingredient_provenance_claim,
+                    None,
+                    ingredient_provenance_claim.alg(),
+                )?; // get C2PA 1.2 JUMBF box
+                let sig_hash = Claim::calc_sig_box_hash(
+                    ingredient_provenance_claim,
+                    ingredient_provenance_claim.alg(),
+                )?; // needed for v3 ingredients
 
-                let hash = ingredient_store
-                    .get_manifest_box_hashes(ingredient_active_claim)
-                    .manifest_box_hash; // get C2PA 1.2 JUMBF box
-                let sig_hash = ingredient_store
-                    .get_manifest_box_hashes(ingredient_active_claim)
-                    .signature_box_hash; // needed for v3 ingredients
-
-                let uri = jumbf::labels::to_manifest_uri(manifest_label);
-                let signature_uri = jumbf::labels::to_signature_uri(manifest_label);
+                let uri = jumbf::labels::to_manifest_uri(&new_ingredient_active_manifest_label);
+                let signature_uri =
+                    jumbf::labels::to_signature_uri(&new_ingredient_active_manifest_label);
 
                 // Use the parent claim thumbnail if validation passed and it was not redacted.
                 let is_valid = self
                     .validation_results()
                     .is_some_and(|v| v.validation_state() != ValidationState::Invalid);
                 if is_valid {
-                    thumbnail = ingredient_active_claim
+                    thumbnail = ingredient_provenance_claim
                         .assertions()
                         .iter()
                         .find(|hashed_uri| hashed_uri.url().contains(labels::CLAIM_THUMBNAIL))
                         .and_then(|t| {
                             // convert ingredient uris to absolute when adding them
                             // since this uri references a different manifest
-                            let url = jumbf::labels::to_absolute_uri(manifest_label, &t.url());
+                            let url = jumbf::labels::to_absolute_uri(
+                                &new_ingredient_active_manifest_label,
+                                &t.url(),
+                            );
                             if redacted_thumbnail_uris.contains(url.as_str()) {
                                 None
                             } else {
@@ -1140,12 +1144,12 @@ impl Ingredient {
                 (
                     Some(HashedUri::new(
                         uri,
-                        Some(ingredient_active_claim.alg().to_owned()),
+                        Some(ingredient_provenance_claim.alg().to_owned()),
                         hash.as_ref(),
                     )),
                     Some(HashedUri::new(
                         signature_uri,
-                        Some(ingredient_active_claim.alg().to_owned()),
+                        Some(ingredient_provenance_claim.alg().to_owned()),
                         sig_hash.as_ref(),
                     )),
                 )
