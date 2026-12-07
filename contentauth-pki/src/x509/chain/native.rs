@@ -15,32 +15,43 @@ use asn1_rs::FromDer;
 use x509_parser::certificate::X509Certificate;
 
 use crate::x509::{
-    certificate::{cert_signing_alg, check_chain_order_and_ca_authorization, verify_data},
-    chain::ChainError,
+    certificate::{
+        cert_signing_alg_with_compat, check_ca_authorization, verify_data_with_certificate,
+    },
+    chain::{ChainError, ParsedChain},
 };
 
 pub(crate) fn check_certificate_trust(
     anchor_ders: &[Vec<u8>],
-    chain_der: &[Vec<u8>],
-    cert_der: &[u8],
+    context: &ParsedChain<'_>,
     validation_time: i64,
 ) -> Result<(), ChainError> {
-    // Add end-entity cert to the chain if not already there.
-    let full_chain = if !chain_der.is_empty() && cert_der == chain_der[0] {
-        chain_der.to_vec()
-    } else {
-        let mut full_chain: Vec<Vec<u8>> = Vec::new();
-        full_chain.push(cert_der.to_vec());
-
-        let mut in_chain = chain_der.to_vec();
-        full_chain.append(&mut in_chain);
-
-        full_chain
-    };
-
     // Make sure chain is in the correct order, cryptographically valid, and
     // every issuer is authorized to act as a CA.
-    check_chain_order_and_ca_authorization(&full_chain)?;
+    let chain_length = context.certificates().count();
+    for depth in 0..chain_length - 1 {
+        let certificate = context
+            .parsed_certificate(depth)
+            .map_err(|error| error.kind)?
+            .parsed();
+        let issuer = context
+            .parsed_certificate(depth + 1)
+            .map_err(|error| error.kind)?
+            .parsed();
+        // The SDK bridge retains its existing signature/CA-only linkage rule.
+        if !context.leaf.is_legacy() && certificate.issuer() != issuer.subject() {
+            return Err(ChainError::NoAnchorAssociation);
+        }
+        if !verify_data_with_certificate(
+            issuer,
+            cert_signing_alg_with_compat(certificate, context.leaf.is_legacy()),
+            certificate.signature_value.as_ref(),
+            certificate.tbs_certificate.as_ref(),
+        )? {
+            return Err(ChainError::NoAnchorAssociation);
+        }
+        check_ca_authorization(&issuer.tbs_certificate, depth as u32)?;
+    }
 
     // Make sure every cert in the chain was valid at signing time - as its
     // own pass over the whole chain, independent of where a trust anchor
@@ -59,9 +70,11 @@ pub(crate) fn check_certificate_trust(
     // otherwise the chain is simply not trusted.
     let mut ca_outside_validity = false;
 
-    for (depth, cert) in full_chain.iter().enumerate() {
-        let (_, chain_cert) =
-            X509Certificate::from_der(cert).map_err(|_e| ChainError::NoAnchorAssociation)?;
+    for depth in 0..chain_length {
+        let chain_cert = context
+            .parsed_certificate(depth)
+            .map_err(|error| error.kind)?
+            .parsed();
 
         if !chain_cert.validity().is_valid_at(check_time) {
             if depth == 0 {
@@ -73,31 +86,33 @@ pub(crate) fn check_certificate_trust(
     }
 
     // Build anchors and check against trust anchors.
-    let anchors: Vec<(X509Certificate, &Vec<u8>)> = anchor_ders
+    let anchors: Vec<X509Certificate> = anchor_ders
         .iter()
         .filter_map(|anchor_der| {
             let (_, cert) = X509Certificate::from_der(anchor_der)
                 .map_err(|_e| ChainError::NoAnchorAssociation)
                 .ok()?;
 
-            Some((cert, anchor_der))
+            Some(cert)
         })
         .collect();
 
     // Work back from last cert in chain against the trust anchors.
-    for cert in full_chain.iter().rev() {
-        let (_, chain_cert) =
-            X509Certificate::from_der(cert).map_err(|_e| ChainError::NoAnchorAssociation)?;
+    for depth in (0..chain_length).rev() {
+        let chain_cert = context
+            .parsed_certificate(depth)
+            .map_err(|error| error.kind)?
+            .parsed();
 
         // Check against trust anchors.
-        for (anchor_cert, anchor_der) in &anchors {
+        for anchor_cert in &anchors {
             if chain_cert.issuer() == anchor_cert.subject() {
                 let data = chain_cert.tbs_certificate.as_ref();
                 let sig = chain_cert.signature_value.as_ref();
 
-                let sig_alg = cert_signing_alg(&chain_cert);
+                let sig_alg = cert_signing_alg_with_compat(chain_cert, context.leaf.is_legacy());
 
-                let result = verify_data(anchor_der, sig_alg, sig, data);
+                let result = verify_data_with_certificate(anchor_cert, sig_alg, sig, data);
 
                 match result {
                     Ok(b) => {

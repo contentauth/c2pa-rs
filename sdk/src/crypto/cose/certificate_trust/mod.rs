@@ -36,14 +36,32 @@ pub(crate) fn check_certificate_trust(
     };
 
     let mut ca_outside_validity = false;
+    let mut context = None;
 
     for anchor in anchors {
-        match chain::validate_chain_to_anchors(chain_der, cert_der, &anchor.trust_anchor_ders, time)
-        {
+        let context = match &context {
+            Some(context) => context,
+            None => context.insert(
+                contentauth_pki::sdk_compat::parse_chain(cert_der, chain_der)
+                    .map_err(|error| CertificateTrustError::from(error.kind))?,
+            ),
+        };
+        let result = match time::OffsetDateTime::from_unix_timestamp(time) {
+            Ok(time) => chain::validate_chain_to_anchors(context, &anchor.trust_anchor_ders, time)
+                .map(|_| ()),
+            Err(_) => contentauth_pki::sdk_compat::check_chain_at_legacy_time(
+                context,
+                &anchor.trust_anchor_ders,
+                time,
+            ),
+        };
+        match result {
             Ok(_) => return Ok((anchor.trust_anchor_type, anchor.trust_anchor_uri.clone())),
-            Err(ChainError::NoAnchorAssociation) => {}
-            Err(ChainError::CaCertificateOutsideValidity) => ca_outside_validity = true,
-            Err(error) => return Err(error.into()),
+            Err(error) => match error.kind {
+                ChainError::NoAnchorAssociation => {}
+                ChainError::CaCertificateOutsideValidity => ca_outside_validity = true,
+                error => return Err(error.into()),
+            },
         }
     }
 

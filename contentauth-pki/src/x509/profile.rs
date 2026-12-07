@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use asn1_rs::Any;
 use thiserror::Error;
+use time::OffsetDateTime;
 use x509_parser::{
     certificate::{BasicExtension, X509Certificate},
     der_parser::{ber::parse_ber_sequence, oid},
@@ -26,7 +27,7 @@ use x509_parser::{
     x509::X509Version,
 };
 
-use crate::x509::{certificate::rsa_pss_algorithms, ParsedCertificate};
+use crate::x509::{certificate::rsa_pss_algorithms, eku::Eku, ParsedCertificate};
 
 /// Concrete constraints chosen by the host for a certificate's role.
 ///
@@ -34,10 +35,10 @@ use crate::x509::{certificate::rsa_pss_algorithms, ParsedCertificate};
 /// here. Hosts may preserve an explicitly selected legacy empty-list fallback.
 pub struct ProfilePolicy<'a> {
     /// Effective accepted purposes, after host configuration composition.
-    pub allowed_ekus: &'a HashSet<String>,
+    pub allowed_ekus: &'a HashSet<Eku>,
 
     /// Every listed purpose must be present on an end-entity certificate.
-    pub mandatory_ekus: &'a HashSet<String>,
+    pub mandatory_ekus: &'a HashSet<Eku>,
 
     /// Accept emailProtection when the effective allowed set is empty.
     pub allow_email_protection_when_empty: bool,
@@ -50,17 +51,29 @@ pub struct ProfilePolicy<'a> {
     pub end_entity: bool,
 }
 
-impl ProfilePolicy<'_> {
-    /// Check a parsed certificate's profile using Unix seconds selected by the host.
+impl<'p> ProfilePolicy<'p> {
+    /// Select explicit purposes with end-entity constraints and no legacy bypasses.
+    pub fn new(allowed: &'p HashSet<Eku>, mandatory: &'p HashSet<Eku>) -> Self {
+        Self {
+            allowed_ekus: allowed,
+            mandatory_ekus: mandatory,
+            allow_email_protection_when_empty: false,
+            allow_specialty_purposes: false,
+            end_entity: true,
+        }
+    }
+
+    /// Check a parsed certificate's profile at the host-selected time.
     ///
     /// Diagnostic/error precedence is retained. Passing this check alone cannot
-    /// establish cryptographic validity or trust. The result borrows the DER,
-    /// independently of the parsed wrapper and policy lifetimes.
-    pub fn check_certificate<'a>(
+    /// establish cryptographic validity or trust. The result borrows this exact
+    /// parsed certificate, independently of the policy lifetime. Validity is
+    /// inclusive and evaluated at Unix-second resolution; time is not verified.
+    pub fn check_certificate<'c, 'a>(
         &self,
-        certificate: &ParsedCertificate<'a>,
-        validation_time: i64,
-    ) -> Result<ProfileValidCertificate<'a>, ProfileError> {
+        certificate: &'c ParsedCertificate<'a>,
+        validation_time: OffsetDateTime,
+    ) -> Result<ProfileValidCertificate<'c, 'a>, ProfileError> {
         let mut diagnostic = None;
         let mut report = |description| diagnostic = Some(description);
 
@@ -68,15 +81,22 @@ impl ProfilePolicy<'_> {
             self.check_end_entity_certificate_profile(
                 certificate.parsed(),
                 &mut report,
-                validation_time,
+                validation_time.unix_timestamp(),
+                certificate.is_legacy(),
             )
         } else {
-            self.check_certificate_profile(certificate.parsed(), &mut report, validation_time)
+            self.check_certificate_profile(
+                certificate.parsed(),
+                &mut report,
+                validation_time.unix_timestamp(),
+                certificate.is_legacy(),
+            )
         };
 
         result
             .map(|()| ProfileValidCertificate {
-                der: certificate.certificate_der(),
+                certificate,
+                validation_time,
             })
             .map_err(|kind| ProfileError { kind, diagnostic })
     }
@@ -86,13 +106,14 @@ impl ProfilePolicy<'_> {
         signcert: &X509Certificate<'_>,
         report: &mut impl FnMut(&'static str),
         validation_time: i64,
+        legacy: bool,
     ) -> Result<(), CertificateProfileError> {
-        self.check_certificate_profile(signcert, report, validation_time)?;
+        self.check_certificate_profile(signcert, report, validation_time, legacy)?;
 
         // Role-specific policies require every mandatory EKU, not just an allowed one.
         if self.has_mandatory_ekus() {
             if let Ok(Some(BasicExtension { value: eku, .. })) = signcert.extended_key_usage() {
-                if !self.verify_mandatory_ekus(eku) {
+                if !self.verify_mandatory_ekus(eku, legacy) {
                     report("certificate missing mandatory EKU");
                     return Err(CertificateProfileError::InvalidEku);
                 }
@@ -118,6 +139,7 @@ impl ProfilePolicy<'_> {
         signcert: &X509Certificate<'_>,
         report: &mut impl FnMut(&'static str),
         validation_time: i64,
+        legacy: bool,
     ) -> Result<(), CertificateProfileError> {
         // Version shall be v3 as per RFC 5280, section 4.1.2.1.
         if signcert.version() != X509Version::V3 {
@@ -126,8 +148,10 @@ impl ProfilePolicy<'_> {
         }
 
         if !signcert.validity().is_valid_at(
-            x509_parser::time::ASN1Time::from_timestamp(validation_time)
-                .map_err(|_| CertificateProfileError::InvalidCertificate)?,
+            x509_parser::time::ASN1Time::from_timestamp(validation_time).map_err(|_| {
+                report("certificate validation time is invalid");
+                CertificateProfileError::InvalidCertificate
+            })?,
         ) {
             report("certificate expired");
             return Err(CertificateProfileError::CertificateNotValidAtTime);
@@ -169,24 +193,33 @@ impl ProfilePolicy<'_> {
         // Verify RSA_PSS parameters.
         if *cert_alg == RSASSA_PSS_OID {
             if let Some(parameters) = &signcert.signature_algorithm.parameters {
-                let (ha_alg, mgf_ai) = rsa_pss_algorithms(parameters)
-                    .ok_or(CertificateProfileError::InvalidCertificate)?;
+                let (ha_alg, mgf_ai) = rsa_pss_algorithms(parameters, legacy).ok_or_else(|| {
+                    report("certificate RSA-PSS parameters are invalid");
+                    CertificateProfileError::InvalidCertificate
+                })?;
 
-                let mgf_ai_parameters = mgf_ai
-                    .parameters
-                    .ok_or(CertificateProfileError::InvalidCertificate)?;
+                let mgf_ai_parameters = mgf_ai.parameters.ok_or_else(|| {
+                    report("certificate RSA-PSS mask parameters are missing");
+                    CertificateProfileError::InvalidCertificate
+                })?;
 
-                let mgf_ai_parameters = mgf_ai_parameters
-                    .as_sequence()
-                    .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+                let mgf_ai_parameters = mgf_ai_parameters.as_sequence().map_err(|_| {
+                    report("certificate RSA-PSS mask parameters are invalid");
+                    CertificateProfileError::InvalidCertificate
+                })?;
 
-                let (_i, mgf_ai_params_algorithm) =
-                    <Any as asn1_rs::FromDer>::from_der(&mgf_ai_parameters.content)
-                        .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+                let (_i, mgf_ai_params_algorithm) = <Any as asn1_rs::FromDer>::from_der(
+                    &mgf_ai_parameters.content,
+                )
+                .map_err(|_| {
+                    report("certificate RSA-PSS mask hash is invalid");
+                    CertificateProfileError::InvalidCertificate
+                })?;
 
-                let mgf_ai_params_algorithm = mgf_ai_params_algorithm
-                    .as_oid()
-                    .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+                let mgf_ai_params_algorithm = mgf_ai_params_algorithm.as_oid().map_err(|_| {
+                    report("certificate RSA-PSS mask hash is not an OID");
+                    CertificateProfileError::InvalidCertificate
+                })?;
 
                 if ha_alg.algorithm.to_id_string() != mgf_ai_params_algorithm.to_id_string() {
                     report("certificate algorithm error");
@@ -213,9 +246,10 @@ impl ProfilePolicy<'_> {
 
         if skpi_alg.algorithm == EC_PUBLICKEY_OID {
             if let Some(parameters) = &skpi_alg.parameters {
-                let named_curve_oid = parameters
-                    .as_oid()
-                    .map_err(|_err| CertificateProfileError::InvalidCertificate)?;
+                let named_curve_oid = parameters.as_oid().map_err(|_err| {
+                    report("certificate EC curve parameters are not an OID");
+                    CertificateProfileError::InvalidCertificate
+                })?;
 
                 // Must be one of these named curves.
                 if !(named_curve_oid == PRIME256V1_OID
@@ -240,24 +274,31 @@ impl ProfilePolicy<'_> {
 
         // Check modulus minimum length for RSA & PSS algorithms.
         if skpi_alg.algorithm == RSA_OID || skpi_alg.algorithm == RSASSA_PSS_OID {
-            let (_, skpi_ber) = parse_ber_sequence(&pk.subject_public_key.data)
-                .map_err(|_err| CertificateProfileError::InvalidCertificate)?;
+            let (_, skpi_ber) =
+                parse_ber_sequence(&pk.subject_public_key.data).map_err(|_err| {
+                    report("certificate RSA public key could not be parsed");
+                    CertificateProfileError::InvalidCertificate
+                })?;
 
-            let seq = skpi_ber
-                .as_sequence()
-                .map_err(|_err| CertificateProfileError::InvalidCertificate)?;
+            let seq = skpi_ber.as_sequence().map_err(|_err| {
+                report("certificate RSA public key is not a sequence");
+                CertificateProfileError::InvalidCertificate
+            })?;
 
             if seq.len() < 2 {
+                report("certificate RSA public key is missing modulus or exponent");
                 return Err(CertificateProfileError::InvalidCertificate);
             }
 
-            let modulus = seq[0]
-                .as_bigint()
-                .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+            let modulus = seq[0].as_bigint().map_err(|_| {
+                report("certificate RSA modulus is invalid");
+                CertificateProfileError::InvalidCertificate
+            })?;
 
-            let exponent = seq[1]
-                .as_bigint()
-                .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+            let exponent = seq[1].as_bigint().map_err(|_| {
+                report("certificate RSA exponent is invalid");
+                CertificateProfileError::InvalidCertificate
+            })?;
 
             if modulus.bits() < 2048 {
                 report("certificate key length too short");
@@ -289,17 +330,17 @@ impl ProfilePolicy<'_> {
         let mut key_usage_good = false;
         let mut handled_all_critical = true;
 
-        let extended_key_usage_good = match tbscert
-            .extended_key_usage()
-            .map_err(|_| CertificateProfileError::InvalidCertificate)?
-        {
+        let extended_key_usage_good = match tbscert.extended_key_usage().map_err(|_| {
+            report("certificate extended key usage is invalid or duplicated");
+            CertificateProfileError::InvalidCertificate
+        })? {
             Some(BasicExtension { value: eku, .. }) => {
                 if eku.any {
                     report("certificate 'any' EKU not allowed");
                     return Err(CertificateProfileError::InvalidCertificate);
                 }
 
-                if self.allowed_eku(eku).is_none() {
+                if self.allowed_eku(eku, legacy).is_none() {
                     report("certificate missing required EKU");
                     return Err(CertificateProfileError::InvalidCertificate);
                 }
@@ -414,28 +455,24 @@ impl ProfilePolicy<'_> {
         !self.mandatory_ekus.is_empty()
     }
 
-    fn verify_mandatory_ekus(&self, eku: &ExtendedKeyUsage<'_>) -> bool {
-        self.mandatory_ekus.iter().all(|oid| match oid.as_str() {
-            "1.3.6.1.5.5.7.3.4" => eku.email_protection,
-            "1.3.6.1.5.5.7.3.8" => eku.time_stamping,
-            "1.3.6.1.5.5.7.3.9" => eku.ocsp_signing,
-            _ => eku.other.iter().any(|other| other.to_id_string() == *oid),
+    fn verify_mandatory_ekus(&self, eku: &ExtendedKeyUsage<'_>, legacy: bool) -> bool {
+        self.mandatory_ekus.iter().all(|purpose| {
+            (!legacy || purpose.is_legacy_profile_purpose()) && purpose.is_present(eku)
         })
     }
 
-    fn allowed_eku(&self, eku: &ExtendedKeyUsage<'_>) -> Option<()> {
+    fn allowed_eku(&self, eku: &ExtendedKeyUsage<'_>, legacy: bool) -> Option<()> {
         let email = eku.email_protection
             && ((self.allow_email_protection_when_empty && self.allowed_ekus.is_empty())
-                || self.allowed_ekus.contains("1.3.6.1.5.5.7.3.4"));
+                || self.allowed_ekus.contains(&Eku::EMAIL_PROTECTION));
 
         let specialty = self.allow_specialty_purposes && (eku.time_stamping || eku.ocsp_signing);
 
         (email
             || specialty
-            || eku
-                .other
-                .iter()
-                .any(|oid| self.allowed_ekus.contains(&oid.to_id_string())))
+            || self.allowed_ekus.iter().any(|purpose| {
+                (!legacy || purpose.is_legacy_profile_purpose()) && purpose.is_present(eku)
+            }))
         .then_some(())
     }
 }
@@ -443,14 +480,20 @@ impl ProfilePolicy<'_> {
 /// A certificate satisfying the supplied profile constraints at the supplied time.
 /// This does not verify its signature, chain, anchor trust, or revocation.
 #[derive(Debug)]
-pub struct ProfileValidCertificate<'a> {
-    der: &'a [u8],
+pub struct ProfileValidCertificate<'c, 'a> {
+    certificate: &'c ParsedCertificate<'a>,
+    validation_time: OffsetDateTime,
 }
 
-impl ProfileValidCertificate<'_> {
+impl ProfileValidCertificate<'_, '_> {
     /// Original certificate encoding; no authenticity or trust is implied.
     pub fn certificate_der(&self) -> &[u8] {
-        self.der
+        self.certificate.certificate_der()
+    }
+
+    /// Host-selected evaluation time; not a verified timestamp.
+    pub fn validation_time(&self) -> OffsetDateTime {
+        self.validation_time
     }
 }
 

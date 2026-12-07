@@ -22,45 +22,36 @@
 //! ```rust
 //! use std::collections::HashSet;
 //!
-//! use contentauth_pki::x509::{chain, profile, ParsedCertificate};
+//! use contentauth_pki::x509::{chain, eku::Eku, profile};
+//! use time::OffsetDateTime;
 //!
 //! fn check_host_selected_tsa(
 //!     certificate: &[u8],
 //!     ordered_chain: &[Vec<u8>],
 //!     tsa_anchors: &[Vec<u8>],
-//!     validation_time: i64,
+//!     validation_time: OffsetDateTime,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
-//!     let allowed = HashSet::new();
-//!     let required = HashSet::from(["1.3.6.1.5.5.7.3.8".to_string()]);
+//!     let allowed = HashSet::from([Eku::TIME_STAMPING]);
+//!     let required = HashSet::from([Eku::TIME_STAMPING]);
 //!
-//!     let policy = profile::ProfilePolicy {
-//!         allowed_ekus: &allowed,
-//!         mandatory_ekus: &required,
-//!         allow_email_protection_when_empty: true,
-//!         allow_specialty_purposes: true,
-//!         end_entity: true,
-//!     };
+//!     let policy = profile::ProfilePolicy::new(&allowed, &required);
 //!
-//!     let certificate = ParsedCertificate::from_der(certificate)?;
+//!     let context = chain::ParsedChain::from_der(certificate, ordered_chain)?;
 //!
-//!     let profile_valid = policy.check_certificate(&certificate, validation_time)?;
+//!     let profile_valid = policy.check_certificate(context.leaf(), validation_time)?;
 //!
-//!     let associated = chain::validate_chain_to_anchors(
-//!         ordered_chain,
-//!         profile_valid.certificate_der(),
-//!         tsa_anchors,
-//!         validation_time,
-//!     )?;
+//!     let associated = chain::validate_chain_to_anchors(&context, tsa_anchors, validation_time)?;
 //!
 //!     // The host must still establish timestamp cryptography/message binding,
 //!     // revocation and its own trust/acceptance policy.
-//!     let _ = associated;
+//!     let _ = (profile_valid, associated);
 //!
 //!     Ok(())
 //! }
 //! ```
 
 pub mod chain;
+pub mod eku;
 pub mod profile;
 
 pub(crate) mod certificate;

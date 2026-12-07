@@ -13,8 +13,10 @@
 
 use std::collections::HashSet;
 
+use ::time::OffsetDateTime;
 use contentauth_pki::x509::{
-    chain::{validate_chain_to_anchors, verify_chain_signatures, ChainError},
+    chain::{validate_chain_to_anchors, verify_chain_signatures, ChainError, ParsedChain},
+    eku::Eku,
     profile::{CertificateProfileError, ProfilePolicy},
     ParsedCertificate,
 };
@@ -35,7 +37,7 @@ fn certificates() -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn policy<'a>(allowed: &'a HashSet<String>, required: &'a HashSet<String>) -> ProfilePolicy<'a> {
+fn policy<'a>(allowed: &'a HashSet<Eku>, required: &'a HashSet<Eku>) -> ProfilePolicy<'a> {
     ProfilePolicy {
         allowed_ekus: allowed,
         mandatory_ekus: required,
@@ -45,13 +47,16 @@ fn policy<'a>(allowed: &'a HashSet<String>, required: &'a HashSet<String>) -> Pr
     }
 }
 
-fn signing_time(der: &[u8]) -> i64 {
-    X509Certificate::from_der(der)
-        .unwrap()
-        .1
-        .validity()
-        .not_before
-        .timestamp()
+fn signing_time(der: &[u8]) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(
+        X509Certificate::from_der(der)
+            .unwrap()
+            .1
+            .validity()
+            .not_before
+            .timestamp(),
+    )
+    .unwrap()
 }
 
 fn with_ekus(der: &[u8], purposes: &[&[u32]]) -> Vec<u8> {
@@ -95,7 +100,8 @@ fn certificate_signatures_cover_existing_key_families() {
             .map(|pem| pem.into_contents())
             .collect();
 
-        assert!(verify_chain_signatures(&chain).is_ok());
+        let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
+        assert!(verify_chain_signatures(&context).is_ok());
     }
 }
 
@@ -107,7 +113,8 @@ fn signature_profile_and_anchor_association_are_independent() {
     let time = signing_time(&chain[0]);
     let anchors = vec![chain.last().unwrap().clone()];
 
-    assert!(verify_chain_signatures(&chain).is_ok());
+    let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
+    assert!(verify_chain_signatures(&context).is_ok());
 
     let profile_valid = {
         let local_ekus = HashSet::new();
@@ -117,14 +124,14 @@ fn signature_profile_and_anchor_association_are_independent() {
             ..policy
         };
 
-        let certificate = ParsedCertificate::from_der(&chain[0]).unwrap();
-
-        local_policy.check_certificate(&certificate, time).unwrap()
+        local_policy
+            .check_certificate(context.leaf(), time)
+            .unwrap()
     };
 
     assert_eq!(profile_valid.certificate_der(), chain[0]);
 
-    let association = validate_chain_to_anchors(&chain, &chain[0], &anchors, time).unwrap();
+    let association = validate_chain_to_anchors(&context, &anchors, time).unwrap();
 
     assert_eq!(association.anchors(), anchors);
 
@@ -134,17 +141,22 @@ fn signature_profile_and_anchor_association_are_independent() {
         .into_contents();
 
     assert_eq!(
-        validate_chain_to_anchors(&chain, &chain[0], &[other], time).unwrap_err(),
+        validate_chain_to_anchors(&context, &[other], time)
+            .unwrap_err()
+            .kind,
         ChainError::NoAnchorAssociation,
     );
 
-    let expired = X509Certificate::from_der(&chain[0])
-        .unwrap()
-        .1
-        .validity()
-        .not_after
-        .timestamp()
-        + 1;
+    let expired = OffsetDateTime::from_unix_timestamp(
+        X509Certificate::from_der(&chain[0])
+            .unwrap()
+            .1
+            .validity()
+            .not_after
+            .timestamp()
+            + 1,
+    )
+    .unwrap();
 
     let certificate = ParsedCertificate::from_der(&chain[0]).unwrap();
 
@@ -156,19 +168,20 @@ fn signature_profile_and_anchor_association_are_independent() {
         CertificateProfileError::CertificateNotValidAtTime,
     );
 
-    assert!(verify_chain_signatures(&chain).is_ok());
+    assert!(verify_chain_signatures(&context).is_ok());
 
     *chain[0].last_mut().unwrap() ^= 1;
+    let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
     let certificate = ParsedCertificate::from_der(&chain[0]).unwrap();
 
     assert!(policy.check_certificate(&certificate, time).is_ok());
 
     assert_eq!(
-        verify_chain_signatures(&chain).unwrap_err(),
+        verify_chain_signatures(&context).unwrap_err().kind,
         ChainError::SignatureMismatch,
     );
 
-    assert!(validate_chain_to_anchors(&chain, &chain[0], &anchors, time).is_err());
+    assert!(validate_chain_to_anchors(&context, &anchors, time).is_err());
 }
 
 #[test]
@@ -176,22 +189,22 @@ fn explicit_role_constraints_do_not_redefine_identity_compatibility() {
     let chain = certificates();
     let time = signing_time(&chain[0]);
     let empty = HashSet::new();
-    let timestamp = "1.3.6.1.5.5.7.3.8";
-    let ocsp = "1.3.6.1.5.5.7.3.9";
-    let email = "1.3.6.1.5.5.7.3.4";
+    let timestamp = Eku::TIME_STAMPING;
+    let ocsp = Eku::OCSP_SIGNING;
+    let email = Eku::EMAIL_PROTECTION;
 
     for (oid, purpose) in [
-        (&[1, 3, 6, 1, 5, 5, 7, 3, 8][..], timestamp),
-        (&[1, 3, 6, 1, 5, 5, 7, 3, 9][..], ocsp),
+        (&[1, 3, 6, 1, 5, 5, 7, 3, 8][..], timestamp.clone()),
+        (&[1, 3, 6, 1, 5, 5, 7, 3, 9][..], ocsp.clone()),
     ] {
         let certificate = with_ekus(&chain[0], &[oid]);
         let certificate = ParsedCertificate::from_der(&certificate).unwrap();
-        let required = HashSet::from([purpose.to_string()]);
+        let required = HashSet::from([purpose]);
         let specialty = policy(&empty, &required);
 
         assert!(specialty.check_certificate(&certificate, time).is_ok());
 
-        let other_required = HashSet::from([email.to_string()]);
+        let other_required = HashSet::from([email.clone()]);
 
         assert_eq!(
             policy(&empty, &other_required)
@@ -202,7 +215,7 @@ fn explicit_role_constraints_do_not_redefine_identity_compatibility() {
         );
 
         assert_eq!(
-            certificate.check_disallowed_ekus(&[timestamp, ocsp]),
+            certificate.check_disallowed_ekus(&[timestamp.clone(), ocsp.clone()]),
             Err(CertificateProfileError::InvalidEku),
         );
 
@@ -225,7 +238,7 @@ fn host_eku_inputs_preserve_empty_explicit_alternate_and_mixed_rules() {
         .check_certificate(&email, time)
         .is_ok());
 
-    let alternate_oid = "1.3.6.1.4.1.62558.2.1".to_string();
+    let alternate_oid = Eku::new("1.3.6.1.4.1.62558.2.1").unwrap();
     let explicit = HashSet::from([alternate_oid]);
 
     assert!(policy(&explicit, &empty)
@@ -240,8 +253,8 @@ fn host_eku_inputs_preserve_empty_explicit_alternate_and_mixed_rules() {
         .is_ok());
 
     let additive = HashSet::from([
-        "1.3.6.1.5.5.7.3.4".to_string(),
-        "1.3.6.1.4.1.62558.2.1".to_string(),
+        Eku::EMAIL_PROTECTION,
+        Eku::new("1.3.6.1.4.1.62558.2.1").unwrap(),
     ]);
 
     assert!(policy(&additive, &empty)
@@ -297,7 +310,7 @@ fn host_eku_inputs_preserve_empty_explicit_alternate_and_mixed_rules() {
 }
 
 #[test]
-fn parsed_certificate_preserves_parse_diagnostics_and_trailing_der() {
+fn parsed_certificate_rejects_trailing_der_and_preserves_parse_diagnostics() {
     let error = ParsedCertificate::from_der(&[0x30, 0x00]).err().unwrap();
 
     assert_eq!(error.kind, CertificateProfileError::InvalidCertificate);
@@ -307,13 +320,25 @@ fn parsed_certificate_preserves_parse_diagnostics_and_trailing_der() {
     let mut der = chain[0].clone();
     der.extend_from_slice(&[0xff, 0x00]);
 
-    let certificate = ParsedCertificate::from_der(&der).unwrap();
+    let error = ParsedCertificate::from_der(&der).unwrap_err();
+    assert_eq!(error.kind, CertificateProfileError::InvalidCertificate);
+    assert_eq!(error.diagnostic, Some("certificate contains trailing DER"));
+    assert!(ParsedChain::from_der(&chain[0], &[der.clone()]).is_err());
+}
+
+#[test]
+#[cfg(feature = "sdk-compat")]
+fn sdk_compat_retains_trailing_der_and_original_signed_bytes() {
+    let chain = certificates();
+    let mut der = chain[0].clone();
+    der.extend_from_slice(&[0xff, 0x00]);
+    let certificate = contentauth_pki::sdk_compat::parse_certificate(&der).unwrap();
     let empty = HashSet::new();
     let policy = policy(&empty, &empty);
 
     assert_eq!(certificate.certificate_der(), der);
     assert!(certificate
-        .check_disallowed_ekus(&["1.3.6.1.5.5.7.3.8", "1.3.6.1.5.5.7.3.9"])
+        .check_disallowed_ekus(&[Eku::TIME_STAMPING, Eku::OCSP_SIGNING])
         .is_ok());
 
     let valid = policy
@@ -321,4 +346,241 @@ fn parsed_certificate_preserves_parse_diagnostics_and_trailing_der() {
         .unwrap();
 
     assert_eq!(valid.certificate_der(), der);
+    let context = contentauth_pki::sdk_compat::parse_chain(&der, &chain[1..]).unwrap();
+    assert!(verify_chain_signatures(&context).is_ok());
+}
+
+#[test]
+fn explicit_typed_purposes_work_for_allowed_mandatory_forbidden_and_inspection() {
+    let chain = certificates();
+    let time = signing_time(&chain[0]);
+    let empty = HashSet::new();
+    for (purpose, oid) in [
+        (Eku::SERVER_AUTH, &[1, 3, 6, 1, 5, 5, 7, 3, 1][..]),
+        (Eku::CLIENT_AUTH, &[1, 3, 6, 1, 5, 5, 7, 3, 2][..]),
+        (Eku::CODE_SIGNING, &[1, 3, 6, 1, 5, 5, 7, 3, 3][..]),
+        (Eku::TIME_STAMPING, &[1, 3, 6, 1, 5, 5, 7, 3, 8][..]),
+        (
+            Eku::new("1.2.3.98765.4321").unwrap(),
+            &[1, 2, 3, 98765, 4321][..],
+        ),
+    ] {
+        let der = with_ekus(&chain[0], &[oid]);
+        let certificate = ParsedCertificate::from_der(&der).unwrap();
+        let selected = HashSet::from([purpose.clone()]);
+        assert!(ProfilePolicy::new(&empty, &empty)
+            .check_certificate(&certificate, time)
+            .is_err());
+        assert!(ProfilePolicy::new(&selected, &selected)
+            .check_certificate(&certificate, time)
+            .is_ok());
+        assert!(certificate.has_eku(&purpose).unwrap());
+        assert!(!certificate.has_eku(&Eku::EMAIL_PROTECTION).unwrap());
+        assert_eq!(
+            certificate.check_disallowed_ekus(&[purpose]),
+            Err(CertificateProfileError::InvalidEku)
+        );
+
+        #[cfg(feature = "sdk-compat")]
+        if oid.last().is_some_and(|arc| *arc <= 3) {
+            let legacy = contentauth_pki::sdk_compat::parse_certificate(&der).unwrap();
+            assert!(policy(&selected, &empty)
+                .check_certificate(&legacy, time)
+                .is_err());
+            assert!(policy(&selected, &selected)
+                .check_certificate(&legacy, time)
+                .is_err());
+        }
+    }
+    for malformed in ["", "not-an-oid", "1.2.x", "3.1.1"] {
+        assert!(Eku::new(malformed).is_err());
+    }
+}
+
+#[test]
+fn validity_is_inclusive_at_second_resolution_and_results_bind_inputs() {
+    let chain = certificates();
+    let context = ParsedChain::from_der(&chain[0], &chain[1..]).unwrap();
+    let anchors = vec![chain.last().unwrap().clone()];
+    let selected = HashSet::from([Eku::EMAIL_PROTECTION]);
+    let empty = HashSet::new();
+    let policy = ProfilePolicy::new(&selected, &empty);
+    let parsed = X509Certificate::from_der(&chain[0]).unwrap().1;
+    for seconds in [
+        parsed.validity().not_before.timestamp(),
+        parsed.validity().not_after.timestamp(),
+    ] {
+        let time = OffsetDateTime::from_unix_timestamp(seconds).unwrap()
+            + ::time::Duration::nanoseconds(999_999_999);
+        let valid = policy.check_certificate(context.leaf(), time).unwrap();
+        assert_eq!(valid.validation_time(), time);
+        assert_eq!(
+            valid.certificate_der().as_ptr(),
+            context.leaf().certificate_der().as_ptr()
+        );
+    }
+    for seconds in [
+        parsed.validity().not_before.timestamp() - 1,
+        parsed.validity().not_after.timestamp() + 1,
+    ] {
+        let error = policy
+            .check_certificate(
+                context.leaf(),
+                OffsetDateTime::from_unix_timestamp(seconds).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.kind,
+            CertificateProfileError::CertificateNotValidAtTime
+        );
+        assert_eq!(error.diagnostic, Some("certificate expired"));
+    }
+    let time = signing_time(&chain[0]);
+    let signatures = verify_chain_signatures(&context).unwrap();
+    let association = validate_chain_to_anchors(&context, &anchors, time).unwrap();
+    assert!(std::ptr::eq(signatures.context(), &context));
+    assert!(std::ptr::eq(association.context(), &context));
+    assert_eq!(association.validation_time(), time);
+    assert_eq!(context.certificates().count(), chain.len());
+}
+
+#[test]
+fn malformed_profile_inputs_have_explicit_diagnostics_in_existing_order() {
+    let chain = ::pem::parse_many(include_bytes!("fixtures/certs/es256.pub"))
+        .unwrap()
+        .into_iter()
+        .map(|pem| pem.into_contents())
+        .collect::<Vec<_>>();
+    let time = signing_time(&chain[0]);
+    let selected = HashSet::from([Eku::EMAIL_PROTECTION]);
+    let empty = HashSet::new();
+    for (parameters, diagnostic) in [
+        (None, "certificate missing EC curve parameters"),
+        (
+            Some(x509_cert::der::asn1::Any::from_der(&[0x05, 0x00]).unwrap()),
+            "certificate unsupported EC curve",
+        ),
+    ] {
+        let mut cert: Certificate = DerDecode::from_der(&chain[0]).unwrap();
+        cert.tbs_certificate
+            .subject_public_key_info
+            .algorithm
+            .parameters = parameters;
+        let der = DerEncode::to_der(&cert).unwrap();
+        let parsed = ParsedCertificate::from_der(&der).unwrap();
+        let error = ProfilePolicy::new(&selected, &empty)
+            .check_certificate(&parsed, time)
+            .unwrap_err();
+        assert_eq!(error.kind, CertificateProfileError::InvalidCertificate);
+        assert_eq!(error.diagnostic, Some(diagnostic));
+    }
+
+    let mut cert: Certificate = DerDecode::from_der(&chain[0]).unwrap();
+    let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
+    let eku = extensions
+        .iter()
+        .find(|extension| extension.extn_id.to_string() == "2.5.29.37")
+        .unwrap()
+        .clone();
+    extensions.push(eku);
+    let der = DerEncode::to_der(&cert).unwrap();
+    let parsed = ParsedCertificate::from_der(&der).unwrap();
+    let error = ProfilePolicy::new(&selected, &empty)
+        .check_certificate(&parsed, time)
+        .unwrap_err();
+    assert_eq!(error.kind, CertificateProfileError::InvalidCertificate);
+    assert_eq!(
+        error.diagnostic,
+        Some("certificate extended key usage is invalid or duplicated")
+    );
+}
+
+#[test]
+#[cfg(feature = "rust_native_crypto")]
+fn path_linkage_is_distinct_from_cryptographic_signature_verification() {
+    let chain = certificates();
+    let mut issuer: Certificate = DerDecode::from_der(&chain[1]).unwrap();
+    issuer.tbs_certificate.subject = "CN=Different issuer".parse().unwrap();
+    let supplied = vec![chain[0].clone(), DerEncode::to_der(&issuer).unwrap()];
+    let context = ParsedChain::from_der(&supplied[0], &supplied).unwrap();
+    let anchors = vec![chain[1].clone()];
+    assert!(verify_chain_signatures(&context).is_ok());
+    let error = validate_chain_to_anchors(&context, &anchors, signing_time(&chain[0])).unwrap_err();
+    assert_eq!(error.kind, ChainError::NoAnchorAssociation);
+    assert!(!error.diagnostic.is_empty());
+    #[cfg(feature = "sdk-compat")]
+    {
+        let context = contentauth_pki::sdk_compat::parse_chain(&supplied[0], &supplied).unwrap();
+        assert!(validate_chain_to_anchors(&context, &anchors, signing_time(&chain[0])).is_ok());
+    }
+}
+
+#[test]
+#[cfg(feature = "sdk-compat")]
+fn strict_and_legacy_profile_pss_parameter_acceptance_are_separate() {
+    let chain = ::pem::parse_many(include_bytes!("fixtures/certs/ps256.pub"))
+        .unwrap()
+        .into_iter()
+        .map(|pem| pem.into_contents())
+        .collect::<Vec<_>>();
+    let mut cert: Certificate = DerDecode::from_der(&chain[0]).unwrap();
+    let mut parameters =
+        DerEncode::to_der(cert.signature_algorithm.parameters.as_ref().unwrap()).unwrap();
+    // Fixtures use a short-form DER length; append an unsupported trailer.
+    assert!(parameters[1] < 128);
+    parameters[1] += 5;
+    parameters.extend_from_slice(&[0xa3, 3, 2, 1, 2]);
+    let parameters = x509_cert::der::asn1::Any::from_der(&parameters).unwrap();
+    cert.signature_algorithm.parameters = Some(parameters.clone());
+    cert.tbs_certificate.signature.parameters = Some(parameters);
+    let der = DerEncode::to_der(&cert).unwrap();
+    let strict = ParsedCertificate::from_der(&der).unwrap();
+    let legacy = contentauth_pki::sdk_compat::parse_certificate(&der).unwrap();
+    let empty = HashSet::new();
+    let policy = policy(&empty, &empty);
+    let error = policy
+        .check_certificate(&strict, signing_time(&der))
+        .unwrap_err();
+    assert_eq!(error.kind, CertificateProfileError::InvalidCertificate);
+    assert_eq!(
+        error.diagnostic,
+        Some("certificate RSA-PSS parameters are invalid")
+    );
+    assert!(policy
+        .check_certificate(&legacy, signing_time(&der))
+        .is_ok());
+}
+
+#[test]
+#[cfg(all(feature = "sdk-compat", feature = "rust_native_crypto"))]
+fn legacy_native_chain_rejections_keep_parsing_and_time_precedence() {
+    let chain = certificates();
+    let mut certificate: Certificate = DerDecode::from_der(&chain[0]).unwrap();
+    certificate.signature_algorithm.oid = ObjectIdentifier::new("1.2.3.4").unwrap();
+    let supplied = vec![
+        DerEncode::to_der(&certificate).unwrap(),
+        chain[1].clone(),
+        vec![0],
+    ];
+    let context = contentauth_pki::sdk_compat::parse_chain(&supplied[0], &supplied).unwrap();
+    let anchors = vec![chain.last().unwrap().clone()];
+    assert_eq!(
+        validate_chain_to_anchors(&context, &anchors, signing_time(&supplied[0]))
+            .unwrap_err()
+            .kind,
+        ChainError::InvalidCertificate
+    );
+    assert_eq!(
+        contentauth_pki::sdk_compat::check_chain_at_legacy_time(&context, &anchors, i64::MAX)
+            .unwrap_err()
+            .kind,
+        ChainError::InvalidCertificate
+    );
+    let context = contentauth_pki::sdk_compat::parse_chain(&chain[0], &chain).unwrap();
+    assert_eq!(
+        contentauth_pki::sdk_compat::check_chain_at_legacy_time(&context, &anchors, i64::MAX)
+            .unwrap_err()
+            .kind,
+        ChainError::NoAnchorAssociation
+    );
 }

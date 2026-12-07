@@ -150,15 +150,22 @@ codes.
 
 `x509::ParsedCertificate::from_der` parses DER once, borrowing the original bytes
 and keeping the parser representation private. Parsing establishes no signature,
-profile, or trust guarantee. Only the original DER is exposed; purpose exclusions
-are checked with `ParsedCertificate::check_disallowed_ekus`.
+profile, or trust guarantee. Only original DER and purpose-presence facts are
+exposed; purpose exclusions are checked with `ParsedCertificate::check_disallowed_ekus`.
+Allowed, mandatory, forbidden and inspected purposes all use `x509::eku::Eku`.
+Named standard purposes and validated custom dotted-decimal OIDs share one value
+type; ASN.1 metadata and representation remain private.
 
 `x509::profile::ProfilePolicy::check_certificate` takes a borrowed
-`ParsedCertificate` and host-selected Unix seconds. The host constructs the
-policy with effective allowed and mandatory EKU sets, chooses end-entity
-constraints, and explicitly selects specialty-purpose and empty-list
-emailProtection compatibility. `ProfileError` retains the typed rejection and
-optional original diagnostic; SDK error/status mapping remains host-side.
+`ParsedCertificate` and host-selected `time::OffsetDateTime`.
+`ProfilePolicy::new(allowed, mandatory)` enables end-entity constraints and
+disables both specialty-purpose and empty-list emailProtection bypasses; all
+fields are overrideable. No clock or configuration is consulted. Validity
+remains inclusive at Unix-second resolution, converted at the backend boundary.
+Returned evaluation times identify host inputs, not verified timestamps.
+Every `ProfileError` has an explicit diagnostic while retaining its constructible
+`kind` and `diagnostic: Option<&'static str>` shape and rejection precedence;
+SDK error/status mapping remains host-side.
 
 Reuse the same parsed certificate for purpose and profile checks:
 
@@ -168,9 +175,18 @@ certificate.check_disallowed_ekus(&disallowed)?;
 let profile_valid = policy.check_certificate(&certificate, validation_time)?;
 ```
 
-Parsing retains the existing trailing-DER compatibility and diagnostic. The
-profile-valid result borrows the DER, not the parsed wrapper or policy, so neither
-must remain alive after the check.
+Default parsing rejects trailing certificate DER. Strict RSA-PSS checking
+validates ordered hash/MGF parameters and legitimate nonnegative salt lengths
+and trailer field 1, rather than rejecting all optional fields. Only the
+feature-gated, provisional `sdk_compat::parse_certificate` bridge opts into the
+SDK's existing trailing-DER and legacy RSA-PSS acceptance. Original signed bytes
+are never reconstructed. CMS timestamp strictness and verification ordering are
+unchanged. The profile-valid result borrows the exact parsed certificate, not
+its policy, so that certificate must remain alive after the check.
+The SDK bridge caches intermediate parsing in evaluation order to preserve
+legacy rejection precedence; OpenSSL path evaluation does not add an
+`x509-parser` admission check for intermediates. Out-of-range legacy Unix times
+use a narrow compatibility check returning no dated association proof.
 
 The hidden SDK `check_certificate_profile` and
 `check_end_entity_certificate_profile` compatibility APIs are deprecated in
@@ -194,14 +210,28 @@ trust-list associations. Trust-anchor and EKU configuration APIs, `CertificateIn
 and `CertificateProfileError` likewise remain SDK contracts, not relocated
 mechanics to replace with a chain result.
 
-`x509::chain::verify_chain_signatures` checks certificate signatures only.
+`x509::chain::ParsedChain::from_der(leaf, intermediates)` binds and parses a leaf
+and its supplied intermediates once. A byte-identical leaf at the beginning of
+the sequence is not duplicated. Profile checks borrow `context.leaf()`;
+`verify_chain_signatures(&context)` and
+`validate_chain_to_anchors(&context, anchors, validation_time)` borrow the same
+context, with no second independent leaf-DER argument. Their opaque results
+retain that association and expose only facts, not parser metadata. The checks
+are independent; neither requires a proof from another check.
+
+`x509::chain::verify_chain_signatures` is explicitly cryptographic: it checks
+signatures only, not issuer names or CA authorization.
 `validate_chain_to_anchors` checks the existing backend's chain/CA-authorization
 and validity mechanics against exactly one supplied anchor set. The SDK filters
 anchor sets by list type and their own effective EKUs before calling it, then
 associates the returned result with its trust-list URI. Private credential
 membership and passthrough remain separate host decisions, not chain proofs.
 No trust anchors or clock are selected inside the crate, including OpenSSL's
-evaluation time: the host always supplies it explicitly.
+evaluation time: the host always supplies it explicitly. Chain failures wrap the
+unchanged non-exhaustive `ChainError` in `ChainFailure`, with an explicit
+diagnostic. An association identifies the supplied context and anchor set, not
+a particular matched path or anchor: both backends do not yet expose that
+information.
 
 The SDK retains `CertificateRole` and selects the settled #3040 policy: claim
 signers explicitly reject timeStamping/OCSPSigning through
@@ -219,8 +249,17 @@ claimSigning; an explicitly selected empty-list emailProtection fallback is
 preserved. Mixed-specialty/anyExtendedKeyUsage restrictions, CA constraints,
 algorithm checks, and existing failure precedence are retained. Existing
 OpenSSL/Rust-native path-building differences are not silently harmonized:
-OpenSSL uses strict/partial-chain path building; Rust-native checks the supplied
-linear chain and searches its existing anchor relationships. An association is
+OpenSSL uses strict/partial-chain path building and retains its own certificate
+representation; Rust-native reuses parsed certificates, checks issuer/subject
+linkage in the supplied linear path, and searches its existing anchor
+relationships. The provisional SDK chain bridge retains the SDK's original
+native signature/CA-only linkage rule and legacy parsing. The SDK also retains
+its original supported-standard/custom-EKU matching rules, so typed standard
+purposes do not broaden its configured accepted purposes. Its configuration
+adapter retains tolerated inert OID spellings (including invalid initial arcs)
+without dropping or canonicalizing them; unparseable values produce the
+repository-standard `InvalidEku` error. Supported PKI constructors validate OID
+arc constraints. An association is
 never a full certificate-profile or revocation verdict.
 
 Certificate parsers, signature-algorithm helpers, and strict SKI decoding remain
@@ -229,9 +268,9 @@ codec API, general settings migration, OCSP fetch, or revocation-budget policy i
 introduced.
 
 The crate has no direct `nom` dependency. The shared certificate RSA-PSS parser
-uses fallible ASN.1 decoding without constructing `nom` errors; existing
-certificate parameter acceptance is preserved, including ignored trailing
-parameters. ASN.1/X.509 dependencies still bring `nom` transitively; migrating
+uses fallible ASN.1 decoding without constructing `nom` errors; legacy
+certificate parameter acceptance, including ignored trailing parameters, is
+confined to the SDK bridge. ASN.1/X.509 dependencies still bring `nom` transitively; migrating
 those dependencies is a separate effort.
 
 ## Verifying a timestamp

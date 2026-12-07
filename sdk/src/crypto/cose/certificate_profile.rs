@@ -14,6 +14,7 @@
 use std::borrow::Cow;
 
 use contentauth_pki::x509::{
+    eku::Eku,
     profile::{CertificateProfileError, ProfilePolicy},
     ParsedCertificate,
 };
@@ -102,10 +103,10 @@ fn check_claim_signing_eku<'a>(
     certificate_der: &'a [u8],
     validation_log: &mut StatusTracker,
 ) -> Result<ParsedCertificate<'a>, CertificateProfileError> {
-    let result = ParsedCertificate::from_der(certificate_der)
+    let result = contentauth_pki::sdk_compat::parse_certificate(certificate_der)
         .map_err(|error| error.kind)
         .and_then(|certificate| {
-            certificate.check_disallowed_ekus(&[TIMESTAMP_SIGNING_EKU, OCSP_SIGNING_EKU])?;
+            certificate.check_disallowed_ekus(&[Eku::TIME_STAMPING, Eku::OCSP_SIGNING])?;
 
             Ok(certificate)
         });
@@ -169,7 +170,7 @@ pub(crate) fn check_profile(
     end_entity: bool,
     certificate: Option<&ParsedCertificate<'_>>,
 ) -> Result<(), CertificateProfileError> {
-    let time = if let Some(timestamp) = timestamp {
+    let seconds = if let Some(timestamp) = timestamp {
         let time: time::OffsetDateTime = timestamp.gen_time.clone().into();
 
         time.unix_timestamp()
@@ -180,18 +181,26 @@ pub(crate) fn check_profile(
             .as_secs() as i64
     };
 
-    let policy = ProfilePolicy {
-        allowed_ekus: ctp.allowed_ekus(),
-        mandatory_ekus: ctp.mandatory_ekus(),
-        allow_email_protection_when_empty: true,
-        allow_specialty_purposes: true,
-        end_entity,
+    let time = time::OffsetDateTime::from_unix_timestamp(seconds)
+        .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+    let translate = |values: &std::collections::HashSet<String>| {
+        values
+            .iter()
+            .map(|oid| contentauth_pki::sdk_compat::configured_eku(oid))
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|_| CertificateProfileError::InvalidEku)
     };
+    let allowed = translate(ctp.allowed_ekus())?;
+    let mandatory = translate(ctp.mandatory_ekus())?;
+    let mut policy = ProfilePolicy::new(&allowed, &mandatory);
+    policy.allow_email_protection_when_empty = true;
+    policy.allow_specialty_purposes = true;
+    policy.end_entity = end_entity;
 
     let result = match certificate {
-        Some(certificate) => policy.check_certificate(certificate, time),
-        None => ParsedCertificate::from_der(certificate_der)
-            .and_then(|certificate| policy.check_certificate(&certificate, time)),
+        Some(certificate) => policy.check_certificate(certificate, time).map(|_| ()),
+        None => contentauth_pki::sdk_compat::parse_certificate(certificate_der)
+            .and_then(|certificate| policy.check_certificate(&certificate, time).map(|_| ())),
     };
 
     result.map(|_| ()).map_err(|error| {
@@ -275,6 +284,49 @@ mod tests {
                 log.logged_items()[0].validation_status,
                 Some(SIGNING_CREDENTIAL_INVALID.into())
             );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    fn legacy_configuration_strings_do_not_broaden_or_block_supported_purposes() {
+        let certificate = profile_cert();
+        let der = DerEncode::to_der(&certificate).unwrap();
+        for inert in ["", "3.1.1", "1.40.1", "01.3.6.1.5.5.7.3.4"] {
+            let mut policy = CertificateTrustPolicy::new();
+            policy.add_valid_ekus(format!("{inert}\n1.3.6.1.5.5.7.3.4").as_bytes());
+            let mut log = StatusTracker::default();
+            assert!(
+                check_profile(&der, &policy, &mut log, None, true, None).is_ok(),
+                "{inert:?}"
+            );
+        }
+        for purpose in [
+            "1.3.6.1.5.5.7.3.1",
+            "1.3.6.1.5.5.7.3.2",
+            "1.3.6.1.5.5.7.3.3",
+        ] {
+            let mut certificate = profile_cert();
+            extension(
+                &mut certificate,
+                &[2, 5, 29, 37],
+                DerEncode::to_der(&vec![ObjectIdentifier::new(purpose).unwrap()]).unwrap(),
+            );
+            let mut policy = CertificateTrustPolicy::new();
+            policy.add_valid_ekus(purpose.as_bytes());
+            let mut log = StatusTracker::default();
+            assert!(check_profile(
+                &DerEncode::to_der(&certificate).unwrap(),
+                &policy,
+                &mut log,
+                None,
+                true,
+                None
+            )
+            .is_err());
         }
     }
 
@@ -1163,6 +1215,30 @@ mod tests {
             );
 
             assert_eq!(log.has_status(SIGNING_CREDENTIAL_INVALID), !valid);
+
+            if valid {
+                let parameters = cert.signature_algorithm.parameters.as_ref().unwrap();
+                let original = DerEncode::to_der(parameters).unwrap();
+                for suffix in [&[0xa3, 3, 2, 1, 2][..], &[0x05, 0][..]] {
+                    let mut legacy = original.clone();
+                    legacy[1] += suffix.len() as u8;
+                    legacy.extend_from_slice(suffix);
+                    cert.signature_algorithm.parameters = Some(any(legacy));
+                    cert.tbs_certificate.signature = cert.signature_algorithm.clone();
+                    let mut der = DerEncode::to_der(&cert).unwrap();
+                    der.extend_from_slice(&[0xff, 0x00]);
+                    for role in [
+                        super::CertificateRole::ClaimSigner,
+                        super::CertificateRole::CawgIdentity,
+                    ] {
+                        let mut log = StatusTracker::default();
+                        assert!(role
+                            .check_profile(&der, &CertificateTrustPolicy::default(), &mut log, None)
+                            .is_ok());
+                        assert!(log.logged_items().is_empty());
+                    }
+                }
+            }
         }
 
         let mut cert = profile_cert();

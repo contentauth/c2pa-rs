@@ -17,7 +17,7 @@ use openssl::{
     x509::{verify::X509VerifyFlags, X509StoreContext, X509},
 };
 
-use crate::x509::chain::ChainError;
+use crate::x509::chain::{ChainError, ParsedChain};
 
 // OpenSSL X509_V_ERR_CERT_NOT_YET_VALID and X509_V_ERR_CERT_HAS_EXPIRED.
 const CERT_NOT_YET_VALID: i32 = 9;
@@ -25,8 +25,7 @@ const CERT_HAS_EXPIRED: i32 = 10;
 
 pub(crate) fn check_certificate_trust(
     anchor_ders: &[Vec<u8>],
-    chain_der: &[Vec<u8>],
-    cert_der: &[u8],
+    context: &ParsedChain<'_>,
     validation_time: i64,
 ) -> Result<(), ChainError> {
     let _openssl = OpenSslMutex::acquire()?;
@@ -34,12 +33,11 @@ pub(crate) fn check_certificate_trust(
 
     let mut cert_chain = Stack::new()?;
 
-    for cert_der in chain_der {
-        let x509_cert = X509::from_der(cert_der)?;
-        cert_chain.push(x509_cert)?;
+    for certificate in &context.openssl_chain {
+        cert_chain.push(certificate.clone())?;
     }
 
-    let cert = X509::from_der(cert_der)?;
+    let cert = &context.openssl_leaf;
 
     let mut builder = openssl::x509::store::X509StoreBuilder::new()?;
     builder.set_flags(X509VerifyFlags::X509_STRICT)?;
