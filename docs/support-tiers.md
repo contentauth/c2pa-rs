@@ -50,6 +50,10 @@ a reviewed commit.
 * **Retries:** Slack errors fail without advancing state. Fix delivery, then rerun
   the notifier. Delivery and state upload are not atomic; failed uploads after
   accepted delivery can cause duplicates on retry.
+* **Reminder snoozes:** The optional `CI_SLACK_REMINDER_SNOOZES` repository
+  variable is passed as `reminder-snoozes` to the shared notifier. It is a JSON
+  object keyed by workflow ID, with `failing_since`, `until` (UTC), and `reason`
+  for each entry.
 * **Secret:** Set `SLACK_WEBHOOK_URL` to the channel's incoming webhook URL.
   Repository secrets override org secrets. Remove the repository override only
   after granting this repository access to the org secret.
