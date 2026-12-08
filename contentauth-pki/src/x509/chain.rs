@@ -247,20 +247,22 @@ pub fn verify_chain_signatures<'c, 'a>(
 /// implied. The host must decide whether this anchor set is trusted for the
 /// application role; this result is not an application acceptance verdict.
 #[derive(Debug)]
-pub struct AnchorAssociation<'c, 'a, 'anchors, 'der> {
-    context: &'c ParsedChain<'a>,
-    anchors: &'anchors AnchorList<'der>,
+pub struct AnchorAssociation<'chain, 'chain_der, 'anchors, 'anchor_der> {
+    context: &'chain ParsedChain<'chain_der>,
+    anchors: &'anchors AnchorList<'anchor_der>,
     validation_time: OffsetDateTime,
 }
 
-impl<'c, 'a, 'anchors, 'der> AnchorAssociation<'c, 'a, 'anchors, 'der> {
+impl<'chain, 'chain_der, 'anchors, 'anchor_der>
+    AnchorAssociation<'chain, 'chain_der, 'anchors, 'anchor_der>
+{
     /// Original leaf certificate encoding.
     pub fn certificate_der(&self) -> &[u8] {
         self.context.leaf.certificate_der()
     }
 
     /// The exact leaf and supplied intermediates evaluated.
-    pub fn context(&self) -> &'c ParsedChain<'a> {
+    pub fn context(&self) -> &'chain ParsedChain<'chain_der> {
         self.context
     }
 
@@ -268,7 +270,7 @@ impl<'c, 'a, 'anchors, 'der> AnchorAssociation<'c, 'a, 'anchors, 'der> {
     ///
     /// This does not identify a matched path or anchor. The selected backend
     /// does not report that information through this API.
-    pub fn anchors(&self) -> &'anchors AnchorList<'der> {
+    pub fn anchors(&self) -> &'anchors AnchorList<'anchor_der> {
         self.anchors
     }
 
@@ -286,11 +288,11 @@ impl<'c, 'a, 'anchors, 'der> AnchorAssociation<'c, 'a, 'anchors, 'der> {
 /// Validity is inclusive at Unix-second resolution. Association refers to the
 /// evaluated inputs and anchor set, not a particular matched path or anchor:
 /// both backends do not yet expose that information.
-pub fn validate_chain_to_anchors<'c, 'a, 'anchors, 'der>(
-    context: &'c ParsedChain<'a>,
-    anchors: &'anchors AnchorList<'der>,
+pub fn validate_chain_to_anchors<'chain, 'chain_der, 'anchors, 'anchor_der>(
+    context: &'chain ParsedChain<'chain_der>,
+    anchors: &'anchors AnchorList<'anchor_der>,
     validation_time: OffsetDateTime,
-) -> Result<AnchorAssociation<'c, 'a, 'anchors, 'der>, ChainFailure> {
+) -> Result<AnchorAssociation<'chain, 'chain_der, 'anchors, 'anchor_der>, ChainFailure> {
     check_anchor_association(context, anchors, validation_time.unix_timestamp())?;
     Ok(AnchorAssociation {
         context,
