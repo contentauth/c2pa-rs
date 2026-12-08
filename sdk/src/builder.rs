@@ -466,7 +466,7 @@ pub struct Builder {
     // Salts of the assertions of the claim this builder was restored from, by assertion label.
     // Unchanged assertions then hash as they did before, keeping references to them valid.
     #[serde(skip)]
-    pub(crate) salt_hints: HashMap<String, Option<Vec<u8>>>,
+    pub(crate) salt_hints: HashMap<String, crate::claim::SaltHint>,
 }
 
 impl AsRef<Builder> for Builder {
@@ -1799,17 +1799,18 @@ impl Builder {
     ) -> Result<Actions> {
         let mut actions: Actions = assertion_def.to_assertion()?;
 
-        // Ingredient assertions as they are in this claim, by assertion label. An action restored
-        // from an earlier claim still holds the references it was signed with, which are stale
-        // for any ingredient that has changed since.
+        // Restored ingredient assertions as they are in this claim, by assertion label. An action
+        // restored from an earlier claim still holds the references it was signed with, which are
+        // stale for any ingredient that has changed since. A restored ingredient keeps its
+        // assertion label as its id, so only an ingredient whose id is the label it was added
+        // under is the one the reference was made to; another ingredient that lands on a freed
+        // label (after one is removed, for instance) is not, and the reference is left stale.
         let claim_label = claim.label().to_owned();
         let current_refs: HashMap<String, &HashedUri> = ingredient_map
-            .values()
-            .filter_map(|(_, uri)| {
-                Some((
-                    crate::jumbf::labels::assertion_label_from_uri(&uri.url())?,
-                    uri,
-                ))
+            .iter()
+            .filter_map(|(id, (_, uri))| {
+                let label = crate::jumbf::labels::assertion_label_from_uri(&uri.url())?;
+                (*id == label).then_some((label, uri))
             })
             .collect();
         let current_ref = |stale: &HashedUri| -> Option<HashedUri> {
@@ -13780,29 +13781,16 @@ mod tests {
         assert!(!has(results.success(), CLAIM_SIGNATURE_VALIDATED));
     }
 
-    // Paste into `mod tests` in sdk/src/builder.rs, next to the PR's
-    // `test_action_ingredient_references_check_hashes`.
+    // Action ingredient references are compared with the claim's hashed URIs on the crJSON of a
+    // signed asset, independently of the validator.
     //
-    // Not compiled or run: written from reading builder.rs, reader.rs and crjson.rs on `main`.
-    //
-    // `crjson_action_ref_hash_check` works on the crJSON `Value` only (public API:
-    // `Reader::to_crjson_value`), independent of the validator, so it detects stale hashes on
-    // `main` as well as on the PR branch. It has no crate-internal dependencies and can move to an
-    // integration test (sdk/tests/) unchanged.
-    //
-    // crJSON shape relied on (from crjson.rs):
+    // crJSON shape relied on:
     //   manifests[].label
     //   manifests[]."claim.v2".{created_assertions,gathered_assertions}[] = {url, hash: "b64'..'"}
     //   manifests[]."claim".assertions[]                                    (v1 claims)
     //   manifests[].assertions{ "<label>[__N]": <value> }
     //   action assertion value: { actions: [ { parameters: { ingredient | ingredients[] } } ] }
     //   with each reference = {url, hash: "b64'..'"}
-    //
-    // To answer "do new-style archives leave stale action hashes?":
-    //   - `ingredient_archive` fails  -> write/add_ingredient_from_archive path is affected
-    //   - `builder_archive` fails     -> to_archive/with_archive path is affected
-    //   - `reader_into_builder` fails only with the reader.rs hunk reverted
-    //                                 -> that hunk is what keeps this path correct
 
     // Returns (references checked, problems). A problem is an action reference into this manifest
     // whose hash differs from the claim's hash for that assertion, or that has no claim entry.
@@ -13884,17 +13872,17 @@ mod tests {
         (checked, problems)
     }
 
-    fn assert_action_ref_hashes_match(context: &Arc<Context>, signed: &[u8]) {
+    fn assert_action_ref_hashes_match(context: &Arc<Context>, signed: &[u8]) -> Result<()> {
         let reader = Reader::from_shared_context(context)
-            .with_stream("image/jpeg", Cursor::new(signed.to_vec()))
-            .unwrap();
-        let (checked, problems) = crjson_action_ref_hash_check(&reader.to_crjson_value().unwrap());
+            .with_stream("image/jpeg", Cursor::new(signed.to_vec()))?;
+        let (checked, problems) = crjson_action_ref_hash_check(&reader.to_crjson_value()?);
         assert!(checked > 0, "no action ingredient references were checked");
         assert!(
             problems.is_empty(),
             "stale action references:\n{}",
             problems.join("\n")
         );
+        Ok(())
     }
 
     // Strict, so a stale action reference fails `sign()`. The Builder declares no spec version,
@@ -13906,31 +13894,48 @@ mod tests {
         Ok(Context::new().with_settings(settings)?.into_shared())
     }
 
-    fn opened_by_id(id: &str) -> Action {
-        Action::new(c2pa_action::OPENED)
-            .set_parameter("ingredientIds", vec![id])
-            .unwrap()
+    fn opened_by_id(id: &str) -> Result<Action> {
+        Action::new(c2pa_action::OPENED).set_parameter("ingredientIds", vec![id])
     }
 
-    // Sign, then compare hashes via crJSON. On the PR branch sign() itself also fails on a mismatch.
-    fn sign_and_check(context: &Arc<Context>, mut builder: Builder) -> Result<Vec<u8>> {
+    fn sign_jpeg(builder: &mut Builder) -> Result<Vec<u8>> {
         let signer = test_signer(SigningAlg::Ps256);
         let mut dest = Cursor::new(Vec::new());
-        builder
-            .sign(
-                signer.as_ref(),
-                "image/jpeg",
-                &mut Cursor::new(TEST_IMAGE_CLEAN),
-                &mut dest,
-            )
-            .unwrap();
-        let signed = dest.into_inner();
-        assert_action_ref_hashes_match(context, &signed);
+        builder.sign(
+            signer.as_ref(),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+            &mut dest,
+        )?;
+        Ok(dest.into_inner())
+    }
+
+    fn sign_and_check(context: &Arc<Context>, mut builder: Builder) -> Result<Vec<u8>> {
+        let signed = sign_jpeg(&mut builder)?;
+        assert_action_ref_hashes_match(context, &signed)?;
         Ok(signed)
     }
 
-    fn parent_ingredient_json() -> String {
-        json!({ "title": "ingredient", "relationship": "parentOf", "label": "i" }).to_string()
+    fn parent_ingredient_json(label: &str) -> String {
+        json!({ "title": "ingredient", "relationship": "parentOf", "label": label }).to_string()
+    }
+
+    // A builder with a parent ingredient and an opened action for it, written to a builder archive
+    // and restored.
+    fn restored_builder(context: &Arc<Context>, hash_alg: Option<&str>) -> Result<Builder> {
+        let mut builder = Builder::from_shared_context(context);
+        builder.definition.hash_alg = hash_alg.map(str::to_string);
+        builder.add_ingredient_from_stream(
+            parent_ingredient_json("i"),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+        )?;
+        builder.add_action(opened_by_id("i")?)?;
+
+        let mut archive = Cursor::new(Vec::new());
+        builder.to_archive(&mut archive)?;
+        archive.rewind()?;
+        Builder::from_shared_context(context).with_archive(archive)
     }
 
     // Self-test of the checker on hand-written crJSON, so a passing run below is meaningful.
@@ -13959,15 +13964,13 @@ mod tests {
         assert_eq!((checked, problems.len()), (1, 1));
     }
 
-    // 1. Ingredient archive: write_ingredient_archive -> add_ingredient_from_archive -> sign with
-    //    an `opened` action that names the restored ingredient by id. Expected to pass (control).
     #[test]
     fn test_action_hashes_after_ingredient_archive_roundtrip() -> Result<()> {
         let context = archive_context()?;
 
         let mut producer = Builder::from_shared_context(&context);
         producer.add_ingredient_from_stream(
-            parent_ingredient_json(),
+            parent_ingredient_json("i"),
             "image/jpeg",
             &mut Cursor::new(TEST_IMAGE),
         )?;
@@ -13976,36 +13979,18 @@ mod tests {
 
         let mut builder = Builder::from_shared_context(&context);
         builder.add_ingredient_from_archive(&mut Cursor::new(archive.into_inner()))?;
-        builder.add_action(opened_by_id("i"))?;
+        builder.add_action(opened_by_id("i")?)?;
 
         sign_and_check(&context, builder)?;
         Ok(())
     }
 
-    // 2. Full builder archive: the action is authored before archiving, so the archived claim
-    //    already holds a hashed-URI reference, which must survive the restore.
+    // The action is authored before archiving, so the archived claim already holds a hashed-URI
+    // reference, which must survive the restore.
     #[test]
     fn test_action_hashes_after_builder_archive_roundtrip() -> Result<()> {
         let context = archive_context()?;
-
-        let mut builder = Builder::from_shared_context(&context);
-        builder
-            .add_ingredient_from_stream(
-                parent_ingredient_json(),
-                "image/jpeg",
-                &mut Cursor::new(TEST_IMAGE_CLEAN),
-            )
-            .unwrap();
-        builder.add_action(opened_by_id("i"))?;
-
-        let mut archive = Cursor::new(Vec::new());
-        builder.to_archive(&mut archive).unwrap();
-        archive.rewind()?;
-
-        let restored = Builder::from_shared_context(&context)
-            .with_archive(archive)
-            .unwrap();
-        sign_and_check(&context, restored).unwrap();
+        sign_and_check(&context, restored_builder(&context, None)?)?;
         Ok(())
     }
 
@@ -14013,28 +13998,10 @@ mod tests {
     #[test]
     fn test_restored_builder_keeps_non_default_hash_alg() -> Result<()> {
         let context = archive_context()?;
-
         for hash_alg in [None, Some("sha384")] {
-            let mut builder = Builder::from_shared_context(&context);
-            builder.definition.hash_alg = hash_alg.map(str::to_string);
-            builder
-                .add_ingredient_from_stream(
-                    parent_ingredient_json(),
-                    "image/jpeg",
-                    &mut Cursor::new(TEST_IMAGE_CLEAN),
-                )
-                .unwrap();
-            builder.add_action(opened_by_id("i"))?;
-
-            let mut archive = Cursor::new(Vec::new());
-            builder.to_archive(&mut archive).unwrap();
-            archive.rewind()?;
-
-            let restored = Builder::from_shared_context(&context)
-                .with_archive(archive)
-                .unwrap();
+            let restored = restored_builder(&context, hash_alg)?;
             assert_eq!(restored.definition.hash_alg.as_deref(), hash_alg);
-            sign_and_check(&context, restored).unwrap();
+            sign_and_check(&context, restored)?;
         }
         Ok(())
     }
@@ -14044,42 +14011,56 @@ mod tests {
     #[test]
     fn test_action_hashes_after_restored_ingredient_changes() -> Result<()> {
         let context = archive_context()?;
-
-        let mut builder = Builder::from_shared_context(&context);
-        builder
-            .add_ingredient_from_stream(
-                parent_ingredient_json(),
-                "image/jpeg",
-                &mut Cursor::new(TEST_IMAGE_CLEAN),
-            )
-            .unwrap();
-        builder.add_action(opened_by_id("i"))?;
-
-        let mut archive = Cursor::new(Vec::new());
-        builder.to_archive(&mut archive).unwrap();
-        archive.rewind()?;
-
-        let mut restored = Builder::from_shared_context(&context)
-            .with_archive(archive)
-            .unwrap();
+        let mut restored = restored_builder(&context, None)?;
         restored.definition.ingredients[0].set_title("edited after restore");
-        sign_and_check(&context, restored).unwrap();
+        sign_and_check(&context, restored)?;
         Ok(())
     }
 
-    // 3. Signed asset -> Reader -> into_builder -> sign again. This is the path the PR's
-    //    reader.rs hunk rewrites. Run once as is and once with that hunk reverted.
+    // A different ingredient that takes over the label of a removed one is not what the restored
+    // action referenced, so the reference must not be re-pointed at it.
+    #[test]
+    fn test_action_reference_not_repointed_to_replacement_ingredient() -> Result<()> {
+        let context = archive_context()?;
+        let mut restored = restored_builder(&context, None)?;
+        restored.definition.ingredients.clear();
+        restored.add_ingredient_from_stream(
+            json!({ "title": "replacement", "relationship": "parentOf", "label": "replacement" })
+                .to_string(),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+        )?;
+
+        let err = sign_jpeg(&mut restored)
+            .expect_err("a stale action reference should fail verification after signing");
+        let failures = match &err {
+            Error::InvalidManifest(results) => results
+                .active_manifest()
+                .map(|m| m.failure().to_vec())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        assert!(
+            failures
+                .iter()
+                .any(|s| s.code() == crate::validation_status::HASHED_URI_MISMATCH),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    // Signed asset -> Reader -> into_builder -> sign again.
     #[test]
     fn test_action_hashes_after_reader_into_builder() -> Result<()> {
         let context = archive_context()?;
 
         let mut builder = Builder::from_shared_context(&context);
         builder.add_ingredient_from_stream(
-            parent_ingredient_json(),
+            parent_ingredient_json("i"),
             "image/jpeg",
             &mut Cursor::new(TEST_IMAGE_CLEAN),
         )?;
-        builder.add_action(opened_by_id("i"))?;
+        builder.add_action(opened_by_id("i")?)?;
         let first = sign_and_check(&context, builder)?;
 
         let rebuilt = Reader::from_shared_context(&context)
@@ -14088,19 +14069,4 @@ mod tests {
         sign_and_check(&context, rebuilt)?;
         Ok(())
     }
-
-    // 4. Existing file, e.g. the Lightroom export. Drop it under sdk/tests/fixtures/ and adjust the
-    //    name. Expected to FAIL today if the reported defect is present in the file.
-    // #[test]
-    // fn test_action_hashes_in_lightroom_export() -> Result<()> {
-    //     let context = Context::new().into_shared();
-    //     let reader = Reader::from_shared_context(&context).with_stream(
-    //         "image/jpeg",
-    //         &mut Cursor::new(include_bytes!("../tests/fixtures/lightroom_export.jpg").as_slice()),
-    //     )?;
-    //     let (checked, problems) = crjson_action_ref_hash_check(&reader.to_crjson_value()?);
-    //     assert!(checked > 0);
-    //     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    //     Ok(())
-    // }
 }

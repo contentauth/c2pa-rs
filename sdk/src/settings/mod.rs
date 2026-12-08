@@ -764,10 +764,11 @@ pub struct Verify {
     /// spec version, or declares one other than that. While this setting is true, the following
     /// are reported as informational statuses instead of failures for a legacy manifest, so
     /// they do not make it invalid:
-    /// - `assertion.action.ingredientMismatch` for an action ingredient reference whose hash or
-    ///   algorithm does not match the claim's hashed URI for that ingredient assertion.
-    ///   Manifests written by earlier versions of this SDK from a restored builder archive can
-    ///   carry such stale references.
+    /// - `hashedURI.mismatch` and `hashedURI.missing` for `hashed_uri` references checked as
+    ///   described in "Validation of References": action `ingredient`/`ingredients` and
+    ///   `relatedAssertions`, and ingredient `thumbnail` and `data`. Manifests written by
+    ///   earlier versions of this SDK from a restored builder archive can carry stale action
+    ///   references.
     ///
     /// Manifests that declare the spec version the SDK validates against are always validated
     /// in full. Manifests signed by this SDK do not currently declare a spec version.

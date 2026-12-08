@@ -1366,7 +1366,7 @@ fn test_verify_action_ingredient_reference_rejects_stale_hash() {
                         }
                     });
                 assert!(
-                    log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                    log.has_status(validation_status::HASHED_URI_MISMATCH),
                     "{action}, {parameter}, invalid_first={invalid_first}: {log:?}"
                 );
             }
@@ -1406,7 +1406,7 @@ fn test_verify_action_ingredient_reference_lenient_for_legacy_spec() {
             stale,
         );
         assert!(
-            log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            log.has_status(validation_status::HASHED_URI_MISMATCH),
             "{spec_version:?}, lenient={lenient}: mismatch must still be reported: {log:?}"
         );
         assert_eq!(
@@ -1433,16 +1433,16 @@ fn test_verify_action_ingredient_reference_rejects_wrong_algorithm() {
             },
         );
         assert!(
-            log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            log.has_status(validation_status::HASHED_URI_MISMATCH),
             "{parameter}: {log:?}"
         );
     }
 }
 
-// A c2pa.deleted action may name an ingredient added in a previous manifest, which this
-// claim holds no hashed URI for.
+// A c2pa.deleted action may name an ingredient added in a previous manifest. One that cannot be
+// resolved is left to the action checks rather than reported as a hashed URI failure.
 #[test]
-fn test_verify_action_ingredient_reference_ignores_other_manifest() {
+fn test_verify_action_ingredient_reference_ignores_unresolved_other_manifest() {
     for parameter in ["ingredient", "ingredients"] {
         let log =
             verify_action_ingredient_reference("c2pa.deleted", parameter, |references, _claim| {
@@ -1454,7 +1454,7 @@ fn test_verify_action_ingredient_reference_ignores_other_manifest() {
                 );
             });
         assert!(
-            !log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            !log.has_status(validation_status::HASHED_URI_MISMATCH),
             "{parameter}: {log:?}"
         );
     }
@@ -1661,7 +1661,121 @@ fn test_verify_hashed_icons_and_resource_ref_after_databox() {
     }
 }
 
+fn with_stale_hash(reference: &HashedUri) -> HashedUri {
+    let mut hash = reference.hash();
+    hash[0] ^= 1;
+    HashedUri::new(reference.url(), reference.alg(), &hash)
+}
+
+#[test]
+fn test_verify_icons_reject_stale_hash() {
+    let mut claim = Claim::new("test", Some("test"), 2);
+    let embedded_icon = claim
+        .add_assertion(&assertions::EmbeddedData::new(
+            assertions::labels::ICON,
+            "image/png",
+            vec![1, 2, 3],
+        ))
+        .unwrap();
+    let databox_icon = claim.add_databox("image/png", vec![1, 2, 3], None).unwrap();
+    for icon in [embedded_icon, databox_icon] {
+        let mut test_claim = claim.clone();
+        let actions: Actions = serde_json::from_value(json!({
+            "actions": [{
+                "action": "c2pa.created",
+                "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicMedia",
+                "softwareAgent": {"name": "test", "icon": with_stale_hash(&icon)}
+            }]
+        }))
+        .unwrap();
+        test_claim.add_assertion(&actions).unwrap();
+        let mut validation_log =
+            StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+        Claim::verify_actions(
+            &test_claim,
+            &StoreValidationInfo::default(),
+            &mut validation_log,
+            &Settings::default(),
+        )
+        .unwrap();
+        assert!(
+            validation_log.has_status(validation_status::HASHED_URI_MISMATCH),
+            "{}: {validation_log:?}",
+            icon.url()
+        );
+    }
+}
+
+#[test]
+fn test_verify_ingredient_thumbnail_reference() {
+    let mut claim = Claim::new("test", Some("test"), 2);
+    let thumbnail = claim
+        .add_assertion(&assertions::EmbeddedData::new(
+            assertions::labels::INGREDIENT_THUMBNAIL,
+            "image/jpeg",
+            vec![1, 2, 3],
+        ))
+        .unwrap();
+    let missing = HashedUri::new(
+        to_assertion_uri(claim.label(), "com.example.missing"),
+        thumbnail.alg(),
+        &thumbnail.hash(),
+    );
+
+    // (reference, redacted, expected status)
+    for (reference, redacted, expected) in [
+        (thumbnail.clone(), false, None),
+        (
+            with_stale_hash(&thumbnail),
+            false,
+            Some(validation_status::HASHED_URI_MISMATCH),
+        ),
+        (missing, false, Some(validation_status::HASHED_URI_MISSING)),
+        (with_stale_hash(&thumbnail), true, None),
+    ] {
+        let mut test_claim = claim.clone();
+        let mut ingredient = Ingredient::new_v3(Relationship::ComponentOf);
+        ingredient.thumbnail = Some(reference.clone());
+        test_claim.add_assertion(&ingredient).unwrap();
+        let mut svi = StoreValidationInfo::default();
+        if redacted {
+            svi.redactions.push(crate::jumbf::labels::to_absolute_uri(
+                test_claim.label(),
+                &reference.url(),
+            ));
+        }
+        let mut validation_log =
+            StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+        Claim::verify_internal(
+            &test_claim,
+            &svi,
+            Err(Error::CoseSignature),
+            &mut validation_log,
+            &Context::new(),
+        )
+        .unwrap();
+        for code in [
+            validation_status::HASHED_URI_MISMATCH,
+            validation_status::HASHED_URI_MISSING,
+        ] {
+            assert_eq!(
+                validation_log.has_status(code),
+                expected == Some(code),
+                "{code}, redacted={redacted}: {validation_log:?}"
+            );
+        }
+    }
+}
+
 fn verify_related_assertions(claim: &mut Claim, related: Vec<HashedUri>) -> StatusTracker {
+    verify_related_assertions_with(claim, related, &StoreValidationInfo::default())
+}
+
+fn verify_related_assertions_with(
+    claim: &mut Claim,
+    related: Vec<HashedUri>,
+    svi: &StoreValidationInfo,
+) -> StatusTracker {
     let edited = Action::new(c2pa_action::EDITED)
         .set_parameter("relatedAssertions", related)
         .unwrap();
@@ -1672,13 +1786,53 @@ fn verify_related_assertions(claim: &mut Claim, related: Vec<HashedUri>) -> Stat
         .add_action(edited);
     claim.add_assertion(&actions).unwrap();
 
-    let svi = StoreValidationInfo::default();
     let settings = Settings::default();
     let mut validation_log =
         StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
-    Claim::verify_actions(claim, &svi, &mut validation_log, &settings).unwrap();
+    Claim::verify_actions(claim, svi, &mut validation_log, &settings).unwrap();
 
     validation_log
+}
+
+// A reference to a redacted assertion is recorded, even once the assertion has been removed.
+#[test]
+fn test_verify_related_assertions_redacted_recorded() {
+    let mut claim = Claim::new("test", Some("test"), 2);
+    let related = HashedUri::new(
+        to_assertion_uri(claim.label(), "com.example.removed"),
+        Some("sha256".to_string()),
+        b"hash",
+    );
+    let svi = StoreValidationInfo {
+        redactions: vec![related.url()],
+        ..Default::default()
+    };
+    let log = verify_related_assertions_with(&mut claim, vec![related], &svi);
+    assert!(
+        log.has_status(validation_status::ASSERTION_REDACTED),
+        "{log:?}"
+    );
+    assert!(
+        !log.has_status(validation_status::ASSERTION_ACTION_MALFORMED),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn test_verify_related_assertions_stale_hash_rejected() {
+    let mut claim = Claim::new("test", Some("test"), 2);
+    let related = claim
+        .add_assertion(&assertions::EmbeddedData::new(
+            assertions::labels::ICON,
+            "image/png",
+            vec![1, 2, 3],
+        ))
+        .unwrap();
+    let log = verify_related_assertions(&mut claim, vec![with_stale_hash(&related)]);
+    assert!(
+        log.has_status(validation_status::HASHED_URI_MISMATCH),
+        "{log:?}"
+    );
 }
 
 #[test]
@@ -2137,4 +2291,29 @@ fn test_inside_validity_not_reported_with_outside_validity() {
         StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
     verify(&mut validation_log);
     assert!(validation_log.has_status(validation_status::CLAIM_SIGNATURE_INSIDE_VALIDITY));
+}
+
+// A restored salt is reused only for an assertion that is unchanged, so it still hashes the same.
+#[test]
+fn test_salt_hint_reused_only_for_unchanged_assertion() {
+    let icon =
+        |data: Vec<u8>| assertions::EmbeddedData::new(assertions::labels::ICON, "image/png", data);
+    let mut original = Claim::new("test", Some("test"), 2);
+    original.add_assertion(&icon(vec![1, 2, 3])).unwrap();
+    let restored = &original.claim_assertion_store()[0];
+    let hints = std::collections::HashMap::from([(
+        restored.label(),
+        crate::claim::SaltHint {
+            salt: restored.salt().clone(),
+            hash: restored.hash().to_vec(),
+        },
+    )]);
+
+    for (data, reused) in [(vec![1, 2, 3], true), (vec![4, 5, 6], false)] {
+        let mut claim = Claim::new("test", Some("test"), 2).with_salt_hints(hints.clone());
+        claim.add_assertion(&icon(data)).unwrap();
+        let added = &claim.claim_assertion_store()[0];
+        assert_eq!(added.salt() == restored.salt(), reused);
+        assert_eq!(added.hash() == restored.hash(), reused);
+    }
 }

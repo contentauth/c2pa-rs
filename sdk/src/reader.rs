@@ -1133,7 +1133,13 @@ impl Reader {
                     builder.salt_hints = claim
                         .claim_assertion_store()
                         .iter()
-                        .map(|ca| (ca.label(), ca.salt().clone()))
+                        .map(|ca| {
+                            let hint = crate::claim::SaltHint {
+                                salt: ca.salt().clone(),
+                                hash: ca.hash().to_vec(),
+                            };
+                            (ca.label(), hint)
+                        })
                         .collect();
                     // Only a non-default algorithm is recorded, as the default is implied.
                     if claim.alg() != crate::claim::BUILD_HASH_ALG {
@@ -1150,20 +1156,21 @@ impl Reader {
                     );
                     builder.add_ingredient(ingredient);
                 }
-
                 for assertion in manifest.assertions.iter() {
-                    let assertion_label = assertion.label();
+                    // Archive bookkeeping, not part of the manifest being edited.
+                    if assertion
+                        .label()
+                        .starts_with(crate::assertions::labels::ARCHIVE_METADATA)
+                    {
+                        continue;
+                    }
                     // For archive roundtrip: keep created/gathered attribution and kind
                     let kind = match assertion.kind() {
                         ManifestAssertionKind::Json => Some(ManifestAssertionKind::Json),
                         _ => None,
                     };
-                    // Archive bookkeeping, not part of the manifest being edited.
-                    if assertion_label.starts_with(crate::assertions::labels::ARCHIVE_METADATA) {
-                        continue;
-                    }
                     builder.add_assertion_impl(
-                        assertion_label,
+                        assertion.label(),
                         assertion.value()?,
                         kind,
                         assertion.created(),

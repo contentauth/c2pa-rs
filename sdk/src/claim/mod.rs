@@ -23,7 +23,10 @@ pub use self::{
     claim_core::{Claim, RemoteManifest},
     claim_verify::ClaimAssetData,
 };
-pub(crate) use self::{claim_core::BUILD_HASH_ALG, claim_verify::ALLOWED_UPDATE_MANIFEST_ACTIONS};
+pub(crate) use self::{
+    claim_core::{SaltHint, BUILD_HASH_ALG},
+    claim_verify::ALLOWED_UPDATE_MANIFEST_ACTIONS,
+};
 
 #[cfg(test)]
 pub mod claim_test;

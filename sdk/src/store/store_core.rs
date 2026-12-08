@@ -265,11 +265,6 @@ impl Store {
     }
 
     // remove a claim from the store
-    pub(crate) fn remove_claim(&mut self, label: &str) -> Option<Claim> {
-        self.claims.retain(|l| l != label);
-        self.claims_map.remove(label)
-    }
-
     /// Add a new Claim to this Store. The function
     /// will return the label of the claim.
     pub fn commit_claim(&mut self, mut claim: Claim) -> Result<String> {
@@ -2086,8 +2081,7 @@ impl Store {
             }
         }
 
-        // make necessary changes to the incoming store
-        let mut i_store_mut = Store::from_jumbf_with_context(data, &mut report, context)?;
+        // make necessary changes to the incoming claims
         let mut final_redactions = HashSet::new();
         if let Some(redactions) = redactions {
             for r in redactions {
@@ -2153,11 +2147,6 @@ impl Store {
             }
         }
 
-        // remove the claims from the incoming store as to not overwrite the current claim
-        for label in to_remove_from_incoming {
-            i_store_mut.remove_claim(&label);
-        }
-
         // if there are redactions in both apply the current redaction to incoming claim
         if !to_both.is_empty() {
             for r in to_both.iter() {
@@ -2168,7 +2157,13 @@ impl Store {
             final_redactions.retain(|f| !svi.redactions.contains(f));
         }
 
-        let claims_to_add: Vec<Claim> = i_store_mut.claims().into_iter().cloned().collect();
+        // leave out the incoming claims that would overwrite the current claim's ingredients
+        let claims_to_add: Vec<Claim> = i_store
+            .claims()
+            .into_iter()
+            .filter(|c| !to_remove_from_incoming.iter().any(|l| l == c.label()))
+            .cloned()
+            .collect();
         claim.add_ingredient_data(
             claims_to_add,
             Some(final_redactions.into_iter().collect()),
