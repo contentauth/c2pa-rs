@@ -8,6 +8,7 @@ members = [
     "macros",
     "make_test_images",
     "sdk",
+    "support/getrandom-03",
 ]
 
 # members in this workspace can share this version setting
@@ -28,5 +29,7 @@ opt-level = 3
 lto = "thin"  # Link time optimization.
 
 
-# [patch.crates-io]
-# asset-io = { path = "../asset-io" }
+[patch.crates-io]
+# jsonschema's wasm dependencies still require getrandom 0.3, which rejects WASIp3.
+# Keep the full schema test suite using the supported 0.4 randomness implementation.
+getrandom_03 = { package = "getrandom", path = "support/getrandom-03" }

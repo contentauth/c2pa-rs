@@ -384,11 +384,9 @@ jobs:
 
       - name: Install wasmtime
         run: |
-          # Pinned to v47.0.3: v48.0.0 sends malformed wasi-http requests that
-          # some servers (e.g. GitHub Pages) answer with 400 Bad Request instead
-          # of reaching the real response, breaking did:web resolution tests.
-          # See https://github.com/contentauth/c2pa-rs/issues/2530.
-          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version v47.0.3
+          # Validated with the full WASIp3 suite, including did:web resolution.
+          # v47.0.3 can trap in wasi-http when running WASIp3 components.
+          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version v51.0.1
           echo "$HOME/.wasmtime/bin" >> $GITHUB_PATH
 
       - name: Install clang
@@ -409,7 +407,8 @@ jobs:
           RUST_MIN_STACK: 16777216
           FEATURES: ${{needs.get-features.outputs.rust-native-features}}
         run: |
-          cargo +stable test --target wasm32-wasip3 -p c2pa --features "$FEATURES" --no-default-features -- --no-capture
+          cargo test --target wasm32-wasip3 -p getrandom@0.3.4 --all-features
+          cargo test --target wasm32-wasip3 -p c2pa --features "$FEATURES" --no-default-features -- --no-capture
 
   clippy_check:
     name: Clippy

@@ -48,11 +48,12 @@ else
 	cargo test -p c2pa --no-default-features --features rust_native_crypto,fetch_remote_manifests,http_reqwest --target wasm32-unknown-unknown
 endif
 
-# WASI testing requires upstream llvm clang (not XCode), wasmtime with WASIp3 support, and the target wasm32-wasip3 on Rust stable 1.100.0 or later
+# WASI testing requires upstream llvm clang (not XCode), wasmtime 51.0.1 (the tested CI version), and the target wasm32-wasip3 on Rust stable 1.100.0 or later
 test-wasi:
 ifeq ($(PLATFORM),mac)
 	$(eval CC := /opt/homebrew/opt/llvm/bin/clang)
 endif
+	CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime -S cli -S http -S p3 --dir ." cargo +stable test --target wasm32-wasip3 -p getrandom@0.3.4 --all-features
 	CC=$(CC) CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime -S cli -S http -S p3 --dir ." cargo +stable test --target wasm32-wasip3 -p c2pa --no-default-features --features="rust_native_crypto, file_io, fetch_remote_manifests, add_thumbnails, http_wasi, http_wstd"
 	rm -r sdk/Users
 

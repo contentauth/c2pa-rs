@@ -26,7 +26,7 @@ WASI builds and tests use `wasm32-wasip3`, available as a Tier 2 target on stabl
 
 Prerequisites:
 - Testing Wasm for the browser (`wasm32-unknown-unknown`) requires [wasm-pack](https://github.com/rustwasm/wasm-pack).
-- Testing WASI Wasm (`wasm32-wasip3`) requires [wasmtime](https://github.com/bytecodealliance/wasmtime) with WASIp3 support. CI uses Wasmtime 47.0.3. Run `make test-wasi` to use the stable toolchain.
+- Testing WASI Wasm (`wasm32-wasip3`) requires [wasmtime](https://github.com/bytecodealliance/wasmtime) with WASIp3 support. CI uses Wasmtime 51.0.1; use this tested version locally, since 47.0.3 can trap during HTTP requests on WASIp3. Run `make test-wasi` to use the stable toolchain.
 
 ### Example Cargo configuration
 
