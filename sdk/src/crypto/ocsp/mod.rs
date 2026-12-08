@@ -290,12 +290,10 @@ impl OcspResponse {
 
 /// Checks direct issuance and CA authority, not path trust or validity times.
 pub(crate) fn certificate_issued_by(cert_der: &[u8], issuer_der: &[u8]) -> bool {
-    use contentauth_pki::x509::ParsedCertificate;
+    use contentauth_pki::sdk_compat::parse_certificate;
 
-    let (Ok(cert), Ok(issuer)) = (
-        ParsedCertificate::from_der(cert_der),
-        ParsedCertificate::from_der(issuer_der),
-    ) else {
+    let (Ok(cert), Ok(issuer)) = (parse_certificate(cert_der), parse_certificate(issuer_der))
+    else {
         return false;
     };
 
@@ -1072,6 +1070,27 @@ mod tests {
                     &leaf.to_der().unwrap(),
                     &issuer
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn issuance_authentication_preserves_legacy_trailing_certificate_bytes() {
+        let responder = IssuerResponder::new();
+        let [leaf, issuer] = responder.chain.as_slice() else {
+            panic!("test chain must contain the leaf and its issuer");
+        };
+        let mut trailing_leaf = leaf.clone();
+        trailing_leaf.extend_from_slice(&[0xde, 0xad]);
+        let mut trailing_issuer = issuer.clone();
+        trailing_issuer.extend_from_slice(&[0xde, 0xad]);
+
+        assert!(contentauth_pki::x509::ParsedCertificate::from_der(&trailing_leaf).is_err());
+        assert!(contentauth_pki::x509::ParsedCertificate::from_der(&trailing_issuer).is_err());
+
+        for leaf in [leaf, &trailing_leaf] {
+            for issuer in [issuer, &trailing_issuer] {
+                assert!(crate::crypto::ocsp::certificate_issued_by(leaf, issuer));
             }
         }
     }

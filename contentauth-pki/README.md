@@ -163,8 +163,10 @@ issuance, but establishes no profile, validity time, path trust, or role policy.
 matching serial numbers, issuer-name hashes, and issuer-key hashes (the existing
 SHA-1/SHA-256 support). Unverified `SingleResponse` claims cannot construct that
 evidence. Neither evidence type means Good is accepted, fresh, trusted, or valid
-for a host-selected role. ASN.1 codecs remain private; no new `sdk-compat` bridge
-or deprecation is needed for this extraction.
+for a host-selected role. ASN.1 codecs remain private. The SDK's delegated-issuance
+adapter uses the existing feature-gated `sdk_compat::parse_certificate` to retain
+legacy trailing-certificate-byte acceptance; normal `ParsedCertificate::from_der`
+remains strict. No additional compatibility API or deprecation is introduced.
 
 OCSP `ParseError` and `VerificationError` are non-exhaustive. Hosts must handle
 future categories without treating them as authenticated evidence or acceptance.
