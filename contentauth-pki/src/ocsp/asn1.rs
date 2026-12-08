@@ -36,6 +36,7 @@ pub(crate) use x509_ocsp::{OcspResponse as Response, OcspResponseStatus, Respond
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OcspGeneralizedTime {
     value: Vec<u8>,
+
     pub(crate) datetime: OffsetDateTime,
 }
 
@@ -43,11 +44,12 @@ impl FixedTag for OcspGeneralizedTime {
     const TAG: Tag = Tag::GeneralizedTime;
 }
 
-impl<'a> DecodeValue<'a> for OcspGeneralizedTime {
+impl<'der> DecodeValue<'der> for OcspGeneralizedTime {
     type Error = der::Error;
 
-    fn decode_value<R: Reader<'a>>(reader: &mut R, header: Header) -> der::Result<Self> {
+    fn decode_value<R: Reader<'der>>(reader: &mut R, header: Header) -> der::Result<Self> {
         let value = reader.read_slice(header.length())?;
+
         if value.len() < 15
             || value.last() != Some(&b'Z')
             || !value[..14].iter().all(u8::is_ascii_digit)
@@ -56,6 +58,7 @@ impl<'a> DecodeValue<'a> for OcspGeneralizedTime {
         }
 
         let text = std::str::from_utf8(value).map_err(|_| Self::TAG.value_error())?;
+
         if &text[12..14] == "60" {
             return Err(Self::TAG.value_error().into());
         }
@@ -65,6 +68,7 @@ impl<'a> DecodeValue<'a> for OcspGeneralizedTime {
             format_description!("[year][month][day][hour][minute][second]"),
         )
         .map_err(|_| Self::TAG.value_error())?;
+
         let fraction = &text[14..text.len() - 1];
         let nanoseconds = if fraction.is_empty() {
             0
@@ -81,6 +85,7 @@ impl<'a> DecodeValue<'a> for OcspGeneralizedTime {
             digits.parse::<u32>().map_err(|_| Self::TAG.value_error())?
                 * 10u32.pow(9 - digits.len() as u32)
         };
+
         let datetime = datetime
             .replace_nanosecond(nanoseconds)
             .map_err(|_| Self::TAG.value_error())?
@@ -108,8 +113,11 @@ impl EncodeValue for OcspGeneralizedTime {
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct BasicOcspResponse {
     pub(crate) tbs_response_data: ResponseData,
+
     pub(crate) signature_algorithm: AlgorithmIdentifierOwned,
+
     pub(crate) signature: BitString,
+
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
     pub(crate) certs: Option<Vec<Any>>,
 }
@@ -131,9 +139,13 @@ impl BasicOcspResponse {
 pub(crate) struct ResponseData {
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
     pub(crate) version: Option<Int>,
+
     pub(crate) responder_id: ResponderId,
+
     pub(crate) produced_at: OcspGeneralizedTime,
+
     pub(crate) responses: Vec<SingleResponse>,
+
     #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
     pub(crate) response_extensions: Option<Vec<Extension>>,
 }
@@ -141,10 +153,14 @@ pub(crate) struct ResponseData {
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct SingleResponse {
     pub(crate) cert_id: CertId,
+
     pub(crate) cert_status: CertStatus,
+
     pub(crate) this_update: OcspGeneralizedTime,
+
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
     pub(crate) next_update: Option<OcspGeneralizedTime>,
+
     #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
     pub(crate) single_extensions: Option<Vec<Extension>>,
 }
@@ -152,8 +168,11 @@ pub(crate) struct SingleResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct CertId {
     pub(crate) hash_algorithm: AlgorithmIdentifierOwned,
+
     pub(crate) issuer_name_hash: OctetString,
+
     pub(crate) issuer_key_hash: OctetString,
+
     pub(crate) serial_number: Int,
 }
 
@@ -161,8 +180,10 @@ pub(crate) struct CertId {
 pub(crate) enum CertStatus {
     #[asn1(context_specific = "0", tag_mode = "IMPLICIT")]
     Good(()),
+
     #[asn1(context_specific = "1", tag_mode = "IMPLICIT", constructed = "true")]
     Revoked(RevokedInfo),
+
     #[asn1(context_specific = "2", tag_mode = "IMPLICIT")]
     Unknown(()),
 }
@@ -170,6 +191,7 @@ pub(crate) enum CertStatus {
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct RevokedInfo {
     pub(crate) revocation_time: OcspGeneralizedTime,
+
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
     pub(crate) revocation_reason: Option<CrlReason>,
 }

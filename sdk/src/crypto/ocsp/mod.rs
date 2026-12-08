@@ -23,6 +23,8 @@ use crate::{
 /// RFC 5280 CRL reason code for removing a certificate from the CRL.
 const REMOVE_FROM_CRL_REASON: u8 = cms::x509_cert::ext::pkix::crl::CrlReason::RemoveFromCRL as u8;
 
+const DEFAULT_RESPONSE_VALIDITY_SECONDS: i64 = 24 * 60 * 60;
+
 /// OcspResponse - struct to contain the OCSPResponse DER and the time
 /// for the next OCSP check
 pub struct OcspResponse {
@@ -114,6 +116,7 @@ impl OcspResponse {
             Err(VerificationError::InvalidCertificate) => {
                 return Err(OcspError::InvalidCertificate);
             }
+
             Err(VerificationError::InvalidEmbeddedCertificate) => {
                 log_item!(
                     "",
@@ -124,9 +127,11 @@ impl OcspResponse {
 
                 return Ok(output);
             }
+
             Err(VerificationError::UnauthenticatedResponse) => {
                 return Ok(OcspResponse::default());
             }
+
             Err(err) => return Err(OcspError::Verification(err)),
         };
 
@@ -149,6 +154,7 @@ impl OcspResponse {
                 .this_update()
                 .map_err(|_| OcspError::InvalidCertificate)?
                 .unix_timestamp();
+
             if now < this_update {
                 continue;
             }
@@ -172,8 +178,8 @@ impl OcspResponse {
                     let next_update = if let Some(nu) = claimed_next_update {
                         nu.unix_timestamp()
                     } else {
-                        // use producedAt + 24hr when there is no nextUpdate
-                        verified.produced_at().unix_timestamp() + (24 * 60 * 60)
+                        // Use producedAt + 24hr when there is no nextUpdate.
+                        verified.produced_at().unix_timestamp() + DEFAULT_RESPONSE_VALIDITY_SECONDS
                     };
 
                     // Was signing time within the acceptable range?
@@ -1080,8 +1086,10 @@ mod tests {
         let [leaf, issuer] = responder.chain.as_slice() else {
             panic!("test chain must contain the leaf and its issuer");
         };
+
         let mut trailing_leaf = leaf.clone();
         trailing_leaf.extend_from_slice(&[0xde, 0xad]);
+
         let mut trailing_issuer = issuer.clone();
         trailing_issuer.extend_from_slice(&[0xde, 0xad]);
 
