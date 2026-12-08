@@ -149,6 +149,7 @@ pub(super) fn check_chain_order_and_ca_authorization(certs: &[Vec<u8>]) -> Resul
             X509Certificate::from_der(issuer_der).map_err(|_e| ChainError::NoAnchorAssociation)?;
 
         let data = current_cert.tbs_certificate.as_ref();
+
         let sig = current_cert.signature_value.as_ref();
         let sig_alg = cert_signing_alg(&current_cert);
 
@@ -266,14 +267,19 @@ pub(super) fn rsa_pss_algorithms<'a>(
         {
             return None;
         }
+
         if parameters.data.first() != Some(&0xa0) {
             return None;
         }
+
         let (input, hash_field) = Any::from_der(parameters.data).ok()?;
+
         if input.first() != Some(&0xa1) {
             return None;
         }
+
         let (mut input, mask_field) = Any::from_der(input).ok()?;
+
         if hash_field.header.class() != Class::ContextSpecific
             || hash_field.header.tag() != Tag(0)
             || mask_field.header.class() != Class::ContextSpecific
@@ -285,6 +291,7 @@ pub(super) fn rsa_pss_algorithms<'a>(
         }
 
         let (remaining, hash) = AlgorithmIdentifier::from_der(hash_field.data).ok()?;
+
         if !remaining.is_empty()
             || hash.parameters.as_ref().is_some_and(|parameters| {
                 parameters.header.class() != Class::Universal
@@ -295,50 +302,65 @@ pub(super) fn rsa_pss_algorithms<'a>(
         {
             return None;
         }
+
         let (remaining, mask) = AlgorithmIdentifier::from_der(mask_field.data).ok()?;
+
         if !remaining.is_empty() || mask.algorithm.to_id_string() != "1.2.840.113549.1.1.8" {
             return None;
         }
+
         let mask_parameters = mask.parameters.as_ref()?;
+
         if mask_parameters.header.class() != Class::Universal
             || mask_parameters.header.tag() != Tag(16)
             || !mask_parameters.header.is_constructed()
         {
             return None;
         }
+
         let mask_hash = mask_parameters.as_sequence().ok()?;
         let (remaining, oid) = Any::from_der(&mask_hash.content).ok()?;
+
         if oid.header.class() != Class::Universal
             || oid.header.tag() != Tag(6)
             || oid.header.is_constructed()
         {
             return None;
         }
+
         oid.as_oid().ok()?;
+
         if !remaining.is_empty() && remaining != [0x05, 0x00] {
             return None;
         }
 
         let mut last_tag = 1;
+
         while !input.is_empty() {
             if !matches!(input.first(), Some(0xa2 | 0xa3)) {
                 return None;
             }
+
             let (remaining, field) = Any::from_der(input).ok()?;
             let tag = field.header.tag().0;
+
             if field.header.class() != Class::ContextSpecific
                 || tag <= last_tag
                 || !(2..=3).contains(&tag)
             {
                 return None;
             }
+
             let value = <der::asn1::UintRef as der::Decode>::from_der(field.data).ok()?;
+
             if tag == 3 && value.as_bytes() != [1] {
                 return None;
             }
+
             last_tag = tag;
             input = remaining;
         }
+
         return Some((hash, mask));
     }
 

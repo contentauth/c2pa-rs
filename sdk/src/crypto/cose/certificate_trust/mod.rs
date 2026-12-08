@@ -46,6 +46,7 @@ pub(crate) fn check_certificate_trust(
                     .map_err(|error| CertificateTrustError::from(error.kind))?,
             ),
         };
+
         let result = match time::OffsetDateTime::from_unix_timestamp(time) {
             Ok(time) => chain::validate_chain_to_anchors(context, &anchor.trust_anchor_ders, time)
                 .map(|_| ()),
@@ -55,6 +56,7 @@ pub(crate) fn check_certificate_trust(
                 time,
             ),
         };
+
         match result {
             Ok(_) => return Ok((anchor.trust_anchor_type, anchor.trust_anchor_uri.clone())),
             Err(error) => match error.kind {
@@ -78,6 +80,7 @@ impl From<ChainError> for CertificateTrustError {
             ChainError::NoAnchorAssociation | ChainError::SignatureMismatch => {
                 Self::CertificateNotTrusted
             }
+
             ChainError::CaCertificateOutsideValidity => Self::CaCertificateOutsideValidity,
             ChainError::InvalidCertificate => Self::InvalidCertificate,
             ChainError::CryptoLibraryError(error) => Self::CryptoLibraryError(error),

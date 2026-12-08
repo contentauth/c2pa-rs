@@ -54,6 +54,7 @@ impl CertificateRole {
             Self::ClaimSigner => {
                 certificate = Some(check_claim_signing_eku(certificate_der, validation_log)?);
             }
+
             // Preserve CAWG's existing profile and configured purposes. Its
             // long-term identity-purpose policy is tracked in #3077.
             Self::CawgIdentity => {}
@@ -88,6 +89,7 @@ impl CertificateRole {
             Self::ClaimSigner => {
                 check_claim_signing_eku(certificate_der, validation_log).map(|_| ())
             }
+
             Self::CawgIdentity => Ok(()),
             Self::TimestampSigner | Self::DelegatedOcspResponder => self.check_profile(
                 certificate_der,
@@ -183,6 +185,7 @@ pub(crate) fn check_profile(
 
     let time = time::OffsetDateTime::from_unix_timestamp(seconds)
         .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+
     let translate = |values: &std::collections::HashSet<String>| {
         values
             .iter()
@@ -190,6 +193,7 @@ pub(crate) fn check_profile(
             .collect::<Result<std::collections::HashSet<_>, _>>()
             .map_err(|_| CertificateProfileError::InvalidEku)
     };
+
     let allowed = translate(ctp.allowed_ekus())?;
     let mandatory = translate(ctp.mandatory_ekus())?;
     let mut policy = ProfilePolicy::new(&allowed, &mandatory);
@@ -295,6 +299,7 @@ mod tests {
     fn legacy_configuration_strings_do_not_broaden_or_block_supported_purposes() {
         let certificate = profile_cert();
         let der = DerEncode::to_der(&certificate).unwrap();
+
         for inert in ["", "3.1.1", "1.40.1", "01.3.6.1.5.5.7.3.4"] {
             let mut policy = CertificateTrustPolicy::new();
             policy.add_valid_ekus(format!("{inert}\n1.3.6.1.5.5.7.3.4").as_bytes());
@@ -304,6 +309,7 @@ mod tests {
                 "{inert:?}"
             );
         }
+
         for purpose in [
             "1.3.6.1.5.5.7.3.1",
             "1.3.6.1.5.5.7.3.2",
@@ -1219,6 +1225,7 @@ mod tests {
             if valid {
                 let parameters = cert.signature_algorithm.parameters.as_ref().unwrap();
                 let original = DerEncode::to_der(parameters).unwrap();
+
                 for suffix in [&[0xa3, 3, 2, 1, 2][..], &[0x05, 0][..]] {
                     let mut legacy = original.clone();
                     legacy[1] += suffix.len() as u8;
@@ -1227,6 +1234,7 @@ mod tests {
                     cert.tbs_certificate.signature = cert.signature_algorithm.clone();
                     let mut der = DerEncode::to_der(&cert).unwrap();
                     der.extend_from_slice(&[0xff, 0x00]);
+
                     for role in [
                         super::CertificateRole::ClaimSigner,
                         super::CertificateRole::CawgIdentity,

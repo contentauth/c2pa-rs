@@ -85,20 +85,25 @@ impl<'a> ParsedChain<'a> {
         #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
         let (openssl_leaf, openssl_chain) = {
             let _openssl = c2pa_raw_crypto::OpenSslMutex::acquire().map_err(ChainError::from)?;
+
             // Retain the SDK's original OpenSSL parser and untrusted-stack order.
             let certificates = chain
                 .iter()
                 .map(|der| ::openssl::x509::X509::from_der(der))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(ChainError::from)?;
+
             let leaf = ::openssl::x509::X509::from_der(leaf).map_err(ChainError::from)?;
+
             (leaf, certificates)
         };
+
         let chain = if chain.first().is_some_and(|first| first == leaf) {
             &chain[1..]
         } else {
             chain
         };
+
         let parse = |der| {
             ParsedCertificate::parse(der, legacy).map_err(|error| ChainFailure {
                 kind: if legacy {
@@ -111,6 +116,7 @@ impl<'a> ParsedChain<'a> {
                     .unwrap_or("certificate could not be parsed"),
             })
         };
+
         let context = Self {
             leaf: parse(leaf)?,
             intermediate_ders: chain,
@@ -120,12 +126,14 @@ impl<'a> ParsedChain<'a> {
             #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
             openssl_chain,
         };
+
         // Legacy evaluation retains backend parsing and rejection precedence.
         if !legacy {
             for depth in 1..context.certificates().count() {
                 context.parsed_certificate(depth)?;
             }
         }
+
         Ok(context)
     }
 
@@ -144,6 +152,7 @@ impl<'a> ParsedChain<'a> {
         if depth == 0 {
             return Ok(&self.leaf);
         }
+
         self.intermediates[depth - 1]
             .get_or_init(|| {
                 ParsedCertificate::parse(&self.intermediate_ders[depth - 1], self.leaf.is_legacy())
@@ -182,6 +191,7 @@ pub fn verify_chain_signatures<'c, 'a>(
         let certificate = context.parsed_certificate(depth)?;
         let issuer = context.parsed_certificate(depth + 1)?;
         let parsed = certificate.parsed();
+
         if !verify_data_with_certificate(
             issuer.parsed(),
             cert_signing_alg_with_compat(parsed, certificate.is_legacy()),
@@ -298,10 +308,12 @@ impl From<ChainError> for ChainFailure {
             ChainError::CaCertificateOutsideValidity => {
                 "issuing CA certificate outside validity period"
             }
+
             ChainError::InvalidCertificate => "certificate or signature inputs are invalid",
             ChainError::CryptoLibraryError(_) => "certificate cryptography backend failed",
             ChainError::InternalError(_) => "certificate evaluation backend unavailable",
         };
+
         Self { kind, diagnostic }
     }
 }

@@ -549,6 +549,7 @@ impl CertificateTrustPolicy {
             let Ok(mandatory_oid) = Oid::from_str(mandatory_oid) else {
                 return false;
             };
+
             let mandatory_oid_str = mandatory_oid.to_string();
 
             if mandatory_oid == EMAIL_PROTECTION_OID {

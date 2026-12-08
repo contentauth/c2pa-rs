@@ -44,14 +44,17 @@ impl Eku {
     /// Validate a dotted-decimal purpose OID, including custom purposes.
     pub fn new(oid: &str) -> Result<Self, EkuError> {
         let mut arcs = oid.split('.');
+
         let first = arcs
             .next()
             .and_then(|arc| arc.parse::<u64>().ok())
             .ok_or(EkuError::InvalidOid)?;
+
         let second = arcs
             .next()
             .and_then(|arc| arc.parse::<u64>().ok())
             .ok_or(EkuError::InvalidOid)?;
+
         if first > 2
             || second.checked_add(first * 40).is_none()
             || (first < 2 && second > 39)
@@ -61,11 +64,13 @@ impl Eku {
         {
             return Err(EkuError::InvalidOid);
         }
+
         Self::from_config(oid)
     }
 
     pub(crate) fn from_config(oid: &str) -> Result<Self, EkuError> {
         x509_parser::oid_registry::Oid::from_str(oid).map_err(|_| EkuError::InvalidOid)?;
+
         Ok(Self(Cow::Owned(oid.to_owned())))
     }
 

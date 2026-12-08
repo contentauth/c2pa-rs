@@ -29,19 +29,23 @@ pub(crate) fn check_certificate_trust(
     // Make sure chain is in the correct order, cryptographically valid, and
     // every issuer is authorized to act as a CA.
     let chain_length = context.certificates().count();
+
     for depth in 0..chain_length - 1 {
         let certificate = context
             .parsed_certificate(depth)
             .map_err(|error| error.kind)?
             .parsed();
+
         let issuer = context
             .parsed_certificate(depth + 1)
             .map_err(|error| error.kind)?
             .parsed();
+
         // The SDK bridge retains its existing signature/CA-only linkage rule.
         if !context.leaf.is_legacy() && certificate.issuer() != issuer.subject() {
             return Err(ChainError::NoAnchorAssociation);
         }
+
         if !verify_data_with_certificate(
             issuer,
             cert_signing_alg_with_compat(certificate, context.leaf.is_legacy()),
@@ -50,6 +54,7 @@ pub(crate) fn check_certificate_trust(
         )? {
             return Err(ChainError::NoAnchorAssociation);
         }
+
         check_ca_authorization(&issuer.tbs_certificate, depth as u32)?;
     }
 
