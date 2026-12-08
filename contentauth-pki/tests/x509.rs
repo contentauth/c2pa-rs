@@ -15,7 +15,9 @@ use std::collections::HashSet;
 
 use ::time::OffsetDateTime;
 use contentauth_pki::x509::{
-    chain::{validate_chain_to_anchors, verify_chain_signatures, ChainError, ParsedChain},
+    chain::{
+        validate_chain_to_anchors, verify_chain_signatures, AnchorList, ChainError, ParsedChain,
+    },
     eku::Eku,
     profile::{CertificateProfileError, ProfilePolicy},
     ParsedCertificate,
@@ -114,6 +116,7 @@ fn signature_profile_and_anchor_association_are_independent() {
     let policy = policy(&empty, &empty);
     let time = signing_time(&chain[0]);
     let anchors = vec![chain.last().unwrap().clone()];
+    let anchors = AnchorList::from_der(&anchors);
 
     let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
     assert!(verify_chain_signatures(&context).is_ok());
@@ -136,7 +139,7 @@ fn signature_profile_and_anchor_association_are_independent() {
 
     let association = validate_chain_to_anchors(&context, &anchors, time).unwrap();
 
-    assert_eq!(association.anchors(), anchors);
+    assert!(std::ptr::eq(association.anchors(), &anchors));
 
     // The same valid signatures establish no association with an unrelated set.
     let other = ::pem::parse(include_bytes!("fixtures/certs/ca_authorization_root.pub"))
@@ -144,7 +147,7 @@ fn signature_profile_and_anchor_association_are_independent() {
         .into_contents();
 
     assert_eq!(
-        validate_chain_to_anchors(&context, &[other], time)
+        validate_chain_to_anchors(&context, &AnchorList::from_der(&[other]), time)
             .unwrap_err()
             .kind,
         ChainError::NoAnchorAssociation,
@@ -185,6 +188,115 @@ fn signature_profile_and_anchor_association_are_independent() {
     );
 
     assert!(validate_chain_to_anchors(&context, &anchors, time).is_err());
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_chain_and_anchor_list_support_concurrent_evaluation() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<ParsedCertificate<'_>>();
+    assert_send_sync::<ParsedChain<'_>>();
+    assert_send_sync::<AnchorList<'_>>();
+    assert_send_sync::<contentauth_pki::x509::chain::SignatureVerifiedChain<'_, '_>>();
+    assert_send_sync::<contentauth_pki::x509::chain::AnchorAssociation<'_, '_, '_, '_>>();
+    assert_send_sync::<contentauth_pki::x509::profile::ProfileValidCertificate<'_, '_>>();
+    assert_send_sync::<contentauth_pki::timestamp::verification::ParsedTimestamp>();
+    assert_send_sync::<contentauth_pki::timestamp::verification::SignatureVerifiedTimestamp<'_>>();
+    assert_send_sync::<contentauth_pki::timestamp::verification::VerifiedTimestamp<'_>>();
+
+    let chain = certificates();
+    let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
+    let anchor_ders = vec![chain.last().unwrap().clone()];
+    let anchors = AnchorList::from_der(&anchor_ders);
+    let time = signing_time(&chain[0]);
+    let original_ders = anchor_ders.as_slice();
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let context = &context;
+            let anchors = &anchors;
+
+            scope.spawn(move || {
+                for _ in 0..8 {
+                    let signatures = verify_chain_signatures(context).unwrap();
+                    let association = validate_chain_to_anchors(context, anchors, time).unwrap();
+
+                    assert!(std::ptr::eq(signatures.context(), association.context()));
+                    assert!(std::ptr::eq(association.anchors(), anchors));
+                    assert!(std::ptr::eq(anchors.certificate_ders(), original_ders));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn anchor_lists_preserve_empty_malformed_and_ordered_input_behavior() {
+    let chain = certificates();
+    let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
+    let time = signing_time(&chain[0]);
+    let valid_ders = vec![chain.last().unwrap().clone()];
+    let valid = AnchorList::from_der(&valid_ders);
+
+    assert_eq!(
+        validate_chain_to_anchors(&context, &AnchorList::from_der(&[]), time)
+            .unwrap_err()
+            .kind,
+        ChainError::NoAnchorAssociation
+    );
+
+    for ders in [
+        vec![vec![0]],
+        vec![vec![0], valid_ders[0].clone()],
+        vec![valid_ders[0].clone(), vec![0]],
+    ] {
+        let anchors = AnchorList::from_der(&ders);
+        let result = validate_chain_to_anchors(&context, &anchors, time);
+
+        #[cfg(feature = "rust_native_crypto")]
+        if ders.len() == 1 {
+            assert_eq!(result.unwrap_err().kind, ChainError::NoAnchorAssociation);
+        } else {
+            assert!(result.is_ok());
+        }
+
+        #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
+        assert!(matches!(
+            result.unwrap_err().kind,
+            ChainError::CryptoLibraryError(_)
+        ));
+
+        // A failed parse/evaluation must leave the shared lock usable, and
+        // must not contaminate the separately reusable valid anchor list.
+        assert!(verify_chain_signatures(&context).is_ok());
+        assert!(validate_chain_to_anchors(&context, &valid, time).is_ok());
+    }
+}
+
+#[test]
+fn constructor_failures_release_backend_resources_before_later_checks() {
+    let chain = certificates();
+
+    for (leaf, intermediates) in [
+        (&[0][..], chain.clone()),
+        (chain[0].as_slice(), vec![vec![0]]),
+    ] {
+        let error = ParsedChain::from_der(leaf, &intermediates).unwrap_err();
+
+        #[cfg(feature = "rust_native_crypto")]
+        assert_eq!(error.kind, ChainError::InvalidCertificate);
+
+        #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
+        assert!(matches!(error.kind, ChainError::CryptoLibraryError(_)));
+
+        let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
+        let anchor_ders = vec![chain.last().unwrap().clone()];
+        let anchors = AnchorList::from_der(&anchor_ders);
+
+        assert!(verify_chain_signatures(&context).is_ok());
+        assert!(validate_chain_to_anchors(&context, &anchors, signing_time(&chain[0])).is_ok());
+    }
 }
 
 #[test]
@@ -408,6 +520,7 @@ fn validity_is_inclusive_at_second_resolution_and_results_bind_inputs() {
     let chain = certificates();
     let context = ParsedChain::from_der(&chain[0], &chain[1..]).unwrap();
     let anchors = vec![chain.last().unwrap().clone()];
+    let anchors = AnchorList::from_der(&anchors);
     let selected = HashSet::from([Eku::EMAIL_PROTECTION]);
     let empty = HashSet::new();
     let policy = ProfilePolicy::new(&selected, &empty);
@@ -529,6 +642,7 @@ fn path_linkage_is_distinct_from_cryptographic_signature_verification() {
     let supplied = vec![chain[0].clone(), DerEncode::to_der(&issuer).unwrap()];
     let context = ParsedChain::from_der(&supplied[0], &supplied).unwrap();
     let anchors = vec![chain[1].clone()];
+    let anchors = AnchorList::from_der(&anchors);
     assert!(verify_chain_signatures(&context).is_ok());
     let error = validate_chain_to_anchors(&context, &anchors, signing_time(&chain[0])).unwrap_err();
     assert_eq!(error.kind, ChainError::NoAnchorAssociation);
@@ -598,6 +712,7 @@ fn legacy_native_chain_rejections_keep_parsing_and_time_precedence() {
 
     let context = contentauth_pki::sdk_compat::parse_chain(&supplied[0], &supplied).unwrap();
     let anchors = vec![chain.last().unwrap().clone()];
+    let anchors = AnchorList::from_der(&anchors);
     assert_eq!(
         validate_chain_to_anchors(&context, &anchors, signing_time(&supplied[0]))
             .unwrap_err()

@@ -83,7 +83,7 @@ pub fn parse_chain<'a>(
 /// hosts use the public chain API with an explicit OffsetDateTime.
 pub fn check_chain_at_legacy_time(
     context: &crate::x509::chain::ParsedChain<'_>,
-    anchors: &[Vec<u8>],
+    anchors: &crate::x509::chain::AnchorList<'_>,
     seconds: i64,
 ) -> Result<(), crate::x509::chain::ChainFailure> {
     crate::x509::chain::check_anchor_association(context, anchors, seconds)

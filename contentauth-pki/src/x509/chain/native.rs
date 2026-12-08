@@ -18,11 +18,11 @@ use crate::x509::{
     certificate::{
         cert_signing_alg_with_compat, check_ca_authorization, verify_data_with_certificate,
     },
-    chain::{ChainError, ParsedChain},
+    chain::{AnchorList, ChainError, ParsedChain},
 };
 
 pub(crate) fn check_certificate_trust(
-    anchor_ders: &[Vec<u8>],
+    anchors: &AnchorList<'_>,
     context: &ParsedChain<'_>,
     validation_time: i64,
 ) -> Result<(), ChainError> {
@@ -91,16 +91,13 @@ pub(crate) fn check_certificate_trust(
     }
 
     // Build anchors and check against trust anchors.
-    let anchors: Vec<X509Certificate> = anchor_ders
-        .iter()
-        .filter_map(|anchor_der| {
-            let (_, cert) = X509Certificate::from_der(anchor_der)
-                .map_err(|_e| ChainError::NoAnchorAssociation)
-                .ok()?;
-
-            Some(cert)
-        })
-        .collect();
+    let anchor_certificates = anchors.certificates.get_or_init(|| {
+        anchors
+            .ders
+            .iter()
+            .filter_map(|der| X509Certificate::from_der(der).ok().map(|(_, cert)| cert))
+            .collect()
+    });
 
     // Work back from last cert in chain against the trust anchors.
     for depth in (0..chain_length).rev() {
@@ -110,7 +107,7 @@ pub(crate) fn check_certificate_trust(
             .parsed();
 
         // Check against trust anchors.
-        for anchor_cert in &anchors {
+        for anchor_cert in anchor_certificates {
             if chain_cert.issuer() == anchor_cert.subject() {
                 let data = chain_cert.tbs_certificate.as_ref();
                 let sig = chain_cert.signature_value.as_ref();

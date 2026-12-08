@@ -13,7 +13,7 @@
 
 //! SDK trust selection and association; deterministic mechanics live in contentauth-pki.
 
-use contentauth_pki::x509::chain::{self, ChainError};
+use contentauth_pki::x509::chain::{self, AnchorList, ChainError};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::cose::{CertificateTrustError, CertificateTrustPolicy, TrustAnchorType};
@@ -47,14 +47,13 @@ pub(crate) fn check_certificate_trust(
             ),
         };
 
+        let anchor_list = AnchorList::from_der(&anchor.trust_anchor_ders);
+
         let result = match time::OffsetDateTime::from_unix_timestamp(time) {
-            Ok(time) => chain::validate_chain_to_anchors(context, &anchor.trust_anchor_ders, time)
-                .map(|_| ()),
-            Err(_) => contentauth_pki::sdk_compat::check_chain_at_legacy_time(
-                context,
-                &anchor.trust_anchor_ders,
-                time,
-            ),
+            Ok(time) => chain::validate_chain_to_anchors(context, &anchor_list, time).map(|_| ()),
+            Err(_) => {
+                contentauth_pki::sdk_compat::check_chain_at_legacy_time(context, &anchor_list, time)
+            }
         };
 
         match result {

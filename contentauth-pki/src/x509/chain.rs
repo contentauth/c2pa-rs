@@ -13,7 +13,7 @@
 
 //! Chain cryptography and association with explicitly supplied anchors.
 
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -52,14 +52,16 @@ impl<'c, 'a> SignatureVerifiedChain<'c, 'a> {
 /// Constructors accept either a leaf-first sequence or intermediates only:
 /// an initial byte-identical leaf is not duplicated. No path, profile, signature,
 /// or trust guarantee is established. Parser representations remain private.
+///
+/// The context is `Send + Sync` and retains only Rust/DER state. OpenSSL checks
+/// the encodings at construction, then reparses for path evaluation so native
+/// objects are created, used, and destroyed under one raw-crypto lock.
 pub struct ParsedChain<'a> {
     leaf: ParsedCertificate<'a>,
     intermediate_ders: &'a [Vec<u8>],
-    intermediates: Vec<OnceCell<Result<ParsedCertificate<'a>, ChainFailure>>>,
+    intermediates: Vec<OnceLock<Result<ParsedCertificate<'a>, ChainFailure>>>,
     #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
-    openssl_leaf: ::openssl::x509::X509,
-    #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
-    openssl_chain: Vec<::openssl::x509::X509>,
+    supplied_chain: &'a [Vec<u8>],
 }
 
 impl std::fmt::Debug for ParsedChain<'_> {
@@ -83,20 +85,10 @@ impl<'a> ParsedChain<'a> {
         legacy: bool,
     ) -> Result<Self, ChainFailure> {
         #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
-        let (openssl_leaf, openssl_chain) = {
-            let _openssl = c2pa_raw_crypto::OpenSslMutex::acquire().map_err(ChainError::from)?;
+        openssl::check_chain_encoding(leaf, chain).map_err(ChainFailure::from)?;
 
-            // Retain the SDK's original OpenSSL parser and untrusted-stack order.
-            let certificates = chain
-                .iter()
-                .map(|der| ::openssl::x509::X509::from_der(der))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(ChainError::from)?;
-
-            let leaf = ::openssl::x509::X509::from_der(leaf).map_err(ChainError::from)?;
-
-            (leaf, certificates)
-        };
+        #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
+        let supplied_chain = chain;
 
         let chain = if chain.first().is_some_and(|first| first == leaf) {
             &chain[1..]
@@ -120,11 +112,9 @@ impl<'a> ParsedChain<'a> {
         let context = Self {
             leaf: parse(leaf)?,
             intermediate_ders: chain,
-            intermediates: chain.iter().map(|_| OnceCell::new()).collect(),
+            intermediates: chain.iter().map(|_| OnceLock::new()).collect(),
             #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
-            openssl_leaf,
-            #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
-            openssl_chain,
+            supplied_chain,
         };
 
         // Legacy evaluation retains backend parsing and rejection precedence.
@@ -172,6 +162,46 @@ impl<'a> ParsedChain<'a> {
     }
 }
 
+/// An ordered, reusable list of host-selected anchor encodings.
+///
+/// Construction borrows the DER without parsing or selecting trust policy.
+/// Rust-native evaluation lazily caches parseable anchors, skipping malformed
+/// entries as before. OpenSSL parses anchors during each guarded evaluation;
+/// it retains its existing rejection of malformed entries. Empty lists establish
+/// no association. Ordering and duplicate entries are preserved.
+///
+/// This type is `Send + Sync`. It contains no OpenSSL objects or lock guards.
+pub struct AnchorList<'a> {
+    ders: &'a [Vec<u8>],
+    #[cfg(feature = "rust_native_crypto")]
+    certificates: OnceLock<Vec<x509_parser::certificate::X509Certificate<'a>>>,
+}
+
+impl<'a> AnchorList<'a> {
+    /// Borrow an explicit list; parsing failures are evaluated in backend order.
+    pub fn from_der(ders: &'a [Vec<u8>]) -> Self {
+        Self {
+            ders,
+            #[cfg(feature = "rust_native_crypto")]
+            certificates: OnceLock::new(),
+        }
+    }
+
+    /// All configured encodings in supplied order, not a list of matched anchors.
+    pub fn certificate_ders(&self) -> &'a [Vec<u8>] {
+        self.ders
+    }
+}
+
+impl std::fmt::Debug for AnchorList<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AnchorList")
+            .field("certificate_count", &self.ders.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Check every certificate signature against the next certificate's public key.
 ///
 /// At least two certificates are required to establish any signature relation.
@@ -213,13 +243,13 @@ pub fn verify_chain_signatures<'c, 'a>(
 /// implied. The host must decide whether this anchor set is trusted for the
 /// application role; this result is not an application acceptance verdict.
 #[derive(Debug)]
-pub struct AnchorAssociation<'c, 'a, 'anchors> {
+pub struct AnchorAssociation<'c, 'a, 'anchors, 'der> {
     context: &'c ParsedChain<'a>,
-    anchors: &'anchors [Vec<u8>],
+    anchors: &'anchors AnchorList<'der>,
     validation_time: OffsetDateTime,
 }
 
-impl<'c, 'a> AnchorAssociation<'c, 'a, '_> {
+impl<'c, 'a, 'anchors, 'der> AnchorAssociation<'c, 'a, 'anchors, 'der> {
     /// Original leaf certificate encoding.
     pub fn certificate_der(&self) -> &[u8] {
         self.context.leaf.certificate_der()
@@ -230,8 +260,11 @@ impl<'c, 'a> AnchorAssociation<'c, 'a, '_> {
         self.context
     }
 
-    /// The specific anchor set supplied for this path evaluation.
-    pub fn anchors(&self) -> &[Vec<u8>] {
+    /// The configured list supplied for evaluation, not the matched anchors.
+    ///
+    /// This does not identify a matched path or anchor. The selected backend
+    /// does not report that information through this API.
+    pub fn anchors(&self) -> &'anchors AnchorList<'der> {
         self.anchors
     }
 
@@ -243,17 +276,17 @@ impl<'c, 'a> AnchorAssociation<'c, 'a, '_> {
 
 /// Evaluate chain mechanics against one explicitly selected anchor set.
 ///
-/// The host supplies a parsed sequence, DER anchors, and evaluation time. The
+/// The host supplies a parsed sequence, an anchor list, and evaluation time. The
 /// selected backend preserves its existing path-building and partial-chain
 /// behavior. No default anchors, clock, EKU configuration, or I/O is used.
 /// Validity is inclusive at Unix-second resolution. Association refers to the
 /// evaluated inputs and anchor set, not a particular matched path or anchor:
 /// both backends do not yet expose that information.
-pub fn validate_chain_to_anchors<'c, 'a, 'anchors>(
+pub fn validate_chain_to_anchors<'c, 'a, 'anchors, 'der>(
     context: &'c ParsedChain<'a>,
-    anchors: &'anchors [Vec<u8>],
+    anchors: &'anchors AnchorList<'der>,
     validation_time: OffsetDateTime,
-) -> Result<AnchorAssociation<'c, 'a, 'anchors>, ChainFailure> {
+) -> Result<AnchorAssociation<'c, 'a, 'anchors, 'der>, ChainFailure> {
     check_anchor_association(context, anchors, validation_time.unix_timestamp())?;
     Ok(AnchorAssociation {
         context,
@@ -264,7 +297,7 @@ pub fn validate_chain_to_anchors<'c, 'a, 'anchors>(
 
 pub(crate) fn check_anchor_association(
     context: &ParsedChain<'_>,
-    anchors: &[Vec<u8>],
+    anchors: &AnchorList<'_>,
     validation_time: i64,
 ) -> Result<(), ChainFailure> {
     #[cfg(feature = "rust_native_crypto")]
@@ -350,7 +383,12 @@ pub enum ChainError {
 #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
 impl From<::openssl::error::ErrorStack> for ChainError {
     fn from(error: ::openssl::error::ErrorStack) -> Self {
-        Self::CryptoLibraryError(error.to_string())
+        // Error formatting calls OpenSSL. Guard standalone conversions too;
+        // already-guarded backend operations format errors before returning.
+        match c2pa_raw_crypto::OpenSslMutex::acquire() {
+            Ok(_openssl) => Self::CryptoLibraryError(error.to_string()),
+            Err(error) => error.into(),
+        }
     }
 }
 

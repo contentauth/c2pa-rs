@@ -215,10 +215,32 @@ mechanics to replace with a chain result.
 and its supplied intermediates once. A byte-identical leaf at the beginning of
 the sequence is not duplicated. Profile checks borrow `context.leaf()`;
 `verify_chain_signatures(&context)` and
-`validate_chain_to_anchors(&context, anchors, validation_time)` borrow the same
+`validate_chain_to_anchors(&context, &anchors, validation_time)` borrow the same
 context, with no second independent leaf-DER argument. Their opaque results
 retain that association and expose only facts, not parser metadata. The checks
 are independent; neither requires a proof from another check.
+
+`x509::chain::AnchorList::from_der(anchor_ders)` borrows an ordered anchor list
+without copying DER or applying trust policy. A host may retain one list across
+many chain evaluations. Rust-native evaluation lazily caches parseable anchors;
+malformed entries are skipped at the original evaluation stage. OpenSSL retains
+its rejection of malformed entries and parses anchors during each evaluation.
+Construction is infallible so it cannot move an anchor failure ahead of existing
+certificate, signature, or time failures. Empty lists establish no association;
+entry order, duplicates, and legacy trailing-DER acceptance are preserved.
+
+Parsed certificates, chains, anchor lists, and the borrowed evaluation results
+are `Send + Sync`. Lazy Rust caches use `OnceLock`, so a shared chain or anchor
+list can be evaluated concurrently without reparsing its Rust representation.
+No public holder retains OpenSSL objects or a lock guard. Each direct OpenSSL
+operation acquires the existing `c2pa_raw_crypto::OpenSslMutex`; construction,
+use, error formatting, and destruction all occur before release, including
+failure paths. Chain construction checks OpenSSL encodings in the original
+order, then discards those native objects; path evaluation deliberately reparses
+inside its own guarded scope. This trades repeated OpenSSL parsing for complete
+lock coverage without a fallible, potentially poisoned lock acquisition in
+`Drop`. Raw-crypto signature validators acquire that same non-reentrant lock
+themselves, so they are called only outside these guarded scopes.
 
 `x509::chain::verify_chain_signatures` is explicitly cryptographic: it checks
 signatures only, not issuer names or CA authorization.
@@ -230,9 +252,19 @@ membership and passthrough remain separate host decisions, not chain proofs.
 No trust anchors or clock are selected inside the crate, including OpenSSL's
 evaluation time: the host always supplies it explicitly. Chain failures wrap the
 unchanged non-exhaustive `ChainError` in `ChainFailure`, with an explicit
-diagnostic. An association identifies the supplied context and anchor set, not
-a particular matched path or anchor: both backends do not yet expose that
-information.
+diagnostic. `AnchorAssociation::anchors()` identifies the supplied `AnchorList`,
+not matched anchors or a reconstructed path. Matched-path metadata remains
+unavailable through this backend-neutral API; configured candidates must not be
+presented as matched anchors.
+
+The SDK is the current in-repository host for these X.509 mechanics. This is not
+intended to be a general-purpose PKI crate. Future extraction may introduce
+other C2PA/CAWG-specific callers that reuse an `AnchorList`, parse each chain
+once, and compose profile/purpose and anchor-association checks at a host-selected
+time. The full trust check remains the responsibility of this crate together
+with its callers, including signature/message binding, revocation requirements,
+role-specific trust, and application acceptance. This unpublished crate does not
+provide a universal full-trust pipeline or claim another production consumer.
 
 The SDK retains `CertificateRole` and selects the settled #3040 policy: claim
 signers explicitly reject timeStamping/OCSPSigning through
@@ -250,8 +282,8 @@ claimSigning; an explicitly selected empty-list emailProtection fallback is
 preserved. Mixed-specialty/anyExtendedKeyUsage restrictions, CA constraints,
 algorithm checks, and existing failure precedence are retained. Existing
 OpenSSL/Rust-native path-building differences are not silently harmonized:
-OpenSSL uses strict/partial-chain path building and retains its own certificate
-representation; Rust-native reuses parsed certificates, checks issuer/subject
+OpenSSL uses strict/partial-chain path building and operation-local native
+representations; Rust-native reuses parsed certificates, checks issuer/subject
 linkage in the supplied linear path, and searches its existing anchor
 relationships. The provisional SDK chain bridge retains the SDK's original
 native signature/CA-only linkage rule and legacy parsing. The SDK also retains

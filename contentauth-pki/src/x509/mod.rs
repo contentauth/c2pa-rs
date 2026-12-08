@@ -38,9 +38,11 @@
 //!
 //!     let context = chain::ParsedChain::from_der(certificate, ordered_chain)?;
 //!
+//!     let anchors = chain::AnchorList::from_der(tsa_anchors);
+//!
 //!     let profile_valid = policy.check_certificate(context.leaf(), validation_time)?;
 //!
-//!     let associated = chain::validate_chain_to_anchors(&context, tsa_anchors, validation_time)?;
+//!     let associated = chain::validate_chain_to_anchors(&context, &anchors, validation_time)?;
 //!
 //!     // The host must still establish timestamp cryptography/message binding,
 //!     // revocation and its own trust/acceptance policy.

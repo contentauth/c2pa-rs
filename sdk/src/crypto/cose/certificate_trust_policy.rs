@@ -679,7 +679,11 @@ pub enum CertificateTrustError {
 ))]
 impl From<openssl::error::ErrorStack> for CertificateTrustError {
     fn from(err: openssl::error::ErrorStack) -> Self {
-        Self::CryptoLibraryError(err.to_string())
+        // Formatting an OpenSSL error also calls into the native library.
+        match c2pa_raw_crypto::OpenSslMutex::acquire() {
+            Ok(_openssl) => Self::CryptoLibraryError(err.to_string()),
+            Err(error) => error.into(),
+        }
     }
 }
 
