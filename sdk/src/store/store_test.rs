@@ -3020,6 +3020,101 @@ fn test_ingredient_labels_versioned_on_conflict() {
         has(&format!("{shared_label}::2_1")),
         "second conflict should relabel to version 2, got: {keys:?}"
     );
+
+    // The first manifest keeps the original label; later conflicting copies don't replace it.
+    let variant = |label: &str| -> Vec<String> {
+        claim.claim_ingredient_store()[label]
+            .databoxes()
+            .iter()
+            .map(|(_, db)| String::from_utf8_lossy(&db.data).into_owned())
+            .collect()
+    };
+    assert_eq!(variant(shared_label), ["variant-a"]);
+    assert_eq!(variant(&format!("{shared_label}::1_1")), ["variant-b"]);
+    assert_eq!(variant(&format!("{shared_label}::2_1")), ["variant-c"]);
+}
+
+// Two ingredients whose manifests share a label but differ in content are both kept, and each
+// ingredient's activeManifest and thumbnail reference its own copy.
+#[test]
+fn test_conflicting_ingredient_manifests_keep_own_references() -> Result<()> {
+    let context = Context::new().into_shared();
+    let signer = test_signer(SigningAlg::Ps256);
+    let shared_label = "urn:c2pa:22222222-3333-4444-8555-666666666666";
+
+    let signed_asset = |variant: &str| -> Result<Vec<u8>> {
+        let mut store = Store::from_context(&context);
+        let mut claim =
+            Claim::new_with_user_guid("ingredient label conflict test", shared_label, 2)?;
+        claim.add_claim_generator_info(ClaimGeneratorInfo::new("conflict_test"));
+        claim.add_databox("text/plain", variant.as_bytes().to_vec(), None)?;
+        claim.add_assertion(&crate::assertions::Thumbnail::new(
+            labels::JPEG_CLAIM_THUMBNAIL,
+            variant.as_bytes().to_vec(),
+        ))?;
+        let actions = Actions::new()
+            .add_action(Action::new("c2pa.created").set_source_type(DigitalSourceType::Empty));
+        claim.add_assertion(&actions)?;
+        store.commit_claim(claim)?;
+
+        let (format, mut input, mut output) = create_test_streams("earth_apollo17.jpg");
+        store.save_to_stream(format, &mut input, &mut output, signer.as_ref(), &context)?;
+        Ok(output.into_inner())
+    };
+
+    let mut builder = crate::Builder::from_shared_context(&context);
+    for (variant, relationship) in [("variant-a", "parentOf"), ("variant-b", "componentOf")] {
+        builder.add_ingredient_from_stream(
+            serde_json::json!({ "title": variant, "relationship": relationship, "label": variant })
+                .to_string(),
+            "image/jpeg",
+            &mut Cursor::new(signed_asset(variant)?),
+        )?;
+    }
+    builder.add_action(
+        Action::new("c2pa.opened").set_parameter("ingredientIds", vec!["variant-a"])?,
+    )?;
+    builder.add_action(
+        Action::new("c2pa.placed").set_parameter("ingredientIds", vec!["variant-b"])?,
+    )?;
+    let (format, mut input, mut output) = create_test_streams("earth_apollo17.jpg");
+    builder.sign(signer.as_ref(), format, &mut input, &mut output)?;
+
+    output.rewind()?;
+    let reader = crate::Reader::from_shared_context(&context).with_stream(format, &mut output)?;
+    assert_ne!(
+        reader.validation_state(),
+        crate::ValidationState::Invalid,
+        "{:?}",
+        reader.validation_results()
+    );
+
+    let ingredients = reader
+        .active_manifest()
+        .expect("active manifest")
+        .ingredients();
+    let manifests: Vec<&str> = ingredients
+        .iter()
+        .filter_map(|i| i.active_manifest())
+        .collect();
+    assert_eq!(
+        manifests,
+        [shared_label.to_string(), format!("{shared_label}::1_1")]
+    );
+
+    for (ingredient, variant) in ingredients.iter().zip(["variant-a", "variant-b"]) {
+        let manifest = ingredient.active_manifest().expect("ingredient manifest");
+        let thumbnail = ingredient.thumbnail_ref().expect("ingredient thumbnail");
+        assert!(
+            thumbnail.identifier.contains(&format!("{manifest}/")),
+            "{} should reference {manifest}",
+            thumbnail.identifier
+        );
+        let mut bytes = Cursor::new(Vec::new());
+        reader.resource_to_stream(&thumbnail.identifier, &mut bytes)?;
+        assert_eq!(bytes.into_inner(), variant.as_bytes());
+    }
+    Ok(())
 }
 
 #[test]
