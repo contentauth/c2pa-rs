@@ -50,7 +50,7 @@ use coset::{
 use thiserror::Error;
 use x509_parser::{der_parser::oid, oid_registry::Oid, x509::AlgorithmIdentifier};
 
-use crate::x509::ParsedCertificate;
+use crate::x509::certificate::ParsedCertificate;
 
 /// An explicit host choice of certificate-header interpretation.
 ///
@@ -69,7 +69,7 @@ pub enum CertificateHeaderPolicy {
 
 /// Payload selection for signature verification.
 #[derive(Clone, Copy, Debug)]
-pub enum Payload<'a> {
+pub enum Payload<'payload> {
     /// Verify the payload carried by Sign1; a missing payload is an error.
     Embedded,
 
@@ -77,7 +77,7 @@ pub enum Payload<'a> {
     ///
     /// This preserves the SDK's detached-payload behavior, including signatures
     /// whose encoded payload is not null.
-    Detached(&'a [u8]),
+    Detached(&'payload [u8]),
 }
 
 /// A parsing or cryptographic failure, without application reporting or policy.
@@ -171,12 +171,13 @@ impl ParsedSign1 {
     /// Original protected bytes are used, not a re-encoded header. This does not
     /// authenticate unprotected headers, validate certificate issuance or chain
     /// order, or establish profile validity, trust, or timestamp/OCSP acceptance.
-    pub fn verify_signature<'a>(
-        &'a self,
-        payload: Payload<'a>,
+    /// The leaf uses strict [`ParsedCertificate::from_der`] parsing.
+    pub fn verify_signature<'verified>(
+        &'verified self,
+        payload: Payload<'verified>,
         external_aad: &[u8],
         policy: CertificateHeaderPolicy,
-    ) -> Result<SignatureVerifiedPayload<'a>, VerificationError> {
+    ) -> Result<SignatureVerifiedPayload<'verified>, VerificationError> {
         let payload = match payload {
             Payload::Embedded => self
                 .embedded_payload()
@@ -184,7 +185,7 @@ impl ParsedSign1 {
             Payload::Detached(payload) => payload,
         };
 
-        verify_signature(&self.sign1, payload, external_aad, policy)
+        verify_signature(&self.sign1, payload, external_aad, policy, false)
     }
 }
 
@@ -193,15 +194,15 @@ impl ParsedSign1 {
 /// The certificate is not thereby profile-valid, issued by its claimed issuer,
 /// or trusted. Unprotected metadata remains exclusively on the parsed side of
 /// the boundary, accessible to the SDK through its compatibility adapter.
-pub struct SignatureVerifiedPayload<'a> {
-    payload: &'a [u8],
+pub struct SignatureVerifiedPayload<'verified> {
+    payload: &'verified [u8],
     algorithm: SigningAlg,
-    signer_certificate: ParsedCertificate<'a>,
+    signer_certificate: ParsedCertificate<'verified>,
 }
 
-impl<'a> SignatureVerifiedPayload<'a> {
+impl<'verified> SignatureVerifiedPayload<'verified> {
     /// Exact payload bytes used in the successful signature check.
-    pub fn payload(&self) -> &'a [u8] {
+    pub fn payload(&self) -> &'verified [u8] {
         self.payload
     }
 
@@ -211,7 +212,7 @@ impl<'a> SignatureVerifiedPayload<'a> {
     }
 
     /// Certificate whose public key verified the signature, not a trust verdict.
-    pub fn signer_certificate(&self) -> &ParsedCertificate<'a> {
+    pub fn signer_certificate(&self) -> &ParsedCertificate<'verified> {
         &self.signer_certificate
     }
 }
@@ -309,26 +310,19 @@ pub(crate) fn check_signature_encoding(
     Ok(())
 }
 
-pub(crate) fn verify_signature<'a>(
-    sign1: &'a CoseSign1,
-    payload: &'a [u8],
+pub(crate) fn verify_signature<'verified>(
+    sign1: &'verified CoseSign1,
+    payload: &'verified [u8],
     external_aad: &[u8],
     policy: CertificateHeaderPolicy,
-) -> Result<SignatureVerifiedPayload<'a>, VerificationError> {
+    legacy_certificate: bool,
+) -> Result<SignatureVerifiedPayload<'verified>, VerificationError> {
     let algorithm = signing_algorithm(sign1)?;
     check_signature_encoding(sign1, algorithm)?;
 
     let certificates = certificate_chain(sign1, policy)?;
-    let certificate = ParsedCertificate::from_der(certificates[0])
+    let certificate = ParsedCertificate::parse(certificates[0], legacy_certificate)
         .map_err(|_| VerificationError::InvalidCertificate)?;
-    let public_key = certificate.parsed().public_key();
-
-    if !spki_matches_signing_alg(algorithm, &public_key.algorithm) {
-        return Err(VerificationError::IncompatibleCertificateKey);
-    }
-
-    let validator = validator_for_signing_alg(algorithm)
-        .ok_or(VerificationError::UnsupportedSigningAlgorithm)?;
     let tbs = coset::sig_structure_data(
         coset::SignatureContext::CoseSign1,
         sign1.protected.clone(),
@@ -337,7 +331,7 @@ pub(crate) fn verify_signature<'a>(
         payload,
     );
 
-    validator.validate(&sign1.signature, &tbs, public_key.raw)?;
+    certificate.verify_cose_signature(algorithm, &sign1.signature, &tbs)?;
 
     Ok(SignatureVerifiedPayload {
         payload,
@@ -346,18 +340,40 @@ pub(crate) fn verify_signature<'a>(
     })
 }
 
-const EC_PUBLICKEY_OID: Oid<'static> = oid!(1.2.840 .10045 .2 .1);
-const RSA_OID: Oid<'static> = oid!(1.2.840 .113549 .1 .1 .1);
-const RSASSA_PSS_OID: Oid<'static> = oid!(1.2.840 .113549 .1 .1 .10);
-const ED25519_OID: Oid<'static> = oid!(1.3.101 .112);
-const PRIME256V1_OID: Oid<'static> = oid!(1.2.840 .10045 .3 .1 .7);
-const SECP384R1_OID: Oid<'static> = oid!(1.3.132 .0 .34);
-const SECP521R1_OID: Oid<'static> = oid!(1.3.132 .0 .35);
+impl ParsedCertificate<'_> {
+    fn verify_cose_signature(
+        &self,
+        algorithm: SigningAlg,
+        signature: &[u8],
+        signature_input: &[u8],
+    ) -> Result<(), VerificationError> {
+        let public_key = self.parsed().public_key();
+
+        if !spki_matches_signing_alg(algorithm, &public_key.algorithm) {
+            return Err(VerificationError::IncompatibleCertificateKey);
+        }
+
+        let validator = validator_for_signing_alg(algorithm)
+            .ok_or(VerificationError::UnsupportedSigningAlgorithm)?;
+
+        validator.validate(signature, signature_input, public_key.raw)?;
+
+        Ok(())
+    }
+}
+
+const COSE_EC_PUBLIC_KEY_OID: Oid<'static> = oid!(1.2.840 .10045 .2 .1);
+const COSE_RSA_KEY_OID: Oid<'static> = oid!(1.2.840 .113549 .1 .1 .1);
+const COSE_RSA_PSS_KEY_OID: Oid<'static> = oid!(1.2.840 .113549 .1 .1 .10);
+const COSE_ED25519_KEY_OID: Oid<'static> = oid!(1.3.101 .112);
+const COSE_P256_CURVE_OID: Oid<'static> = oid!(1.2.840 .10045 .3 .1 .7);
+const COSE_P384_CURVE_OID: Oid<'static> = oid!(1.3.132 .0 .34);
+const COSE_P521_CURVE_OID: Oid<'static> = oid!(1.3.132 .0 .35);
 
 fn spki_matches_signing_alg(alg: SigningAlg, spki: &AlgorithmIdentifier) -> bool {
     let key_alg = &spki.algorithm;
     let ec_named_curve_is = |curve: &Oid| {
-        *key_alg == EC_PUBLICKEY_OID
+        *key_alg == COSE_EC_PUBLIC_KEY_OID
             && spki
                 .parameters
                 .as_ref()
@@ -366,14 +382,14 @@ fn spki_matches_signing_alg(alg: SigningAlg, spki: &AlgorithmIdentifier) -> bool
     };
 
     match alg {
-        SigningAlg::Es256 => ec_named_curve_is(&PRIME256V1_OID),
-        SigningAlg::Es384 => ec_named_curve_is(&SECP384R1_OID),
-        SigningAlg::Es512 => ec_named_curve_is(&SECP521R1_OID),
+        SigningAlg::Es256 => ec_named_curve_is(&COSE_P256_CURVE_OID),
+        SigningAlg::Es384 => ec_named_curve_is(&COSE_P384_CURVE_OID),
+        SigningAlg::Es512 => ec_named_curve_is(&COSE_P521_CURVE_OID),
         SigningAlg::Ps256 | SigningAlg::Ps384 | SigningAlg::Ps512 => {
-            *key_alg == RSA_OID || *key_alg == RSASSA_PSS_OID
+            *key_alg == COSE_RSA_KEY_OID || *key_alg == COSE_RSA_PSS_KEY_OID
         }
 
-        SigningAlg::Ed25519 => *key_alg == ED25519_OID,
+        SigningAlg::Ed25519 => *key_alg == COSE_ED25519_KEY_OID,
         _ => false,
     }
 }
@@ -422,6 +438,47 @@ mod tests {
         sign1.signature = signer_from_private_key(key, alg)?.sign(&sign1.tbs_data(b"aad"))?;
 
         Ok(sign1)
+    }
+
+    #[test]
+    fn strict_and_sdk_certificate_parsing_remain_distinct() -> TestResult {
+        let mut sign1 = signed(SigningAlg::Es256, Algorithm::ES256, ES256, ES256_KEY)?;
+        let mut certificate_der = certificate(ES256)?;
+        certificate_der.extend_from_slice(b"trailing certificate bytes");
+        sign1.unprotected.rest = vec![(Label::Int(33), Value::Bytes(certificate_der.clone()))];
+
+        let encoded = sign1.clone().to_tagged_vec()?;
+        let parsed = ParsedSign1::from_tagged_slice(&encoded)?;
+
+        assert!(matches!(
+            parsed.verify_signature(Payload::Embedded, b"aad", POLICY),
+            Err(VerificationError::InvalidCertificate)
+        ));
+
+        let verified = verify_signature(&sign1, b"payload", b"aad", POLICY, true)?;
+
+        assert_eq!(verified.payload(), b"payload");
+        assert_eq!(
+            verified.signer_certificate().certificate_der(),
+            certificate_der
+        );
+
+        #[cfg(feature = "sdk-compat")]
+        {
+            let verified =
+                crate::sdk_compat::cose::verify_signature(&sign1, b"payload", b"aad", POLICY)?;
+
+            assert_eq!(verified.payload(), b"payload");
+        }
+
+        assert!(matches!(
+            verify_signature(&sign1, b"tampered", b"aad", POLICY, true),
+            Err(VerificationError::RawSignatureValidationError(
+                RawSignatureValidationError::SignatureMismatch
+            ))
+        ));
+
+        Ok(())
     }
 
     #[test]

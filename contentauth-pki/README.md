@@ -488,6 +488,13 @@ algorithm, certificate, encoding, and raw-verifier failures remain distinct.
 parsed certificate whose key verified it. This is **not** certificate issuance,
 chain/profile validity, trust, revocation, or application acceptance.
 
+The independent verifier uses strict certificate DER parsing. The provisional
+SDK bridge explicitly preserves legacy certificate parsing, including tolerated
+trailing certificate bytes; it does not switch SDK acceptance to the strict
+host API. Certificate-key checks run on the parsed certificate, and raw
+validators retain their existing locking boundaries. No native OpenSSL object
+or guard is retained by COSE verification.
+
 Unprotected headers are not authenticated, even after payload verification.
 Timestamps and OCSP claims still require their own checks. The SDK retains role/
 EKU selection, trust/profile/time policy, CAWG acceptance, timestamp and OCSP

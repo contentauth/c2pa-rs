@@ -137,12 +137,15 @@ pub mod cose {
     }
 
     /// Verify the SDK's supplied payload, overriding any encoded payload.
-    pub fn verify_signature<'a>(
-        sign1: &'a CoseSign1,
-        payload: &'a [u8],
+    ///
+    /// Retains the SDK's legacy certificate parsing, including trailing bytes.
+    /// The independent COSE API uses strict certificate parsing instead.
+    pub fn verify_signature<'verified>(
+        sign1: &'verified CoseSign1,
+        payload: &'verified [u8],
         external_aad: &[u8],
         policy: CertificateHeaderPolicy,
-    ) -> Result<SignatureVerifiedPayload<'a>, VerificationError> {
-        crate::cose::verify_signature(sign1, payload, external_aad, policy)
+    ) -> Result<SignatureVerifiedPayload<'verified>, VerificationError> {
+        crate::cose::verify_signature(sign1, payload, external_aad, policy, true)
     }
 }
