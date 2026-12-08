@@ -13,64 +13,70 @@
 
 //! SDK trust selection and association; deterministic mechanics live in contentauth-pki.
 
-use contentauth_pki::x509::chain::{self, AnchorList, ChainError};
+use contentauth_pki::x509::chain::{AnchorList, ChainError};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::cose::{CertificateTrustError, CertificateTrustPolicy, TrustAnchorType};
 
-pub(crate) fn check_certificate_trust(
-    ctp: &CertificateTrustPolicy,
-    anchor_type: Option<TrustAnchorType>,
-    chain_der: &[Vec<u8>],
-    cert_der: &[u8],
-    signing_time_epoch: Option<i64>,
-) -> Result<(TrustAnchorType, String), CertificateTrustError> {
-    let anchors = ctp.anchor_sets_for_certificate(anchor_type, cert_der)?;
+impl CertificateTrustPolicy {
+    pub(super) fn check_chain_trust(
+        &self,
+        anchor_type: Option<TrustAnchorType>,
+        chain_der: &[Vec<u8>],
+        cert_der: &[u8],
+        signing_time_epoch: Option<i64>,
+    ) -> Result<(TrustAnchorType, String), CertificateTrustError> {
+        let anchors = self.anchor_sets_for_certificate(anchor_type, cert_der)?;
 
-    let time = match signing_time_epoch {
-        Some(time) => time,
-        None => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| CertificateTrustError::InternalError("system time invalid".into()))?
-            .as_secs() as i64,
-    };
-
-    let mut ca_outside_validity = false;
-    let mut context = None;
-
-    for anchor in anchors {
-        let context = match &context {
-            Some(context) => context,
-            None => context.insert(
-                contentauth_pki::sdk_compat::parse_chain(cert_der, chain_der)
-                    .map_err(|error| CertificateTrustError::from(error.kind))?,
-            ),
+        let time = match signing_time_epoch {
+            Some(time) => time,
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| CertificateTrustError::InternalError("system time invalid".into()))?
+                .as_secs() as i64,
         };
 
-        let anchor_list = AnchorList::from_der(&anchor.trust_anchor_ders);
+        let mut ca_outside_validity = false;
+        let mut context = None;
 
-        let result = match time::OffsetDateTime::from_unix_timestamp(time) {
-            Ok(time) => chain::validate_chain_to_anchors(context, &anchor_list, time).map(|_| ()),
-            Err(_) => {
-                contentauth_pki::sdk_compat::check_chain_at_legacy_time(context, &anchor_list, time)
+        for anchor in anchors {
+            let context = match &context {
+                Some(context) => context,
+                None => context.insert(
+                    contentauth_pki::sdk_compat::parse_chain(cert_der, chain_der)
+                        .map_err(|error| CertificateTrustError::from(error.kind))?,
+                ),
+            };
+
+            let anchor_list = AnchorList::from_der(&anchor.trust_anchor_ders);
+
+            let result = match time::OffsetDateTime::from_unix_timestamp(time) {
+                Ok(time) => context
+                    .validate_chain_to_anchors(&anchor_list, time)
+                    .map(|_| ()),
+                Err(_) => contentauth_pki::sdk_compat::check_chain_at_legacy_time(
+                    context,
+                    &anchor_list,
+                    time,
+                ),
+            };
+
+            match result {
+                Ok(_) => return Ok((anchor.trust_anchor_type, anchor.trust_anchor_uri.clone())),
+                Err(error) => match error.kind {
+                    ChainError::NoAnchorAssociation => {}
+                    ChainError::CaCertificateOutsideValidity => ca_outside_validity = true,
+                    error => return Err(error.into()),
+                },
             }
-        };
-
-        match result {
-            Ok(_) => return Ok((anchor.trust_anchor_type, anchor.trust_anchor_uri.clone())),
-            Err(error) => match error.kind {
-                ChainError::NoAnchorAssociation => {}
-                ChainError::CaCertificateOutsideValidity => ca_outside_validity = true,
-                error => return Err(error.into()),
-            },
         }
-    }
 
-    if ca_outside_validity {
-        return Err(CertificateTrustError::CaCertificateOutsideValidity);
-    }
+        if ca_outside_validity {
+            return Err(CertificateTrustError::CaCertificateOutsideValidity);
+        }
 
-    Err(CertificateTrustError::CertificateNotTrusted)
+        Err(CertificateTrustError::CertificateNotTrusted)
+    }
 }
 
 impl From<ChainError> for CertificateTrustError {
@@ -154,19 +160,13 @@ mod tests {
             }
 
             assert_eq!(
-                check_certificate_trust(
-                    &policy,
-                    None,
-                    &[],
-                    &DerEncode::to_der(&cert).unwrap(),
-                    None
-                ),
+                policy.check_chain_trust(None, &[], &DerEncode::to_der(&cert).unwrap(), None),
                 Err(CertificateTrustError::InvalidEku)
             );
         }
 
         assert_eq!(
-            check_certificate_trust(&policy, None, &[], &[0], None),
+            policy.check_chain_trust(None, &[], &[0], None),
             Err(CertificateTrustError::InvalidCertificate)
         );
     }

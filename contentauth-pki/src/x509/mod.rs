@@ -42,7 +42,7 @@
 //!
 //!     let profile_valid = policy.check_certificate(context.leaf(), validation_time)?;
 //!
-//!     let associated = chain::validate_chain_to_anchors(&context, &anchors, validation_time)?;
+//!     let associated = context.validate_chain_to_anchors(&anchors, validation_time)?;
 //!
 //!     // The host must still establish timestamp cryptography/message binding,
 //!     // revocation and its own trust/acceptance policy.

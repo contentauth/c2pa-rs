@@ -15,9 +15,7 @@ use std::collections::HashSet;
 
 use ::time::OffsetDateTime;
 use contentauth_pki::x509::{
-    chain::{
-        validate_chain_to_anchors, verify_chain_signatures, AnchorList, ChainError, ParsedChain,
-    },
+    chain::{AnchorList, ChainError, ParsedChain},
     eku::Eku,
     profile::{CertificateProfileError, ProfilePolicy},
     ParsedCertificate,
@@ -104,7 +102,7 @@ fn certificate_signatures_cover_existing_key_families() {
 
         let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
 
-        assert!(verify_chain_signatures(&context).is_ok());
+        assert!(context.verify_chain_signatures().is_ok());
     }
 }
 
@@ -119,7 +117,7 @@ fn signature_profile_and_anchor_association_are_independent() {
     let anchors = AnchorList::from_der(&anchors);
 
     let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
-    assert!(verify_chain_signatures(&context).is_ok());
+    assert!(context.verify_chain_signatures().is_ok());
 
     let profile_valid = {
         let local_ekus = HashSet::new();
@@ -137,7 +135,7 @@ fn signature_profile_and_anchor_association_are_independent() {
 
     assert_eq!(profile_valid.certificate_der(), chain[0]);
 
-    let association = validate_chain_to_anchors(&context, &anchors, time).unwrap();
+    let association = context.validate_chain_to_anchors(&anchors, time).unwrap();
 
     assert!(std::ptr::eq(association.anchors(), &anchors));
 
@@ -147,7 +145,8 @@ fn signature_profile_and_anchor_association_are_independent() {
         .into_contents();
 
     assert_eq!(
-        validate_chain_to_anchors(&context, &AnchorList::from_der(&[other]), time)
+        context
+            .validate_chain_to_anchors(&AnchorList::from_der(&[other]), time)
             .unwrap_err()
             .kind,
         ChainError::NoAnchorAssociation,
@@ -174,7 +173,7 @@ fn signature_profile_and_anchor_association_are_independent() {
         CertificateProfileError::CertificateNotValidAtTime,
     );
 
-    assert!(verify_chain_signatures(&context).is_ok());
+    assert!(context.verify_chain_signatures().is_ok());
 
     *chain[0].last_mut().unwrap() ^= 1;
     let context = ParsedChain::from_der(&chain[0], &chain).unwrap();
@@ -183,11 +182,11 @@ fn signature_profile_and_anchor_association_are_independent() {
     assert!(policy.check_certificate(&certificate, time).is_ok());
 
     assert_eq!(
-        verify_chain_signatures(&context).unwrap_err().kind,
+        context.verify_chain_signatures().unwrap_err().kind,
         ChainError::SignatureMismatch,
     );
 
-    assert!(validate_chain_to_anchors(&context, &anchors, time).is_err());
+    assert!(context.validate_chain_to_anchors(&anchors, time).is_err());
 }
 
 #[test]
@@ -219,8 +218,8 @@ fn shared_chain_and_anchor_list_support_concurrent_evaluation() {
 
             scope.spawn(move || {
                 for _ in 0..8 {
-                    let signatures = verify_chain_signatures(context).unwrap();
-                    let association = validate_chain_to_anchors(context, anchors, time).unwrap();
+                    let signatures = context.verify_chain_signatures().unwrap();
+                    let association = context.validate_chain_to_anchors(anchors, time).unwrap();
 
                     assert!(std::ptr::eq(signatures.context(), association.context()));
                     assert!(std::ptr::eq(association.anchors(), anchors));
@@ -240,7 +239,8 @@ fn anchor_lists_preserve_empty_malformed_and_ordered_input_behavior() {
     let valid = AnchorList::from_der(&valid_ders);
 
     assert_eq!(
-        validate_chain_to_anchors(&context, &AnchorList::from_der(&[]), time)
+        context
+            .validate_chain_to_anchors(&AnchorList::from_der(&[]), time)
             .unwrap_err()
             .kind,
         ChainError::NoAnchorAssociation
@@ -252,7 +252,7 @@ fn anchor_lists_preserve_empty_malformed_and_ordered_input_behavior() {
         vec![valid_ders[0].clone(), vec![0]],
     ] {
         let anchors = AnchorList::from_der(&ders);
-        let result = validate_chain_to_anchors(&context, &anchors, time);
+        let result = context.validate_chain_to_anchors(&anchors, time);
 
         #[cfg(feature = "rust_native_crypto")]
         if ders.len() == 1 {
@@ -269,8 +269,8 @@ fn anchor_lists_preserve_empty_malformed_and_ordered_input_behavior() {
 
         // A failed parse/evaluation must leave the shared lock usable, and
         // must not contaminate the separately reusable valid anchor list.
-        assert!(verify_chain_signatures(&context).is_ok());
-        assert!(validate_chain_to_anchors(&context, &valid, time).is_ok());
+        assert!(context.verify_chain_signatures().is_ok());
+        assert!(context.validate_chain_to_anchors(&valid, time).is_ok());
     }
 }
 
@@ -294,8 +294,10 @@ fn constructor_failures_release_backend_resources_before_later_checks() {
         let anchor_ders = vec![chain.last().unwrap().clone()];
         let anchors = AnchorList::from_der(&anchor_ders);
 
-        assert!(verify_chain_signatures(&context).is_ok());
-        assert!(validate_chain_to_anchors(&context, &anchors, signing_time(&chain[0])).is_ok());
+        assert!(context.verify_chain_signatures().is_ok());
+        assert!(context
+            .validate_chain_to_anchors(&anchors, signing_time(&chain[0]))
+            .is_ok());
     }
 }
 
@@ -463,7 +465,7 @@ fn sdk_compat_retains_trailing_der_and_original_signed_bytes() {
     assert_eq!(valid.certificate_der(), der);
 
     let context = contentauth_pki::sdk_compat::parse_chain(&der, &chain[1..]).unwrap();
-    assert!(verify_chain_signatures(&context).is_ok());
+    assert!(context.verify_chain_signatures().is_ok());
 }
 
 #[test]
@@ -562,8 +564,8 @@ fn validity_is_inclusive_at_second_resolution_and_results_bind_inputs() {
     }
 
     let time = signing_time(&chain[0]);
-    let signatures = verify_chain_signatures(&context).unwrap();
-    let association = validate_chain_to_anchors(&context, &anchors, time).unwrap();
+    let signatures = context.verify_chain_signatures().unwrap();
+    let association = context.validate_chain_to_anchors(&anchors, time).unwrap();
     assert!(std::ptr::eq(signatures.context(), &context));
     assert!(std::ptr::eq(association.context(), &context));
     assert_eq!(association.validation_time(), time);
@@ -643,14 +645,18 @@ fn path_linkage_is_distinct_from_cryptographic_signature_verification() {
     let context = ParsedChain::from_der(&supplied[0], &supplied).unwrap();
     let anchors = vec![chain[1].clone()];
     let anchors = AnchorList::from_der(&anchors);
-    assert!(verify_chain_signatures(&context).is_ok());
-    let error = validate_chain_to_anchors(&context, &anchors, signing_time(&chain[0])).unwrap_err();
+    assert!(context.verify_chain_signatures().is_ok());
+    let error = context
+        .validate_chain_to_anchors(&anchors, signing_time(&chain[0]))
+        .unwrap_err();
     assert_eq!(error.kind, ChainError::NoAnchorAssociation);
     assert!(!error.diagnostic.is_empty());
     #[cfg(feature = "sdk-compat")]
     {
         let context = contentauth_pki::sdk_compat::parse_chain(&supplied[0], &supplied).unwrap();
-        assert!(validate_chain_to_anchors(&context, &anchors, signing_time(&chain[0])).is_ok());
+        assert!(context
+            .validate_chain_to_anchors(&anchors, signing_time(&chain[0]))
+            .is_ok());
     }
 }
 
@@ -714,7 +720,8 @@ fn legacy_native_chain_rejections_keep_parsing_and_time_precedence() {
     let anchors = vec![chain.last().unwrap().clone()];
     let anchors = AnchorList::from_der(&anchors);
     assert_eq!(
-        validate_chain_to_anchors(&context, &anchors, signing_time(&supplied[0]))
+        context
+            .validate_chain_to_anchors(&anchors, signing_time(&supplied[0]))
             .unwrap_err()
             .kind,
         ChainError::InvalidCertificate

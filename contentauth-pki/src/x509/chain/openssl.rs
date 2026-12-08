@@ -48,80 +48,79 @@ fn parse_chain(
     Ok((X509::from_der(leaf)?, certificates))
 }
 
-pub(crate) fn check_certificate_trust(
-    anchors: &AnchorList<'_>,
-    context: &ParsedChain<'_>,
-    validation_time: i64,
-) -> Result<(), ChainError> {
-    let openssl = OpenSslMutex::acquire()?;
+impl ParsedChain<'_> {
+    pub(super) fn check_backend_anchor_association(
+        &self,
+        anchors: &AnchorList<'_>,
+        validation_time: i64,
+    ) -> Result<(), ChainError> {
+        let openssl = OpenSslMutex::acquire()?;
 
-    // This scope cannot call raw-crypto signature validators: they acquire
-    // the same non-reentrant lock. No native object or error outlives the guard.
-    let result = (|| -> Result<_, ErrorStack> {
-        let mut ca_outside_validity = false;
+        // This scope cannot call raw-crypto signature validators: they acquire
+        // the same non-reentrant lock. No native object or error outlives the guard.
+        let result = (|| -> Result<_, ErrorStack> {
+            let mut ca_outside_validity = false;
 
-        let (cert, certificates) = parse_chain(
-            &openssl,
-            context.leaf.certificate_der(),
-            context.supplied_chain,
-        )?;
+            let (cert, certificates) =
+                parse_chain(&openssl, self.leaf.certificate_der(), self.supplied_chain)?;
 
-        let mut cert_chain = Stack::new()?;
+            let mut cert_chain = Stack::new()?;
 
-        for certificate in certificates {
-            cert_chain.push(certificate)?;
-        }
-
-        let mut builder = openssl::x509::store::X509StoreBuilder::new()?;
-        builder.set_flags(X509VerifyFlags::X509_STRICT)?;
-
-        let mut verify_param = openssl::x509::verify::X509VerifyParam::new()?;
-        verify_param.set_flags(X509VerifyFlags::X509_STRICT)?;
-
-        // Allow intermediates to be on the anchor list.
-        verify_param.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
-        verify_param.set_time(validation_time);
-        builder.set_param(&verify_param)?;
-
-        // Add trust anchors.
-        for der in anchors.certificate_ders() {
-            let root_cert = X509::from_der(der)?;
-            builder.add_cert(root_cert)?;
-        }
-
-        let store = builder.build();
-
-        // Try trust anchors.
-        let mut store_ctx = X509StoreContext::new()?;
-
-        let verified = store_ctx.init(&store, cert.as_ref(), &cert_chain, |f| {
-            let verified = f.verify_cert()?;
-            let error = f.error().as_raw();
-
-            if !verified
-                && f.error_depth() > 0
-                && (error == CERT_NOT_YET_VALID || error == CERT_HAS_EXPIRED)
-            {
-                ca_outside_validity = true;
+            for certificate in certificates {
+                cert_chain.push(certificate)?;
             }
 
-            Ok(verified)
-        })?;
+            let mut builder = openssl::x509::store::X509StoreBuilder::new()?;
+            builder.set_flags(X509VerifyFlags::X509_STRICT)?;
 
-        Ok((verified, ca_outside_validity))
-    })();
+            let mut verify_param = openssl::x509::verify::X509VerifyParam::new()?;
+            verify_param.set_flags(X509VerifyFlags::X509_STRICT)?;
 
-    // ErrorStack formatting also calls OpenSSL; do it before releasing the lock.
-    let (verified, ca_outside_validity) =
-        result.map_err(|error| ChainError::CryptoLibraryError(error.to_string()))?;
+            // Allow intermediates to be on the anchor list.
+            verify_param.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
+            verify_param.set_time(validation_time);
+            builder.set_param(&verify_param)?;
 
-    if verified {
-        return Ok(());
+            // Add trust anchors.
+            for der in anchors.certificate_ders() {
+                let root_cert = X509::from_der(der)?;
+                builder.add_cert(root_cert)?;
+            }
+
+            let store = builder.build();
+
+            // Try trust anchors.
+            let mut store_ctx = X509StoreContext::new()?;
+
+            let verified = store_ctx.init(&store, cert.as_ref(), &cert_chain, |f| {
+                let verified = f.verify_cert()?;
+                let error = f.error().as_raw();
+
+                if !verified
+                    && f.error_depth() > 0
+                    && (error == CERT_NOT_YET_VALID || error == CERT_HAS_EXPIRED)
+                {
+                    ca_outside_validity = true;
+                }
+
+                Ok(verified)
+            })?;
+
+            Ok((verified, ca_outside_validity))
+        })();
+
+        // ErrorStack formatting also calls OpenSSL; do it before releasing the lock.
+        let (verified, ca_outside_validity) =
+            result.map_err(|error| ChainError::CryptoLibraryError(error.to_string()))?;
+
+        if verified {
+            return Ok(());
+        }
+
+        if ca_outside_validity {
+            return Err(ChainError::CaCertificateOutsideValidity);
+        }
+
+        Err(ChainError::NoAnchorAssociation)
     }
-
-    if ca_outside_validity {
-        return Err(ChainError::CaCertificateOutsideValidity);
-    }
-
-    Err(ChainError::NoAnchorAssociation)
 }

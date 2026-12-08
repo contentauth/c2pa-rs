@@ -70,9 +70,8 @@ impl CertificateRole {
             }
         }
 
-        check_profile(
+        policy.check_profile(
             certificate_der,
-            &policy,
             validation_log,
             timestamp,
             true,
@@ -142,7 +141,7 @@ pub fn check_end_entity_certificate_profile(
     validation_log: &mut StatusTracker,
     timestamp: Option<&TstInfo>,
 ) -> Result<(), CertificateProfileError> {
-    check_profile(certificate_der, ctp, validation_log, timestamp, true, None)
+    ctp.check_profile(certificate_der, validation_log, timestamp, true, None)
 }
 
 /// Check the certificate profile with SDK-selected policy, time, and reporting.
@@ -161,67 +160,69 @@ pub fn check_certificate_profile(
     validation_log: &mut StatusTracker,
     timestamp: Option<&TstInfo>,
 ) -> Result<(), CertificateProfileError> {
-    check_profile(certificate_der, ctp, validation_log, timestamp, false, None)
+    ctp.check_profile(certificate_der, validation_log, timestamp, false, None)
 }
 
-pub(crate) fn check_profile(
-    certificate_der: &[u8],
-    ctp: &CertificateTrustPolicy,
-    validation_log: &mut StatusTracker,
-    timestamp: Option<&TstInfo>,
-    end_entity: bool,
-    certificate: Option<&ParsedCertificate<'_>>,
-) -> Result<(), CertificateProfileError> {
-    let seconds = if let Some(timestamp) = timestamp {
-        let time: time::OffsetDateTime = timestamp.gen_time.clone().into();
+impl CertificateTrustPolicy {
+    pub(crate) fn check_profile(
+        &self,
+        certificate_der: &[u8],
+        validation_log: &mut StatusTracker,
+        timestamp: Option<&TstInfo>,
+        end_entity: bool,
+        certificate: Option<&ParsedCertificate<'_>>,
+    ) -> Result<(), CertificateProfileError> {
+        let seconds = if let Some(timestamp) = timestamp {
+            let time: time::OffsetDateTime = timestamp.gen_time.clone().into();
 
-        time.unix_timestamp()
-    } else {
-        SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
-            .map_err(|_| CertificateProfileError::InternalError("system time invalid".into()))?
-            .as_secs() as i64
-    };
+            time.unix_timestamp()
+        } else {
+            SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .map_err(|_| CertificateProfileError::InternalError("system time invalid".into()))?
+                .as_secs() as i64
+        };
 
-    let time = time::OffsetDateTime::from_unix_timestamp(seconds)
-        .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+        let time = time::OffsetDateTime::from_unix_timestamp(seconds)
+            .map_err(|_| CertificateProfileError::InvalidCertificate)?;
 
-    let translate = |values: &std::collections::HashSet<String>| {
-        values
-            .iter()
-            .map(|oid| contentauth_pki::sdk_compat::configured_eku(oid))
-            .collect::<Result<std::collections::HashSet<_>, _>>()
-            .map_err(|_| CertificateProfileError::InvalidEku)
-    };
+        let translate = |values: &std::collections::HashSet<String>| {
+            values
+                .iter()
+                .map(|oid| contentauth_pki::sdk_compat::configured_eku(oid))
+                .collect::<Result<std::collections::HashSet<_>, _>>()
+                .map_err(|_| CertificateProfileError::InvalidEku)
+        };
 
-    let allowed = translate(ctp.allowed_ekus())?;
-    let mandatory = translate(ctp.mandatory_ekus())?;
-    let mut policy = ProfilePolicy::new(&allowed, &mandatory);
-    policy.allow_email_protection_when_empty = true;
-    policy.allow_specialty_purposes = true;
-    policy.end_entity = end_entity;
+        let allowed = translate(self.allowed_ekus())?;
+        let mandatory = translate(self.mandatory_ekus())?;
+        let mut policy = ProfilePolicy::new(&allowed, &mandatory);
+        policy.allow_email_protection_when_empty = true;
+        policy.allow_specialty_purposes = true;
+        policy.end_entity = end_entity;
 
-    let result = match certificate {
-        Some(certificate) => policy.check_certificate(certificate, time).map(|_| ()),
-        None => contentauth_pki::sdk_compat::parse_certificate(certificate_der)
-            .and_then(|certificate| policy.check_certificate(&certificate, time).map(|_| ())),
-    };
+        let result = match certificate {
+            Some(certificate) => policy.check_certificate(certificate, time).map(|_| ()),
+            None => contentauth_pki::sdk_compat::parse_certificate(certificate_der)
+                .and_then(|certificate| policy.check_certificate(&certificate, time).map(|_| ())),
+        };
 
-    result.map(|_| ()).map_err(|error| {
-        if let Some(description) = error.diagnostic {
-            let status = if error.kind == CertificateProfileError::CertificateNotValidAtTime {
-                SIGNING_CREDENTIAL_EXPIRED
-            } else {
-                SIGNING_CREDENTIAL_INVALID
-            };
+        result.map(|_| ()).map_err(|error| {
+            if let Some(description) = error.diagnostic {
+                let status = if error.kind == CertificateProfileError::CertificateNotValidAtTime {
+                    SIGNING_CREDENTIAL_EXPIRED
+                } else {
+                    SIGNING_CREDENTIAL_INVALID
+                };
 
-            log_item!("", description, "check_certificate_profile")
-                .validation_status(status)
-                .failure_no_throw(validation_log, &error.kind);
-        }
+                log_item!("", description, "check_certificate_profile")
+                    .validation_status(status)
+                    .failure_no_throw(validation_log, &error.kind);
+            }
 
-        error.kind
-    })
+            error.kind
+        })
+    }
 }
 
 #[cfg(test)]
@@ -243,7 +244,7 @@ mod tests {
     };
     use x509_parser::{extensions::ParsedExtension, pem::Pem, prelude::FromDer};
 
-    use super::{check_profile, OCSP_SIGNING_EKU, TIMESTAMP_SIGNING_EKU};
+    use super::{OCSP_SIGNING_EKU, TIMESTAMP_SIGNING_EKU};
     use crate::{
         crypto::cose::CertificateTrustPolicy,
         status_tracker::StatusTracker,
@@ -274,7 +275,7 @@ mod tests {
                 crate::crypto::cose::certificate_profile::CertificateRole::ClaimSigner
                     .check_profile(&der, &policy, &mut log, None)
             } else {
-                check_profile(&der, &policy, &mut log, None, true, None)
+                policy.check_profile(&der, &mut log, None, true, None)
             };
 
             assert_eq!(
@@ -305,7 +306,9 @@ mod tests {
             policy.add_valid_ekus(format!("{inert}\n1.3.6.1.5.5.7.3.4").as_bytes());
             let mut log = StatusTracker::default();
             assert!(
-                check_profile(&der, &policy, &mut log, None, true, None).is_ok(),
+                policy
+                    .check_profile(&der, &mut log, None, true, None)
+                    .is_ok(),
                 "{inert:?}"
             );
         }
@@ -324,15 +327,15 @@ mod tests {
             let mut policy = CertificateTrustPolicy::new();
             policy.add_valid_ekus(purpose.as_bytes());
             let mut log = StatusTracker::default();
-            assert!(check_profile(
-                &DerEncode::to_der(&certificate).unwrap(),
-                &policy,
-                &mut log,
-                None,
-                true,
-                None
-            )
-            .is_err());
+            assert!(policy
+                .check_profile(
+                    &DerEncode::to_der(&certificate).unwrap(),
+                    &mut log,
+                    None,
+                    true,
+                    None
+                )
+                .is_err());
         }
     }
 
@@ -349,7 +352,9 @@ mod tests {
             "../../../tests/fixtures/crypto/cose/rsa-pss256_key-expired.pub"
         ));
 
-        assert!(check_profile(&cert_der, &ctp, &mut validation_log, None, true, None).is_err());
+        assert!(ctp
+            .check_profile(&cert_der, &mut validation_log, None, true, None)
+            .is_err());
 
         assert!(!validation_log.logged_items().is_empty());
 
@@ -385,10 +390,17 @@ mod tests {
             "../../../tests/fixtures/crypto/raw_signature/ps256.pub"
         ));
 
-        check_profile(&es256_cert, &ctp, &mut validation_log, None, true, None).unwrap();
-        check_profile(&es384_cert, &ctp, &mut validation_log, None, true, None).unwrap();
-        check_profile(&es512_cert, &ctp, &mut validation_log, None, true, None).unwrap();
-        check_profile(&ps256_cert, &ctp, &mut validation_log, None, true, None).unwrap();
+        ctp.check_profile(&es256_cert, &mut validation_log, None, true, None)
+            .unwrap();
+
+        ctp.check_profile(&es384_cert, &mut validation_log, None, true, None)
+            .unwrap();
+
+        ctp.check_profile(&es512_cert, &mut validation_log, None, true, None)
+            .unwrap();
+
+        ctp.check_profile(&ps256_cert, &mut validation_log, None, true, None)
+            .unwrap();
     }
 
     // https://datatracker.ietf.org/doc/html/rfc8410#section-3
@@ -406,13 +418,16 @@ mod tests {
 
         let mut validation_log = StatusTracker::default();
 
-        check_profile(&chain.ee_der, &ctp, &mut validation_log, None, true, None).unwrap();
+        ctp.check_profile(&chain.ee_der, &mut validation_log, None, true, None)
+            .unwrap();
 
         let assert_rejected = |cert: &Certificate, expected_description: &str| {
             let der = DerEncode::to_der(cert).unwrap();
             let mut validation_log = StatusTracker::default();
 
-            assert!(check_profile(&der, &ctp, &mut validation_log, None, true, None).is_err());
+            assert!(ctp
+                .check_profile(&der, &mut validation_log, None, true, None)
+                .is_err());
 
             let item = &validation_log.logged_items()[0];
 
@@ -475,7 +490,9 @@ mod tests {
             let der = DerEncode::to_der(&cert).unwrap();
             let mut validation_log = StatusTracker::default();
 
-            assert!(check_profile(&der, &ctp, &mut validation_log, None, true, None).is_err());
+            assert!(ctp
+                .check_profile(&der, &mut validation_log, None, true, None)
+                .is_err());
 
             let item = &validation_log.logged_items()[0];
 
@@ -513,15 +530,15 @@ mod tests {
         ] {
             let mut validation_log = StatusTracker::default();
 
-            assert!(check_profile(
-                &x509_der_from_pem(cert_pem),
-                &ctp,
-                &mut validation_log,
-                None,
-                true,
-                None
-            )
-            .is_err());
+            assert!(ctp
+                .check_profile(
+                    &x509_der_from_pem(cert_pem),
+                    &mut validation_log,
+                    None,
+                    true,
+                    None
+                )
+                .is_err());
 
             let item = &validation_log.logged_items()[0];
 
@@ -537,11 +554,10 @@ mod tests {
         // digitalSignature (RFC 3161, section 2.3).
         let mut validation_log = StatusTracker::default();
 
-        check_profile(
+        ctp.check_profile(
             &x509_der_from_pem(include_bytes!(
                 "../../../tests/fixtures/crypto/cose/ku_nonrepudiation_tsa.pub"
             )),
-            &ctp,
             &mut validation_log,
             None,
             true,
@@ -572,9 +588,8 @@ mod tests {
         let mut validation_log = StatusTracker::default();
 
         assert_eq!(
-            check_profile(
+            ctp.check_profile(
                 &DerEncode::to_der(&cert).unwrap(),
-                &ctp,
                 &mut validation_log,
                 None,
                 true,
@@ -595,9 +610,8 @@ mod tests {
         let mut validation_log = StatusTracker::default();
 
         assert_eq!(
-            check_profile(
+            ctp.check_profile(
                 &DerEncode::to_der(&cert).unwrap(),
-                &ctp,
                 &mut validation_log,
                 None,
                 true,
@@ -667,14 +681,8 @@ mod tests {
         let der = DerEncode::to_der(cert).unwrap();
         let mut log = StatusTracker::default();
 
-        let result = check_profile(
-            &der,
-            &CertificateTrustPolicy::default(),
-            &mut log,
-            None,
-            false,
-            None,
-        );
+        let result =
+            CertificateTrustPolicy::default().check_profile(&der, &mut log, None, false, None);
 
         assert_eq!(result, Err(expected));
     }
@@ -684,9 +692,8 @@ mod tests {
         let mut log = StatusTracker::default();
 
         assert_eq!(
-            check_profile(
+            CertificateTrustPolicy::default().check_profile(
                 b"invalid DER",
-                &CertificateTrustPolicy::default(),
                 &mut log,
                 None,
                 true,
@@ -802,9 +809,8 @@ mod tests {
 
             let mut log = StatusTracker::default();
 
-            let result = check_profile(
+            let result = CertificateTrustPolicy::default().check_profile(
                 &DerEncode::to_der(&cert).unwrap(),
-                &CertificateTrustPolicy::default(),
                 &mut log,
                 None,
                 false,
@@ -825,9 +831,8 @@ mod tests {
         let mut log = StatusTracker::default();
 
         assert_eq!(
-            check_profile(
+            ctp.check_profile(
                 &DerEncode::to_der(&cert).unwrap(),
-                &ctp,
                 &mut log,
                 None,
                 true,
@@ -857,7 +862,7 @@ mod tests {
         let mut log = StatusTracker::default();
 
         assert_eq!(
-            check_profile(&der, &ctp, &mut log, None, true, None),
+            ctp.check_profile(&der, &mut log, None, true, None),
             Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidEku)
         );
 
@@ -872,7 +877,7 @@ mod tests {
         let mut log = StatusTracker::default();
 
         assert_eq!(
-            check_profile(&der, &ctp, &mut log, None, true, None),
+            ctp.check_profile(&der, &mut log, None, true, None),
             Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate)
         );
 
@@ -914,9 +919,8 @@ mod tests {
 
                 let mut log = StatusTracker::default();
 
-                let result = check_profile(
+                let result = ctp.check_profile(
                     &DerEncode::to_der(&cert).unwrap(),
-                    &ctp,
                     &mut log,
                     None,
                     true,
@@ -1028,7 +1032,7 @@ mod tests {
                     let mut generic_log = StatusTracker::default();
 
                     let generic_result =
-                        check_profile(&der, &policy, &mut generic_log, None, true, None);
+                        policy.check_profile(&der, &mut generic_log, None, true, None);
 
                     assert_eq!(identity_result, generic_result);
 
@@ -1090,9 +1094,8 @@ mod tests {
             let der = DerEncode::to_der(&cert).unwrap();
 
             assert_eq!(
-                check_profile(
+                CertificateTrustPolicy::default().check_profile(
                     &der,
-                    &CertificateTrustPolicy::default(),
                     &mut StatusTracker::default(),
                     None,
                     false,
@@ -1205,9 +1208,8 @@ mod tests {
 
             let mut log = StatusTracker::default();
 
-            let result = check_profile(
+            let result = CertificateTrustPolicy::default().check_profile(
                 &DerEncode::to_der(&cert).unwrap(),
-                &CertificateTrustPolicy::default(),
                 &mut log,
                 None,
                 false,
@@ -1326,7 +1328,7 @@ mod tests {
             let timestamp = timestamp_at(time);
             let mut log = StatusTracker::default();
 
-            let result = check_profile(&der, &ctp, &mut log, Some(&timestamp), true, None);
+            let result = ctp.check_profile(&der, &mut log, Some(&timestamp), true, None);
 
             if valid {
                 assert_eq!(result, Ok(()));
@@ -1385,9 +1387,8 @@ mod tests {
 
             cert.tbs_certificate.signature = cert.signature_algorithm.clone();
 
-            let result = check_profile(
+            let result = CertificateTrustPolicy::default().check_profile(
                 &DerEncode::to_der(&cert).unwrap(),
-                &CertificateTrustPolicy::default(),
                 &mut StatusTracker::default(),
                 None,
                 false,
@@ -1477,15 +1478,9 @@ mod tests {
 
             let mut log = StatusTracker::default();
 
-            check_profile(
-                &der,
-                &CertificateTrustPolicy::default(),
-                &mut log,
-                None,
-                true,
-                None,
-            )
-            .unwrap();
+            CertificateTrustPolicy::default()
+                .check_profile(&der, &mut log, None, true, None)
+                .unwrap();
 
             assert!(!log.has_any_error(), "{expected}");
         }

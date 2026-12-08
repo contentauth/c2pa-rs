@@ -235,8 +235,7 @@ impl CertificateTrustPolicy {
             return Ok((TrustAnchorType::EndEntity, String::new()));
         }
 
-        crate::crypto::cose::certificate_trust::check_certificate_trust(
-            self,
+        self.check_chain_trust(
             anchor_type,
             chain_der,
             end_entity_cert_der,

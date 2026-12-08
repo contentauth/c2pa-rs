@@ -214,8 +214,8 @@ mechanics to replace with a chain result.
 `x509::chain::ParsedChain::from_der(leaf, intermediates)` binds and parses a leaf
 and its supplied intermediates once. A byte-identical leaf at the beginning of
 the sequence is not duplicated. Profile checks borrow `context.leaf()`;
-`verify_chain_signatures(&context)` and
-`validate_chain_to_anchors(&context, &anchors, validation_time)` borrow the same
+`context.verify_chain_signatures()` and
+`context.validate_chain_to_anchors(&anchors, validation_time)` borrow the same
 context, with no second independent leaf-DER argument. Their opaque results
 retain that association and expose only facts, not parser metadata. The checks
 are independent; neither requires a proof from another check.
@@ -242,11 +242,12 @@ lock coverage without a fallible, potentially poisoned lock acquisition in
 `Drop`. Raw-crypto signature validators acquire that same non-reentrant lock
 themselves, so they are called only outside these guarded scopes.
 
-`x509::chain::verify_chain_signatures` is explicitly cryptographic: it checks
+`ParsedChain::verify_chain_signatures` is explicitly cryptographic: it checks
 signatures only, not issuer names or CA authorization.
-`validate_chain_to_anchors` checks the existing backend's chain/CA-authorization
-and validity mechanics against exactly one supplied anchor set. The SDK filters
-anchor sets by list type and their own effective EKUs before calling it, then
+`ParsedChain::validate_chain_to_anchors` checks the existing backend's
+chain/CA-authorization and validity mechanics against exactly one supplied
+anchor set. The SDK filters anchor sets by list type and their own effective
+EKUs before calling it, then
 associates the returned result with its trust-list URI. Private credential
 membership and passthrough remain separate host decisions, not chain proofs.
 No trust anchors or clock are selected inside the crate, including OpenSSL's

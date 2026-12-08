@@ -73,15 +73,18 @@ impl std::fmt::Debug for ParsedChain<'_> {
     }
 }
 
-impl<'a> ParsedChain<'a> {
+impl<'chain_der> ParsedChain<'chain_der> {
     /// Parse the exact leaf and intermediate encodings, rejecting trailing DER.
-    pub fn from_der(leaf: &'a [u8], chain: &'a [Vec<u8>]) -> Result<Self, ChainFailure> {
+    pub fn from_der(
+        leaf: &'chain_der [u8],
+        chain: &'chain_der [Vec<u8>],
+    ) -> Result<Self, ChainFailure> {
         Self::parse(leaf, chain, false)
     }
 
     pub(crate) fn parse(
-        leaf: &'a [u8],
-        chain: &'a [Vec<u8>],
+        leaf: &'chain_der [u8],
+        chain: &'chain_der [Vec<u8>],
         legacy: bool,
     ) -> Result<Self, ChainFailure> {
         #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
@@ -128,17 +131,100 @@ impl<'a> ParsedChain<'a> {
     }
 
     /// The bound leaf; purpose and profile checks may borrow this certificate.
-    pub fn leaf(&self) -> &ParsedCertificate<'a> {
+    pub fn leaf(&self) -> &ParsedCertificate<'chain_der> {
         &self.leaf
     }
 
     /// Bound certificates in supplied order, beginning with the leaf.
-    pub fn certificates(&self) -> impl DoubleEndedIterator<Item = &'a [u8]> {
+    pub fn certificates(&self) -> impl DoubleEndedIterator<Item = &'chain_der [u8]> {
         std::iter::once(self.leaf.certificate_der())
             .chain(self.intermediate_ders.iter().map(Vec::as_slice))
     }
 
-    fn parsed_certificate(&self, depth: usize) -> Result<&ParsedCertificate<'a>, ChainFailure> {
+    /// Check every certificate signature against the next certificate's public key.
+    ///
+    /// At least two certificates are required to establish any signature relation.
+    /// This is not path building or a trust decision. Issuer/subject names and CA
+    /// authorization are checked by path evaluation, not by this cryptographic API.
+    pub fn verify_chain_signatures<'chain>(
+        &'chain self,
+    ) -> Result<SignatureVerifiedChain<'chain, 'chain_der>, ChainFailure> {
+        if self.intermediates.is_empty() {
+            return Err(ChainFailure {
+                kind: ChainError::InvalidCertificate,
+                diagnostic: "signature verification requires at least two certificates",
+            });
+        }
+
+        for depth in 0..self.intermediates.len() {
+            let certificate = self.parsed_certificate(depth)?;
+            let issuer = self.parsed_certificate(depth + 1)?;
+            let parsed = certificate.parsed();
+
+            if !verify_data_with_certificate(
+                issuer.parsed(),
+                cert_signing_alg_with_compat(parsed, certificate.is_legacy()),
+                parsed.signature_value.as_ref(),
+                parsed.tbs_certificate.as_ref(),
+            )
+            .map_err(ChainFailure::from)?
+            {
+                return Err(ChainError::SignatureMismatch.into());
+            }
+        }
+
+        Ok(SignatureVerifiedChain { context: self })
+    }
+
+    /// Evaluate chain mechanics against one explicitly selected anchor set.
+    ///
+    /// The host supplies an anchor list and evaluation time. The selected backend
+    /// preserves its existing path-building and partial-chain behavior. No default
+    /// anchors, clock, EKU configuration, or I/O is used. Validity is inclusive at
+    /// Unix-second resolution. Association refers to the evaluated inputs and
+    /// anchor set, not a particular matched path or anchor: both backends do not
+    /// yet expose that information.
+    pub fn validate_chain_to_anchors<'chain, 'anchors, 'anchor_der>(
+        &'chain self,
+        anchors: &'anchors AnchorList<'anchor_der>,
+        validation_time: OffsetDateTime,
+    ) -> Result<AnchorAssociation<'chain, 'chain_der, 'anchors, 'anchor_der>, ChainFailure> {
+        self.check_anchor_association(anchors, validation_time.unix_timestamp())?;
+
+        Ok(AnchorAssociation {
+            context: self,
+            anchors,
+            validation_time,
+        })
+    }
+
+    pub(crate) fn check_anchor_association(
+        &self,
+        anchors: &AnchorList<'_>,
+        validation_time: i64,
+    ) -> Result<(), ChainFailure> {
+        #[cfg(any(feature = "openssl", feature = "rust_native_crypto"))]
+        self.check_backend_anchor_association(anchors, validation_time)
+            .map_err(ChainFailure::from)?;
+
+        #[cfg(not(any(feature = "openssl", feature = "rust_native_crypto")))]
+        {
+            let _ = (anchors, validation_time);
+
+            return Err(ChainError::InternalError(
+                "no implementation for certificate evaluation available".into(),
+            )
+            .into());
+        }
+
+        #[cfg(any(feature = "openssl", feature = "rust_native_crypto"))]
+        Ok(())
+    }
+
+    fn parsed_certificate(
+        &self,
+        depth: usize,
+    ) -> Result<&ParsedCertificate<'chain_der>, ChainFailure> {
         if depth == 0 {
             return Ok(&self.leaf);
         }
@@ -206,41 +292,6 @@ impl std::fmt::Debug for AnchorList<'_> {
     }
 }
 
-/// Check every certificate signature against the next certificate's public key.
-///
-/// At least two certificates are required to establish any signature relation.
-/// This is not path building or a trust decision. Issuer/subject names and CA
-/// authorization are checked by path evaluation, not by this cryptographic API.
-pub fn verify_chain_signatures<'c, 'a>(
-    context: &'c ParsedChain<'a>,
-) -> Result<SignatureVerifiedChain<'c, 'a>, ChainFailure> {
-    if context.intermediates.is_empty() {
-        return Err(ChainFailure {
-            kind: ChainError::InvalidCertificate,
-            diagnostic: "signature verification requires at least two certificates",
-        });
-    }
-
-    for depth in 0..context.intermediates.len() {
-        let certificate = context.parsed_certificate(depth)?;
-        let issuer = context.parsed_certificate(depth + 1)?;
-        let parsed = certificate.parsed();
-
-        if !verify_data_with_certificate(
-            issuer.parsed(),
-            cert_signing_alg_with_compat(parsed, certificate.is_legacy()),
-            parsed.signature_value.as_ref(),
-            parsed.tbs_certificate.as_ref(),
-        )
-        .map_err(ChainFailure::from)?
-        {
-            return Err(ChainError::SignatureMismatch.into());
-        }
-    }
-
-    Ok(SignatureVerifiedChain { context })
-}
-
 /// Successful evaluation against the host-supplied anchor set at a supplied time.
 ///
 /// No certificate profile, role, revocation, or private credential check is
@@ -278,54 +329,6 @@ impl<'chain, 'chain_der, 'anchors, 'anchor_der>
     pub fn validation_time(&self) -> OffsetDateTime {
         self.validation_time
     }
-}
-
-/// Evaluate chain mechanics against one explicitly selected anchor set.
-///
-/// The host supplies a parsed sequence, an anchor list, and evaluation time. The
-/// selected backend preserves its existing path-building and partial-chain
-/// behavior. No default anchors, clock, EKU configuration, or I/O is used.
-/// Validity is inclusive at Unix-second resolution. Association refers to the
-/// evaluated inputs and anchor set, not a particular matched path or anchor:
-/// both backends do not yet expose that information.
-pub fn validate_chain_to_anchors<'chain, 'chain_der, 'anchors, 'anchor_der>(
-    context: &'chain ParsedChain<'chain_der>,
-    anchors: &'anchors AnchorList<'anchor_der>,
-    validation_time: OffsetDateTime,
-) -> Result<AnchorAssociation<'chain, 'chain_der, 'anchors, 'anchor_der>, ChainFailure> {
-    check_anchor_association(context, anchors, validation_time.unix_timestamp())?;
-    Ok(AnchorAssociation {
-        context,
-        anchors,
-        validation_time,
-    })
-}
-
-pub(crate) fn check_anchor_association(
-    context: &ParsedChain<'_>,
-    anchors: &AnchorList<'_>,
-    validation_time: i64,
-) -> Result<(), ChainFailure> {
-    #[cfg(feature = "rust_native_crypto")]
-    native::check_certificate_trust(anchors, context, validation_time)
-        .map_err(ChainFailure::from)?;
-
-    #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
-    openssl::check_certificate_trust(anchors, context, validation_time)
-        .map_err(ChainFailure::from)?;
-
-    #[cfg(not(any(feature = "openssl", feature = "rust_native_crypto")))]
-    {
-        let _ = (context, anchors, validation_time);
-
-        return Err(ChainError::InternalError(
-            "no implementation for certificate evaluation available".into(),
-        )
-        .into());
-    }
-
-    #[cfg(any(feature = "openssl", feature = "rust_native_crypto"))]
-    Ok(())
 }
 
 /// A chain rejection with a diagnostic for host reporting, without SDK statuses.

@@ -86,5 +86,5 @@ pub fn check_chain_at_legacy_time(
     anchors: &crate::x509::chain::AnchorList<'_>,
     seconds: i64,
 ) -> Result<(), crate::x509::chain::ChainFailure> {
-    crate::x509::chain::check_anchor_association(context, anchors, seconds)
+    context.check_anchor_association(anchors, seconds)
 }
