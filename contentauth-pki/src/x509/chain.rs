@@ -180,6 +180,10 @@ pub struct AnchorList<'a> {
 impl<'a> AnchorList<'a> {
     /// Borrow an explicit list; parsing failures are evaluated in backend order.
     pub fn from_der(ders: &'a [Vec<u8>]) -> Self {
+        // Do not parse and retain OpenSSL certificates here: destruction also
+        // requires its lock, whose current API cannot safely handle acquisition
+        // failure in Drop. Parse, use, and destroy them within each guarded
+        // evaluation instead.
         Self {
             ders,
             #[cfg(feature = "rust_native_crypto")]
