@@ -27,6 +27,7 @@ use std::{
     ffi::CString,
     fmt,
     io::{Cursor, Error as IoError, Read, Result as IoResult, Seek, SeekFrom, Write},
+    ops::Range,
 };
 
 use byteorder::{BigEndian, ReadBytesExt};
@@ -70,6 +71,9 @@ pub enum JumbfParseError {
 
     #[error("invalid CBOR box")]
     InvalidCborBox,
+
+    #[error("invalid padding box")]
+    InvalidPaddingBox,
 
     #[error("invalid JP2C box")]
     InvalidJp2cBox,
@@ -254,6 +258,8 @@ pub const JUMD_FOURCC: &str = "6A756D64";
 pub struct JUMBFSuperBox {
     desc_box: JUMBFDescriptionBox,
     data_boxes: Vec<Box<dyn BMFFBox>>,
+    source_range: Option<Range<usize>>,
+    payload_start: usize,
 }
 
 impl JUMBFSuperBox {
@@ -261,6 +267,8 @@ impl JUMBFSuperBox {
         JUMBFSuperBox {
             desc_box: JUMBFDescriptionBox::new(box_label, a_type),
             data_boxes: vec![],
+            source_range: None,
+            payload_start: 0,
         }
     }
 
@@ -268,6 +276,8 @@ impl JUMBFSuperBox {
         JUMBFSuperBox {
             desc_box: a_box,
             data_boxes: vec![],
+            source_range: None,
+            payload_start: 0,
         }
     }
 
@@ -283,6 +293,32 @@ impl JUMBFSuperBox {
 
     pub fn data_box_count(&self) -> usize {
         self.data_boxes.len()
+    }
+
+    /// Content boxes, excluding the optional trailing JUMBF padding box.
+    pub fn content_boxes(&self) -> impl Iterator<Item = &dyn BMFFBox> + Clone {
+        let count = self.data_boxes.len()
+            - usize::from(
+                self.data_boxes
+                    .last()
+                    .is_some_and(|b| b.box_type() == b"free"),
+            );
+        self.data_boxes[..count].iter().map(|b| b.as_ref())
+    }
+
+    pub fn original_box<'a>(&self, source: &'a [u8]) -> JumbfParseResult<&'a [u8]> {
+        self.source_range
+            .clone()
+            .and_then(|range| source.get(range))
+            .ok_or(JumbfParseError::InvalidBoxRange)
+    }
+
+    /// The exact parsed bytes following the outer JUMB header, for hashed URIs.
+    pub fn original_payload<'a>(&self, source: &'a [u8]) -> JumbfParseResult<&'a [u8]> {
+        self.source_range
+            .as_ref()
+            .and_then(|range| source.get(self.payload_start..range.end))
+            .ok_or(JumbfParseError::InvalidBoxRange)
     }
 
     pub fn data_box(&self, index: usize) -> Option<&dyn BMFFBox> {
@@ -1449,6 +1485,7 @@ pub enum ManifestType {
 /// CAI Store
 #[derive(Debug)]
 pub struct CAIManifest {
+    source_bytes: Vec<u8>,
     pub compressed_store: bool,
     manifest_type: ManifestType,
     store: JUMBFSuperBox,
@@ -1523,35 +1560,33 @@ impl CAIManifest {
         let sbox = JUMBFSuperBox::new(box_label, id);
 
         CAIManifest {
+            source_bytes: Vec::new(),
             compressed_store,
             manifest_type,
             store: sbox,
         }
     }
 
-    pub fn from(sbox: &JUMBFSuperBox, max_manifest_size: usize) -> JumbfParseResult<Self> {
+    pub fn from(
+        sbox: &JUMBFSuperBox,
+        source: &[u8],
+        max_manifest_size: usize,
+    ) -> JumbfParseResult<Self> {
         let mut compressed_store = false;
 
         // decompress brotli box if available
-        let store_box = if let Some(compressed_manifest) = sbox.data_box_as_brotli_box(0) {
+        let source_bytes = if let Some(compressed_manifest) = sbox.data_box_as_brotli_box(0) {
             let mut bounded_writer = BoundedVecWriter::new(max_manifest_size)
                 .map_err(|e| JumbfParseError::IoError(IoError::other(e.to_string())))?;
             let mut compressed_stream = Cursor::new(compressed_manifest.data());
             brotli::BrotliDecompress(&mut compressed_stream, &mut bounded_writer)?;
 
-            let mut decompressed_stream = Cursor::new(bounded_writer.into_inner());
-
             compressed_store = true;
-            BoxReader::read_super_box(&mut decompressed_stream)?
+            bounded_writer.into_inner()
         } else {
-            // clone superbox
-            let box_as_data = Vec::new();
-            let mut stream = Cursor::new(box_as_data);
-            sbox.write_box(&mut stream)?;
-            stream.rewind()?;
-
-            BoxReader::read_super_box(&mut stream)?
+            sbox.original_box(source)?.to_vec()
         };
+        let store_box = BoxReader::read_super_box(&mut Cursor::new(&source_bytes))?;
 
         let manifest_type = if store_box.desc_box.box_uuid() == CAI_UPDATE_MANIFEST_UUID {
             ManifestType::UpdateManifest
@@ -1562,6 +1597,7 @@ impl CAIManifest {
         };
 
         Ok(CAIManifest {
+            source_bytes,
             compressed_store,
             manifest_type,
             store: store_box,
@@ -1574,6 +1610,10 @@ impl CAIManifest {
     }
 
     // getters
+    pub fn source_bytes(&self) -> &[u8] {
+        &self.source_bytes
+    }
+
     pub fn super_box(&self) -> &JUMBFSuperBox {
         &self.store
     }
@@ -2442,6 +2482,7 @@ impl BoxReader {
         } else if jumb_header.name != BoxType::Jumb {
             return Err(JumbfParseError::InvalidJumbfHeader);
         }
+        let payload_start = current_pos(reader).map_err(|_| JumbfParseError::InvalidBoxRange)?;
 
         // figure out where this particular box ends...
         let dest_pos = start_pos + jumb_header.size;
@@ -2487,7 +2528,7 @@ impl BoxReader {
                     ),
                     BoxType::Padding => Box::new(
                         BoxReader::read_padding_box(reader, box_header.size)
-                            .map_err(|_| JumbfParseError::InvalidCborBox)?,
+                            .map_err(|_| JumbfParseError::InvalidPaddingBox)?,
                     ),
                     BoxType::Jp2c => Box::new(
                         BoxReader::read_jp2c_box(reader, box_header.size)
@@ -2546,6 +2587,13 @@ impl BoxReader {
         }
 
         debug!("END#Label: {box_label:?}");
+
+        sbox.source_range = Some(
+            usize::try_from(start_pos).map_err(|_| JumbfParseError::InvalidBoxRange)?
+                ..usize::try_from(dest_pos).map_err(|_| JumbfParseError::InvalidBoxRange)?,
+        );
+        sbox.payload_start =
+            usize::try_from(payload_start).map_err(|_| JumbfParseError::InvalidBoxRange)?;
 
         // return the filled out sbox
         Ok(sbox)
@@ -3388,6 +3436,33 @@ pub mod tests {
     }
 
     #[test]
+    fn test_original_payload_includes_padding_without_outer_header() {
+        let mut sbox = JUMBFSuperBox::new("test", None);
+        sbox.add_data_box(Box::new(JUMBFCBORContentBox::new(vec![0xa0])));
+        sbox.add_data_box(Box::new(JUMBFPaddingContentBox::new(16)));
+        let mut payload = Vec::new();
+        sbox.write_box_payload(&mut payload).unwrap();
+
+        for extended in [false, true] {
+            let mut bytes = Vec::new();
+            if extended {
+                bytes.extend_from_slice(&1u32.to_be_bytes());
+                bytes.extend_from_slice(b"jumb");
+                bytes.extend_from_slice(&(payload.len() as u64 + 16).to_be_bytes());
+            } else {
+                bytes.extend_from_slice(&(payload.len() as u32 + 8).to_be_bytes());
+                bytes.extend_from_slice(b"jumb");
+            }
+            bytes.extend_from_slice(&payload);
+            let parsed = BoxReader::read_super_box(&mut Cursor::new(&bytes)).unwrap();
+            assert_eq!(parsed.original_payload(&bytes).unwrap(), payload);
+            assert_eq!(parsed.original_box(&bytes).unwrap(), bytes);
+            assert_eq!(parsed.data_box_count(), 2);
+            assert_eq!(parsed.content_boxes().count(), 1);
+        }
+    }
+
+    #[test]
     fn test_caimanifest_from_rejects_bomb_above_cap() {
         use brotli::enc::BrotliEncoderParams;
 
@@ -3406,7 +3481,7 @@ pub mod tests {
         sbox.add_data_box(Box::new(brotli_box));
 
         assert!(matches!(
-            CAIManifest::from(&sbox, cap),
+            CAIManifest::from(&sbox, &[], cap),
             Err(JumbfParseError::IoError(_))
         ));
     }
