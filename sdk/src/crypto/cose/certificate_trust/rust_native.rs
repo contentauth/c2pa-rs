@@ -42,23 +42,12 @@ pub(crate) fn check_certificate_trust(
     let full_chain = if !chain_der.is_empty() && cert_der == chain_der[0] {
         chain_der.to_vec()
     } else {
-        let mut full_chain: Vec<Vec<u8>> = Vec::new();
+        let mut full_chain: Vec<Vec<u8>> = Vec::with_capacity(chain_der.len() + 1);
         full_chain.push(cert_der.to_vec());
-        let mut in_chain = chain_der.to_vec();
-        full_chain.append(&mut in_chain);
+        full_chain.extend_from_slice(chain_der);
         full_chain
     };
 
-    // Make sure chain is in the correct order, cryptographically valid, and
-    // every issuer is authorized to act as a CA.
-    check_chain_order_and_ca_authorization(&full_chain)?;
-
-    // Make sure every cert in the chain was valid at signing time - as its
-    // own pass over the whole chain, independent of where a trust anchor
-    // match is found below. The trust-anchor search returns as soon as it
-    // finds a match, so a check placed inside that loop would only ever run
-    // for the certs from the anchor match onward, silently skipping every
-    // cert between that match and the leaf.
     let check_time = match signing_time_epoch {
         Some(t) => t,
         None => SystemTime::now()
@@ -68,107 +57,116 @@ pub(crate) fn check_certificate_trust(
     };
     let check_time = x509_parser::time::ASN1Time::from_timestamp(check_time)
         .map_err(|_| CertificateTrustError::CertificateNotTrusted)?;
+
+    // Parse all supplied certificates upfront so malformed DER anywhere in the
+    // chain fails consistently with OpenSSL, without checking validity or
+    // signatures on unused tail certificates beyond a matched trust anchor.
+    let parsed_chain: Vec<X509Certificate> = full_chain
+        .iter()
+        .map(|der| {
+            X509Certificate::from_der(der)
+                .map(|(_, cert)| cert)
+                .map_err(|_| CertificateTrustError::InvalidCertificate)
+        })
+        .collect::<Result<_, _>>()?;
+
     // The end-entity certificate's validity is reported by the certificate
     // profile check. A CA certificate outside its validity is reported as such
     // only if the chain otherwise reaches a trust anchor, as OpenSSL does;
     // otherwise the chain is simply not trusted.
-    let mut ca_outside_validity = false;
-    for (depth, cert) in full_chain.iter().enumerate() {
-        let (_, chain_cert) = X509Certificate::from_der(cert)
-            .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
-        if !chain_cert.validity().is_valid_at(check_time) {
-            if depth == 0 {
-                return Err(CertificateTrustError::CertificateNotTrusted);
-            }
-            ca_outside_validity = true;
-        }
+    if !parsed_chain[0].validity().is_valid_at(check_time) {
+        return Err(CertificateTrustError::CertificateNotTrusted);
     }
 
+    // Walk upward from the end-entity certificate, checking trust anchors
+    // before stepping to the next untrusted certificate in `full_chain`. If a
+    // valid path terminates at a trust anchor, unused tail certificates (such
+    // as an expired cross-signed root) are ignored, matching OpenSSL
+    // PARTIAL_CHAIN / TRUSTED_FIRST behavior.
+    let mut ca_outside_validity = false;
     for anchor_set in anchor_sets {
-        // Process each anchor set
-
-        // Build anchors and check against trust anchors.
         let anchors: Vec<(X509Certificate, &Vec<u8>)> = anchor_set
             .trust_anchor_ders
             .iter()
             .filter_map(|anchor_der| {
-                let (_, cert) = X509Certificate::from_der(anchor_der)
-                    .map_err(|_e| CertificateTrustError::CertificateNotTrusted)
-                    .ok()?;
+                let (_, cert) = X509Certificate::from_der(anchor_der).ok()?;
                 Some((cert, anchor_der))
             })
             .collect();
 
-        // Work back from last cert in chain against the trust anchors.
-        for cert in full_chain.iter().rev() {
-            let (_, chain_cert) = X509Certificate::from_der(cert)
-                .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
-
-            // Check against trust anchors.
+        let mut path_ca_outside_validity = false;
+        for (depth, current_cert) in parsed_chain.iter().enumerate() {
             for (anchor_cert, anchor_der) in &anchors {
-                if chain_cert.issuer() == anchor_cert.subject() {
-                    let data = chain_cert.tbs_certificate.as_ref();
-                    let sig = chain_cert.signature_value.as_ref();
+                if current_cert.issuer() != anchor_cert.subject()
+                    || check_ca_authorization(&anchor_cert.tbs_certificate, depth as u32).is_err()
+                {
+                    continue;
+                }
+                let data = current_cert.tbs_certificate.as_ref();
+                let sig = current_cert.signature_value.as_ref();
+                let sig_alg = cert_signing_alg(current_cert);
 
-                    let sig_alg = cert_signing_alg(&chain_cert);
-
-                    let result = verify_data(anchor_der, sig_alg, sig, data);
-
-                    match result {
-                        Ok(b) => {
-                            if b {
-                                if ca_outside_validity {
-                                    return Err(
-                                        CertificateTrustError::CaCertificateOutsideValidity,
-                                    );
-                                }
-                                return Ok((
-                                    anchor_set.trust_anchor_type,
-                                    anchor_set.trust_anchor_uri.clone(),
-                                ));
-                            }
-                        }
-                        Err(_) => continue,
+                if matches!(verify_data(anchor_der, sig_alg, sig, data), Ok(true)) {
+                    if path_ca_outside_validity || !anchor_cert.validity().is_valid_at(check_time) {
+                        ca_outside_validity = true;
+                    } else {
+                        return Ok((
+                            anchor_set.trust_anchor_type,
+                            anchor_set.trust_anchor_uri.clone(),
+                        ));
                     }
                 }
+            }
+
+            let Some(issuer_der) = full_chain.get(depth + 1) else {
+                break;
+            };
+            let Ok(issuer_cert) = verify_chain_link(current_cert, issuer_der, depth as u32) else {
+                break;
+            };
+            if !issuer_cert.validity().is_valid_at(check_time) {
+                path_ca_outside_validity = true;
             }
         }
     }
 
+    if ca_outside_validity {
+        return Err(CertificateTrustError::CaCertificateOutsideValidity);
+    }
     Err(CertificateTrustError::CertificateNotTrusted)
 }
 
-/// Verifies the chain is cryptographically valid (each certificate's
-/// signature validates against the next certificate's public key) and that
-/// every issuing certificate is actually authorized to act as a CA. Without
-/// the latter, a valid cryptographic signature chain alone would let any
-/// ordinary end-entity certificate be used to self-issue a forged certificate
-/// that then chains up to a real trust anchor.
-fn check_chain_order_and_ca_authorization(certs: &[Vec<u8>]) -> Result<(), CertificateTrustError> {
-    let chain_length = certs.len();
-    if chain_length < 2 {
-        return Ok(());
+/// Verifies a single issuer link in a certificate chain: `current_cert`'s
+/// signature must validate against `issuer_der`'s public key, and `issuer_der`
+/// must be authorized to act as a CA with `certs_below` CA certificates below
+/// it.
+fn verify_chain_link<'a>(
+    current_cert: &X509Certificate<'_>,
+    issuer_der: &'a [u8],
+    certs_below: u32,
+) -> Result<X509Certificate<'a>, CertificateTrustError> {
+    let (_, issuer_cert) = X509Certificate::from_der(issuer_der)
+        .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
+
+    let data = current_cert.tbs_certificate.as_ref();
+    let sig = current_cert.signature_value.as_ref();
+    let sig_alg = cert_signing_alg(current_cert);
+
+    if !verify_data(issuer_der, sig_alg, sig, data)? {
+        return Err(CertificateTrustError::CertificateNotTrusted);
     }
 
-    for i in 1..chain_length {
+    check_ca_authorization(&issuer_cert.tbs_certificate, certs_below)?;
+
+    Ok(issuer_cert)
+}
+
+#[cfg(test)]
+fn check_chain_order_and_ca_authorization(certs: &[Vec<u8>]) -> Result<(), CertificateTrustError> {
+    for i in 1..certs.len() {
         let (_, current_cert) = X509Certificate::from_der(&certs[i - 1])
             .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
-
-        let issuer_der = &certs[i];
-        let (_, issuer_cert) = X509Certificate::from_der(issuer_der)
-            .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
-
-        let data = current_cert.tbs_certificate.as_ref();
-        let sig = current_cert.signature_value.as_ref();
-        let sig_alg = cert_signing_alg(&current_cert);
-
-        if !verify_data(issuer_der, sig_alg, sig, data)? {
-            return Err(CertificateTrustError::CertificateNotTrusted);
-        }
-
-        // Number of CA certificates between the issuer and the leaf.
-        let certs_below = (i - 1) as u32;
-        check_ca_authorization(&issuer_cert.tbs_certificate, certs_below)?;
+        verify_chain_link(&current_cert, &certs[i], (i - 1) as u32)?;
     }
 
     Ok(())
