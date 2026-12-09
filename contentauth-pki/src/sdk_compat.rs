@@ -31,7 +31,7 @@ pub fn canonical_name_der(encoded: &[u8]) -> Result<Vec<u8>, der::Error> {
     cms::x509_cert::name::Name::from_der(encoded)?.to_der()
 }
 
-/// Timestamp structures still consumed by SDK profile, trust, OCSP, and acquisition adapters.
+/// Timestamp structures still consumed by SDK timestamp, OCSP, and acquisition adapters.
 pub mod rfc3161 {
     pub use crate::asn1::rfc3161::{Accuracy, MessageImprint, TimeStampReq, TstInfo};
 }
@@ -45,4 +45,46 @@ pub fn verified_timestamp_info(
     timestamp: &crate::timestamp::verification::VerifiedTimestamp<'_>,
 ) -> rfc3161::TstInfo {
     timestamp.legacy_info()
+}
+
+/// Parse using the SDK's legacy certificate DER and RSA-PSS/profile rules.
+///
+/// Original signed bytes, including trailing certificate bytes, are retained.
+/// This opt-in does not affect strict CMS timestamp decoding or verification.
+pub fn parse_certificate(
+    der: &[u8],
+) -> Result<crate::x509::ParsedCertificate<'_>, crate::x509::profile::ProfileError> {
+    crate::x509::ParsedCertificate::parse(der, true)
+}
+
+/// Translate a purpose admitted by the SDK's existing OID configuration parser.
+///
+/// Tolerated but noncanonical/invalid-arc spellings remain inert, not dropped or
+/// canonicalized into newly accepted purposes. Unparseable values are errors.
+/// Supported PKI hosts construct validated OIDs with `Eku::new` instead.
+pub fn configured_eku(oid: &str) -> Result<crate::x509::eku::Eku, crate::x509::eku::EkuError> {
+    crate::x509::eku::Eku::from_config(oid)
+}
+
+/// Bind the SDK's legacy leaf and intermediates without applying strict parsing.
+///
+/// Native evaluation retains its legacy signature/CA-only issuer linkage rule.
+/// No profile or signature guarantee is established by construction.
+pub fn parse_chain<'a>(
+    leaf: &'a [u8],
+    intermediates: &'a [Vec<u8>],
+) -> Result<crate::x509::chain::ParsedChain<'a>, crate::x509::chain::ChainFailure> {
+    crate::x509::chain::ParsedChain::parse(leaf, intermediates, true)
+}
+
+/// Preserve SDK rejection precedence for Unix seconds outside OffsetDateTime's range.
+///
+/// This compatibility-only check returns no dated association proof. Normal
+/// hosts use the public chain API with an explicit OffsetDateTime.
+pub fn check_chain_at_legacy_time(
+    context: &crate::x509::chain::ParsedChain<'_>,
+    anchors: &crate::x509::chain::AnchorList<'_>,
+    seconds: i64,
+) -> Result<(), crate::x509::chain::ChainFailure> {
+    context.check_anchor_association(anchors, seconds)
 }

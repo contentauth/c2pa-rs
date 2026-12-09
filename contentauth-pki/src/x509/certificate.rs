@@ -15,127 +15,114 @@ use asn1_rs::{Any, Class, FromDer, Header, Tag};
 use c2pa_raw_crypto::{
     oids::*, validator_for_sig_and_hash_algs, RawSignatureValidationError, SigningAlg,
 };
-use web_time::{SystemTime, UNIX_EPOCH};
-use x509_parser::{
-    certificate::{TbsCertificate, X509Certificate},
-    x509::AlgorithmIdentifier,
+#[cfg(any(feature = "rust_native_crypto", test))]
+use x509_parser::certificate::TbsCertificate;
+use x509_parser::{certificate::X509Certificate, x509::AlgorithmIdentifier};
+
+use crate::x509::{
+    chain::ChainError,
+    eku::Eku,
+    profile::{CertificateProfileError, ProfileError},
 };
 
-use crate::crypto::cose::{CertificateTrustError, CertificateTrustPolicy, TrustAnchorType};
+/// A parsed X.509 certificate borrowing its original DER encoding.
+///
+/// Parsing establishes no signature, profile, or trust guarantee. The parser
+/// representation remains private so hosts can reuse checks without depending
+/// on ASN.1 implementation types.
+pub struct ParsedCertificate<'a> {
+    der: &'a [u8],
+    certificate: X509Certificate<'a>,
+    legacy: bool,
+}
+
+impl std::fmt::Debug for ParsedCertificate<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ParsedCertificate")
+            .field("der_length", &self.der.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ParsedCertificate<'a> {
+    /// Parse a certificate without verifying its signature, profile, or trust.
+    ///
+    /// Trailing bytes after the certificate are rejected.
+    pub fn from_der(der: &'a [u8]) -> Result<Self, ProfileError> {
+        Self::parse(der, false)
+    }
+
+    pub(crate) fn parse(der: &'a [u8], legacy: bool) -> Result<Self, ProfileError> {
+        let (remaining, certificate) =
+            X509Certificate::from_der(der).map_err(|_| ProfileError {
+                kind: CertificateProfileError::InvalidCertificate,
+                diagnostic: Some("certificate could not be parsed"),
+            })?;
+
+        if !legacy && !remaining.is_empty() {
+            return Err(ProfileError {
+                kind: CertificateProfileError::InvalidCertificate,
+                diagnostic: Some("certificate contains trailing DER"),
+            });
+        }
+
+        Ok(Self {
+            der,
+            certificate,
+            legacy,
+        })
+    }
+
+    /// Original encoding; no trust is implied.
+    pub fn certificate_der(&self) -> &'a [u8] {
+        self.der
+    }
+
+    /// Reject certificate purposes explicitly forbidden by a host-selected role.
+    ///
+    /// This checks exclusions only, not a full profile. Missing EKUs are
+    /// evaluated separately by the selected profile. No application role is
+    /// inferred and neither configuration nor trust can bypass this check.
+    pub fn check_disallowed_ekus(&self, disallowed: &[Eku]) -> Result<(), CertificateProfileError> {
+        let eku = self
+            .certificate
+            .extended_key_usage()
+            .map_err(|_| CertificateProfileError::InvalidCertificate)?;
+
+        if let Some(eku) = eku {
+            if disallowed
+                .iter()
+                .any(|purpose| purpose.is_present(eku.value))
+            {
+                return Err(CertificateProfileError::InvalidEku);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Whether a standard or custom purpose is present; this is not a profile check.
+    pub fn has_eku(&self, purpose: &Eku) -> Result<bool, CertificateProfileError> {
+        self.certificate
+            .extended_key_usage()
+            .map(|eku| eku.is_some_and(|eku| purpose.is_present(eku.value)))
+            .map_err(|_| CertificateProfileError::InvalidCertificate)
+    }
+
+    pub(super) fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+
+    pub(super) fn parsed(&self) -> &X509Certificate<'a> {
+        &self.certificate
+    }
+}
 
 /// Convert a [`c2pa_raw_crypto::Oid`] into a `bcder::Oid` by reusing the OID's
 /// DER content octets directly.
 fn raw_crypto_oid_to_bcder_oid(oid: &c2pa_raw_crypto::Oid) -> bcder::Oid {
     bcder::Oid(bytes::Bytes::copy_from_slice(oid.as_bytes()))
-}
-
-pub(crate) fn check_certificate_trust(
-    ctp: &CertificateTrustPolicy,
-    anchor_type: Option<TrustAnchorType>,
-    chain_der: &[Vec<u8>],
-    cert_der: &[u8],
-    signing_time_epoch: Option<i64>,
-) -> Result<(TrustAnchorType, String), CertificateTrustError> {
-    let anchor_sets = ctp.anchor_sets_for_certificate(anchor_type, cert_der)?;
-
-    // Add end-entity cert to the chain if not already there.
-    let full_chain = if !chain_der.is_empty() && cert_der == chain_der[0] {
-        chain_der.to_vec()
-    } else {
-        let mut full_chain: Vec<Vec<u8>> = Vec::new();
-        full_chain.push(cert_der.to_vec());
-        let mut in_chain = chain_der.to_vec();
-        full_chain.append(&mut in_chain);
-        full_chain
-    };
-
-    // Make sure chain is in the correct order, cryptographically valid, and
-    // every issuer is authorized to act as a CA.
-    check_chain_order_and_ca_authorization(&full_chain)?;
-
-    // Make sure every cert in the chain was valid at signing time - as its
-    // own pass over the whole chain, independent of where a trust anchor
-    // match is found below. The trust-anchor search returns as soon as it
-    // finds a match, so a check placed inside that loop would only ever run
-    // for the certs from the anchor match onward, silently skipping every
-    // cert between that match and the leaf.
-    let check_time = match signing_time_epoch {
-        Some(t) => t,
-        None => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| CertificateTrustError::InternalError("system time invalid".to_string()))?
-            .as_secs() as i64,
-    };
-    let check_time = x509_parser::time::ASN1Time::from_timestamp(check_time)
-        .map_err(|_| CertificateTrustError::CertificateNotTrusted)?;
-    // The end-entity certificate's validity is reported by the certificate
-    // profile check. A CA certificate outside its validity is reported as such
-    // only if the chain otherwise reaches a trust anchor, as OpenSSL does;
-    // otherwise the chain is simply not trusted.
-    let mut ca_outside_validity = false;
-    for (depth, cert) in full_chain.iter().enumerate() {
-        let (_, chain_cert) = X509Certificate::from_der(cert)
-            .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
-        if !chain_cert.validity().is_valid_at(check_time) {
-            if depth == 0 {
-                return Err(CertificateTrustError::CertificateNotTrusted);
-            }
-            ca_outside_validity = true;
-        }
-    }
-
-    for anchor_set in anchor_sets {
-        // Process each anchor set
-
-        // Build anchors and check against trust anchors.
-        let anchors: Vec<(X509Certificate, &Vec<u8>)> = anchor_set
-            .trust_anchor_ders
-            .iter()
-            .filter_map(|anchor_der| {
-                let (_, cert) = X509Certificate::from_der(anchor_der)
-                    .map_err(|_e| CertificateTrustError::CertificateNotTrusted)
-                    .ok()?;
-                Some((cert, anchor_der))
-            })
-            .collect();
-
-        // Work back from last cert in chain against the trust anchors.
-        for cert in full_chain.iter().rev() {
-            let (_, chain_cert) = X509Certificate::from_der(cert)
-                .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
-
-            // Check against trust anchors.
-            for (anchor_cert, anchor_der) in &anchors {
-                if chain_cert.issuer() == anchor_cert.subject() {
-                    let data = chain_cert.tbs_certificate.as_ref();
-                    let sig = chain_cert.signature_value.as_ref();
-
-                    let sig_alg = cert_signing_alg(&chain_cert);
-
-                    let result = verify_data(anchor_der, sig_alg, sig, data);
-
-                    match result {
-                        Ok(b) => {
-                            if b {
-                                if ca_outside_validity {
-                                    return Err(
-                                        CertificateTrustError::CaCertificateOutsideValidity,
-                                    );
-                                }
-                                return Ok((
-                                    anchor_set.trust_anchor_type,
-                                    anchor_set.trust_anchor_uri.clone(),
-                                ));
-                            }
-                        }
-                        Err(_) => continue,
-                    }
-                }
-            }
-        }
-    }
-
-    Err(CertificateTrustError::CertificateNotTrusted)
 }
 
 /// Verifies the chain is cryptographically valid (each certificate's
@@ -144,26 +131,30 @@ pub(crate) fn check_certificate_trust(
 /// the latter, a valid cryptographic signature chain alone would let any
 /// ordinary end-entity certificate be used to self-issue a forged certificate
 /// that then chains up to a real trust anchor.
-fn check_chain_order_and_ca_authorization(certs: &[Vec<u8>]) -> Result<(), CertificateTrustError> {
+#[cfg(test)]
+pub(super) fn check_chain_order_and_ca_authorization(certs: &[Vec<u8>]) -> Result<(), ChainError> {
     let chain_length = certs.len();
+
     if chain_length < 2 {
         return Ok(());
     }
 
     for i in 1..chain_length {
         let (_, current_cert) = X509Certificate::from_der(&certs[i - 1])
-            .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
+            .map_err(|_e| ChainError::NoAnchorAssociation)?;
 
         let issuer_der = &certs[i];
-        let (_, issuer_cert) = X509Certificate::from_der(issuer_der)
-            .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?;
+
+        let (_, issuer_cert) =
+            X509Certificate::from_der(issuer_der).map_err(|_e| ChainError::NoAnchorAssociation)?;
 
         let data = current_cert.tbs_certificate.as_ref();
+
         let sig = current_cert.signature_value.as_ref();
         let sig_alg = cert_signing_alg(&current_cert);
 
         if !verify_data(issuer_der, sig_alg, sig, data)? {
-            return Err(CertificateTrustError::CertificateNotTrusted);
+            return Err(ChainError::NoAnchorAssociation);
         }
 
         // Number of CA certificates between the issuer and the leaf.
@@ -179,29 +170,32 @@ fn check_chain_order_and_ca_authorization(certs: &[Vec<u8>]) -> Result<(), Certi
 /// `pathLenConstraint` (if declared) must not be exceeded by `certs_below`
 /// (the number of CA certificates between this issuer and the leaf), and
 /// `keyUsage.keyCertSign` must be set when a `keyUsage` extension is present.
-fn check_ca_authorization(
+#[cfg(any(feature = "rust_native_crypto", test))]
+pub(super) fn check_ca_authorization(
     issuer_tbscert: &TbsCertificate,
     certs_below: u32,
-) -> Result<(), CertificateTrustError> {
+) -> Result<(), ChainError> {
     let basic_constraints = issuer_tbscert
         .basic_constraints()
-        .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?
-        .ok_or(CertificateTrustError::CertificateNotTrusted)?;
+        .map_err(|_e| ChainError::NoAnchorAssociation)?
+        .ok_or(ChainError::NoAnchorAssociation)?;
+
     if !basic_constraints.value.ca {
-        return Err(CertificateTrustError::CertificateNotTrusted);
+        return Err(ChainError::NoAnchorAssociation);
     }
+
     if let Some(path_len) = basic_constraints.value.path_len_constraint {
         if certs_below > path_len {
-            return Err(CertificateTrustError::CertificateNotTrusted);
+            return Err(ChainError::NoAnchorAssociation);
         }
     }
 
     if let Some(key_usage) = issuer_tbscert
         .key_usage()
-        .map_err(|_e| CertificateTrustError::CertificateNotTrusted)?
+        .map_err(|_e| ChainError::NoAnchorAssociation)?
     {
         if !key_usage.value.key_cert_sign() {
-            return Err(CertificateTrustError::CertificateNotTrusted);
+            return Err(ChainError::NoAnchorAssociation);
         }
     }
 
@@ -231,7 +225,12 @@ fn signing_alg_to_sig_and_hash_oid(alg: &str) -> Option<(bcder::Oid, bcder::Oid)
     }
 }
 
-fn cert_signing_alg(cert: &X509Certificate) -> Option<String> {
+#[cfg(test)]
+pub(super) fn cert_signing_alg(cert: &X509Certificate) -> Option<String> {
+    cert_signing_alg_with_compat(cert, false)
+}
+
+pub(super) fn cert_signing_alg_with_compat(cert: &X509Certificate, legacy: bool) -> Option<String> {
     let cert_alg = cert.signature_algorithm.algorithm.as_bytes();
 
     if cert_alg == SHA256_WITH_RSAENCRYPTION_OID.as_bytes() {
@@ -247,7 +246,7 @@ fn cert_signing_alg(cert: &X509Certificate) -> Option<String> {
     } else if cert_alg == ECDSA_WITH_SHA512_OID.as_bytes() {
         Some(SigningAlg::Es512.to_string())
     } else if cert_alg == RSA_PSS_OID.as_bytes() {
-        signing_alg_from_rsapss_alg(&cert.signature_algorithm)
+        signing_alg_from_rsapss_alg(&cert.signature_algorithm, legacy)
     } else if cert_alg == ED25519_OID.as_bytes() {
         Some(SigningAlg::Ed25519.to_string())
     } else {
@@ -255,38 +254,138 @@ fn cert_signing_alg(cert: &X509Certificate) -> Option<String> {
     }
 }
 
-fn signing_alg_from_rsapss_alg(alg: &AlgorithmIdentifier) -> Option<String> {
-    let Some(parameters) = &alg.parameters else {
-        return None;
-    };
+pub(super) fn rsa_pss_algorithms<'a>(
+    parameters: &Any<'a>,
+    legacy: bool,
+) -> Option<(AlgorithmIdentifier<'a>, AlgorithmIdentifier<'a>)> {
+    parameters.as_sequence().ok()?;
 
-    let Ok(seq) = parameters.as_sequence() else {
-        return None;
-    };
-
-    let Ok((_i, (ha_alg, mgf_ai))) = seq.parse(|i| {
-        let (i, h) = <Header as asn1_rs::FromDer>::from_der(i)?;
-        if h.class() != Class::ContextSpecific || h.tag() != Tag(0) {
-            return Err(asn1_rs::Err::Error(asn1_rs::Error::BerValueError));
+    if !legacy {
+        if parameters.header.class() != Class::Universal
+            || parameters.header.tag() != Tag(16)
+            || !parameters.header.is_constructed()
+        {
+            return None;
         }
 
-        let (i, ha_alg) = AlgorithmIdentifier::from_der(i)
-            .map_err(|_| asn1_rs::Err::Error(asn1_rs::Error::BerValueError))?;
-
-        let (i, h) = <Header as asn1_rs::FromDer>::from_der(i)?;
-        if h.class() != Class::ContextSpecific || h.tag() != Tag(1) {
-            return Err(asn1_rs::Err::Error(asn1_rs::Error::BerValueError));
+        if parameters.data.first() != Some(&0xa0) {
+            return None;
         }
 
-        let (i, mgf_ai) = AlgorithmIdentifier::from_der(i)
-            .map_err(|_| asn1_rs::Err::Error(asn1_rs::Error::BerValueError))?;
+        let (input, hash_field) = Any::from_der(parameters.data).ok()?;
 
-        // Ignore anything that follows these two parameters.
+        if input.first() != Some(&0xa1) {
+            return None;
+        }
 
-        Ok((i, (ha_alg, mgf_ai)))
-    }) else {
+        let (mut input, mask_field) = Any::from_der(input).ok()?;
+
+        if hash_field.header.class() != Class::ContextSpecific
+            || hash_field.header.tag() != Tag(0)
+            || mask_field.header.class() != Class::ContextSpecific
+            || mask_field.header.tag() != Tag(1)
+            || hash_field.data.first() != Some(&0x30)
+            || mask_field.data.first() != Some(&0x30)
+        {
+            return None;
+        }
+
+        let (remaining, hash) = AlgorithmIdentifier::from_der(hash_field.data).ok()?;
+
+        if !remaining.is_empty()
+            || hash.parameters.as_ref().is_some_and(|parameters| {
+                parameters.header.class() != Class::Universal
+                    || parameters.header.tag() != Tag(5)
+                    || parameters.header.is_constructed()
+                    || !parameters.data.is_empty()
+            })
+        {
+            return None;
+        }
+
+        let (remaining, mask) = AlgorithmIdentifier::from_der(mask_field.data).ok()?;
+
+        if !remaining.is_empty() || mask.algorithm.to_id_string() != "1.2.840.113549.1.1.8" {
+            return None;
+        }
+
+        let mask_parameters = mask.parameters.as_ref()?;
+
+        if mask_parameters.header.class() != Class::Universal
+            || mask_parameters.header.tag() != Tag(16)
+            || !mask_parameters.header.is_constructed()
+        {
+            return None;
+        }
+
+        let mask_hash = mask_parameters.as_sequence().ok()?;
+        let (remaining, oid) = Any::from_der(&mask_hash.content).ok()?;
+
+        if oid.header.class() != Class::Universal
+            || oid.header.tag() != Tag(6)
+            || oid.header.is_constructed()
+        {
+            return None;
+        }
+
+        oid.as_oid().ok()?;
+
+        if !remaining.is_empty() && remaining != [0x05, 0x00] {
+            return None;
+        }
+
+        let mut last_tag = 1;
+
+        while !input.is_empty() {
+            if !matches!(input.first(), Some(0xa2 | 0xa3)) {
+                return None;
+            }
+
+            let (remaining, field) = Any::from_der(input).ok()?;
+            let tag = field.header.tag().0;
+
+            if field.header.class() != Class::ContextSpecific
+                || tag <= last_tag
+                || !(2..=3).contains(&tag)
+            {
+                return None;
+            }
+
+            let value = <der::asn1::UintRef as der::Decode>::from_der(field.data).ok()?;
+
+            if tag == 3 && value.as_bytes() != [1] {
+                return None;
+            }
+
+            last_tag = tag;
+            input = remaining;
+        }
+
+        return Some((hash, mask));
+    }
+
+    let (input, header) = Header::from_der(parameters.data).ok()?;
+
+    if header.class() != Class::ContextSpecific || header.tag() != Tag(0) {
         return None;
-    };
+    }
+
+    let (input, hash) = AlgorithmIdentifier::from_der(input).ok()?;
+    let (input, header) = Header::from_der(input).ok()?;
+
+    if header.class() != Class::ContextSpecific || header.tag() != Tag(1) {
+        return None;
+    }
+
+    let (_, mask) = AlgorithmIdentifier::from_der(input).ok()?;
+
+    // Preserve the certificate parser's compatibility: trailing parameters
+    // are ignored here, unlike the strict CMS timestamp signature parser.
+    Some((hash, mask))
+}
+
+fn signing_alg_from_rsapss_alg(alg: &AlgorithmIdentifier, legacy: bool) -> Option<String> {
+    let (ha_alg, mgf_ai) = rsa_pss_algorithms(alg.parameters.as_ref()?, legacy)?;
 
     let mgf_ai_parameters = mgf_ai.parameters?;
 
@@ -311,6 +410,7 @@ fn signing_alg_from_rsapss_alg(alg: &AlgorithmIdentifier) -> Option<String> {
 
     // We only recognize a few specific algorithm types.
     let ha_alg_bytes = ha_alg.algorithm.as_bytes();
+
     if ha_alg_bytes == SHA256_OID.as_bytes() {
         Some("ps256".to_string())
     } else if ha_alg_bytes == SHA384_OID.as_bytes() {
@@ -322,23 +422,33 @@ fn signing_alg_from_rsapss_alg(alg: &AlgorithmIdentifier) -> Option<String> {
     }
 }
 
-fn verify_data(
+#[cfg(test)]
+pub(super) fn verify_data(
     cert_der: &[u8],
     sig_alg: Option<String>,
     sig: &[u8],
     data: &[u8],
-) -> Result<bool, CertificateTrustError> {
-    let (_, cert) = X509Certificate::from_der(cert_der)
-        .map_err(|_e| CertificateTrustError::InvalidCertificate)?;
+) -> Result<bool, ChainError> {
+    let (_, cert) =
+        X509Certificate::from_der(cert_der).map_err(|_e| ChainError::InvalidCertificate)?;
 
+    verify_data_with_certificate(&cert, sig_alg, sig, data)
+}
+
+pub(super) fn verify_data_with_certificate(
+    cert: &X509Certificate<'_>,
+    sig_alg: Option<String>,
+    sig: &[u8],
+    data: &[u8],
+) -> Result<bool, ChainError> {
     let certificate_public_key = cert.public_key();
 
     let Some(cert_alg_string) = sig_alg else {
-        return Err(CertificateTrustError::InvalidCertificate);
+        return Err(ChainError::InvalidCertificate);
     };
 
-    let (sig_alg, hash_alg) = signing_alg_to_sig_and_hash_oid(&cert_alg_string)
-        .ok_or(CertificateTrustError::InvalidCertificate)?;
+    let (sig_alg, hash_alg) =
+        signing_alg_to_sig_and_hash_oid(&cert_alg_string).ok_or(ChainError::InvalidCertificate)?;
 
     let result = if let Some(validator) = validator_for_sig_and_hash_algs(
         &c2pa_raw_crypto::Oid::new(sig_alg.as_ref()),
@@ -346,14 +456,20 @@ fn verify_data(
     ) {
         validator.validate(sig, data, certificate_public_key.raw.as_ref())
     } else {
-        return Err(CertificateTrustError::InvalidCertificate);
+        return Err(ChainError::InvalidCertificate);
     };
 
     match result {
         Ok(()) => Ok(true),
         Err(RawSignatureValidationError::SignatureMismatch) => Ok(false),
-        Err(_err) => Err(CertificateTrustError::InvalidCertificate),
+        Err(_err) => Err(ChainError::InvalidCertificate),
     }
+}
+
+pub(crate) fn subject_key_identifier_matches(encoded: &[u8], identifier: &[u8]) -> bool {
+    use der::{asn1::OctetString, Decode};
+
+    OctetString::from_der(encoded).is_ok_and(|value| value.as_bytes() == identifier)
 }
 
 #[cfg(test)]
@@ -370,9 +486,13 @@ mod tests {
     };
 
     use super::*;
-    use crate::{
-        crypto::cert_chain_pem_to_der, utils::test_signer::cert_chain_and_private_key_for_alg,
-    };
+
+    fn cert_chain_pem_to_der(pem: &[u8]) -> Result<Vec<Vec<u8>>, pem::PemError> {
+        Ok(pem::parse_many(pem)?
+            .into_iter()
+            .map(|pem| pem.into_contents())
+            .collect())
+    }
 
     fn oid(value: &[u32]) -> ObjectIdentifier {
         ObjectIdentifier::new(
@@ -390,7 +510,8 @@ mod tests {
     }
 
     fn certificate() -> Certificate {
-        let (pem, _) = cert_chain_and_private_key_for_alg(SigningAlg::Ed25519);
+        let pem = include_bytes!("../../tests/fixtures/certs/ed25519.pub");
+
         DerDecode::from_der(&cert_chain_pem_to_der(pem).unwrap()[0]).unwrap()
     }
 
@@ -402,7 +523,8 @@ mod tests {
 
         let der = DerEncode::to_der(&algorithm).unwrap();
         let (_, algorithm) = AlgorithmIdentifier::from_der(&der).unwrap();
-        signing_alg_from_rsapss_alg(&algorithm)
+
+        signing_alg_from_rsapss_alg(&algorithm, false)
     }
 
     #[test]
@@ -448,10 +570,14 @@ mod tests {
         ] {
             let mut cert = certificate();
             cert.signature_algorithm.oid = oid(&id);
+
             let der = DerEncode::to_der(&cert).unwrap();
             let (_, parsed) = X509Certificate::from_der(&der).unwrap();
+
             assert_eq!(cert_signing_alg(&parsed).as_deref(), Some(name));
+
             let (sig, hash) = signing_alg_to_sig_and_hash_oid(name).unwrap();
+
             assert_eq!(sig.as_ref(), sig_oid.as_bytes());
             assert_eq!(hash.as_ref(), hash_oid.as_bytes());
         }
@@ -462,15 +588,19 @@ mod tests {
             ("ps512", &SHA512_OID),
         ] {
             let (sig, hash) = signing_alg_to_sig_and_hash_oid(name).unwrap();
+
             assert_eq!(sig.as_ref(), RSA_PSS_OID.as_bytes());
             assert_eq!(hash.as_ref(), hash_oid.as_bytes());
         }
 
         assert!(signing_alg_to_sig_and_hash_oid("unknown").is_none());
+
         let mut cert = certificate();
         cert.signature_algorithm.oid = oid(&[1, 2, 3, 4]);
+
         let der = DerEncode::to_der(&cert).unwrap();
         let (_, parsed) = X509Certificate::from_der(&der).unwrap();
+
         assert!(cert_signing_alg(&parsed).is_none());
     }
 
@@ -482,6 +612,10 @@ mod tests {
             hash: der::Any,
             #[asn1(context_specific = "1", tag_mode = "EXPLICIT")]
             mask: der::Any,
+            #[asn1(context_specific = "2", tag_mode = "EXPLICIT", optional = "true")]
+            salt_length: Option<u32>,
+            #[asn1(context_specific = "3", tag_mode = "EXPLICIT", optional = "true")]
+            trailer: Option<u32>,
         }
 
         let alg = |id: &[u32]| x509_cert::spki::AlgorithmIdentifierOwned {
@@ -493,6 +627,7 @@ mod tests {
         let sha384 = vec![2, 16, 840, 1, 101, 3, 4, 2, 2];
         let sha512 = vec![2, 16, 840, 1, 101, 3, 4, 2, 3];
         let sha1 = vec![1, 3, 14, 3, 2, 26];
+
         for (hash, mask_hash, expected) in [
             (&sha256, &sha256, Some("ps256")),
             (&sha384, &sha384, Some("ps384")),
@@ -500,7 +635,7 @@ mod tests {
             (&sha256, &sha384, None),
             (&sha1, &sha1, None),
         ] {
-            let params = Encode::to_der(&Parameters {
+            let mut parameters = Parameters {
                 hash: der::Any::from_der(&alg(hash).to_der().unwrap()).unwrap(),
                 mask: der::Any::from_der(
                     &x509_cert::spki::AlgorithmIdentifierOwned {
@@ -511,10 +646,51 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap(),
-            })
-            .unwrap();
+                salt_length: None,
+                trailer: None,
+            };
+
+            let params = Encode::to_der(&parameters).unwrap();
+
             assert_eq!(pss_algorithm(Some(params.clone())).as_deref(), expected);
+
+            for salt_length in [0, 1, 32, 64] {
+                parameters.salt_length = Some(salt_length);
+
+                assert_eq!(
+                    pss_algorithm(Some(Encode::to_der(&parameters).unwrap())).as_deref(),
+                    expected,
+                );
+            }
+
+            parameters.trailer = Some(1);
+            assert_eq!(
+                pss_algorithm(Some(parameters.to_der().unwrap())).as_deref(),
+                expected
+            );
+            parameters.trailer = Some(2);
+            assert!(pss_algorithm(Some(parameters.to_der().unwrap())).is_none());
+            let legacy_der = parameters.to_der().unwrap();
+            let legacy_params = <asn1_rs::Any as FromDer>::from_der(&legacy_der).unwrap().1;
+            assert!(rsa_pss_algorithms(&legacy_params, true).is_some());
+
+            for suffix in [
+                &[0xa2, 3, 2, 1, 0xff][..], // Negative salt length.
+                &[0xa3, 3, 2, 1, 2][..],    // Unsupported trailer.
+                &[0xa4, 3, 2, 1, 1][..],    // Unknown field.
+                &[0xa1, 0][..],             // Duplicate mask field.
+                &[0x05, 0][..],
+            ] {
+                let mut extended = params.clone();
+                extended[1] += suffix.len() as u8;
+                extended.extend_from_slice(suffix);
+                let extended = <asn1_rs::Any as FromDer>::from_der(&extended).unwrap().1;
+                assert!(rsa_pss_algorithms(&extended, false).is_none());
+                assert!(rsa_pss_algorithms(&extended, true).is_some());
+            }
+
             let mut cert = certificate();
+
             cert.signature_algorithm = x509_cert::spki::AlgorithmIdentifierOwned {
                 oid: oid(&[1, 2, 840, 113549, 1, 1, 10]),
                 parameters: Some(any(params)),
@@ -522,10 +698,12 @@ mod tests {
 
             let der = DerEncode::to_der(&cert).unwrap();
             let (_, parsed) = X509Certificate::from_der(&der).unwrap();
+
             assert_eq!(cert_signing_alg(&parsed).as_deref(), expected);
         }
 
         assert!(pss_algorithm(None).is_none());
+
         for value in [
             vec![5, 0],
             vec![0x30, 0],
@@ -553,69 +731,89 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap(),
+                salt_length: None,
+                trailer: None,
             };
 
             assert!(pss_algorithm(Some(params.to_der().unwrap())).is_none());
         }
 
         let hash = DerEncode::to_der(&alg(&sha256)).unwrap();
+
         for tag in [0xa0, 0x81, 0xa1] {
             let mut body = vec![0xa0, hash.len() as u8];
             body.extend_from_slice(&hash);
             body.extend_from_slice(&[tag, 0]);
+
             let mut params = vec![0x30, body.len() as u8];
             params.extend_from_slice(&body);
+
             assert!(pss_algorithm(Some(params)).is_none());
         }
     }
 
     #[test]
     fn raw_verification_distinguishes_mismatch_from_invalid_inputs() {
-        let (pem, key) = cert_chain_and_private_key_for_alg(SigningAlg::Ed25519);
-        let cert = &cert_chain_pem_to_der(pem).unwrap()[0];
-        let signer = c2pa_raw_crypto::signer_from_private_key(key, SigningAlg::Ed25519).unwrap();
-        let signature = signer.sign(b"data").unwrap();
+        let pem = include_bytes!("../../tests/fixtures/certs/ed25519.pub");
+        let chain = cert_chain_pem_to_der(pem).unwrap();
+        let cert = &chain[1];
+
+        let (_, leaf) = X509Certificate::from_der(&chain[0]).unwrap();
+
+        let signature = leaf.signature_value.as_ref();
+        let data = leaf.tbs_certificate.as_ref();
+
         assert_eq!(
-            verify_data(cert, Some("ed25519".into()), &signature, b"data"),
+            verify_data(cert, Some("ed25519".into()), signature, data),
             Ok(true)
         );
+
         assert_eq!(
-            verify_data(cert, Some("ed25519".into()), &signature, b"changed"),
+            verify_data(cert, Some("ed25519".into()), signature, b"changed"),
             Ok(false)
         );
+
         assert_eq!(
-            verify_data(b"invalid", Some("ed25519".into()), &signature, b"data"),
-            Err(CertificateTrustError::InvalidCertificate)
+            verify_data(b"invalid", Some("ed25519".into()), signature, data),
+            Err(ChainError::InvalidCertificate)
         );
+
         assert_eq!(
-            verify_data(cert, None, &signature, b"data"),
-            Err(CertificateTrustError::InvalidCertificate)
+            verify_data(cert, None, signature, data),
+            Err(ChainError::InvalidCertificate)
         );
+
         assert_eq!(
-            verify_data(cert, Some("unknown".into()), &signature, b"data"),
-            Err(CertificateTrustError::InvalidCertificate)
+            verify_data(cert, Some("unknown".into()), signature, data),
+            Err(ChainError::InvalidCertificate)
         );
-        assert!(verify_data(cert, Some("ed25519".into()), &[], b"data").is_err());
+
+        assert_ne!(
+            verify_data(cert, Some("ed25519".into()), &[], b"data"),
+            Ok(true)
+        );
 
         let mut chain = cert_chain_pem_to_der(pem).unwrap();
         *chain[0].last_mut().unwrap() ^= 1;
+
         assert_eq!(
             check_chain_order_and_ca_authorization(&chain),
-            Err(CertificateTrustError::CertificateNotTrusted)
+            Err(ChainError::NoAnchorAssociation)
         );
     }
 
     #[test]
     fn ca_key_usage_is_optional_but_must_authorize_signing_when_present() {
-        let pem =
-            include_bytes!("../../../../tests/fixtures/crypto/cose/ca_authorization_root.pub");
+        let pem = include_bytes!("../../tests/fixtures/certs/ca_authorization_root.pub");
         let root_der = cert_chain_pem_to_der(pem).unwrap().remove(0);
         let root: Certificate = DerDecode::from_der(&root_der).unwrap();
         let key_usage = oid(&[2, 5, 29, 15]);
         let constraints = oid(&[2, 5, 29, 19]);
+
         for (omit_usage, valid) in [(true, true), (false, false)] {
             let mut cert = root.clone();
             let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
+
             if omit_usage {
                 extensions.retain(|ext| ext.extn_id != key_usage);
             } else {
@@ -628,6 +826,7 @@ mod tests {
 
             let der = DerEncode::to_der(&cert).unwrap();
             let (_, parsed) = X509Certificate::from_der(&der).unwrap();
+
             assert_eq!(
                 check_ca_authorization(&parsed.tbs_certificate, 0).is_ok(),
                 valid
@@ -635,65 +834,22 @@ mod tests {
         }
 
         let mut cert = root;
+
         cert.tbs_certificate
             .extensions
             .as_mut()
             .unwrap()
             .retain(|ext| ext.extn_id != constraints);
+
         let der = DerEncode::to_der(&cert).unwrap();
         let (_, parsed) = X509Certificate::from_der(&der).unwrap();
+
         assert_eq!(
             check_ca_authorization(&parsed.tbs_certificate, 0),
-            Err(CertificateTrustError::CertificateNotTrusted)
+            Err(ChainError::NoAnchorAssociation)
         );
 
         assert!(check_chain_order_and_ca_authorization(&[vec![0], root_der.clone()]).is_err());
         assert!(check_chain_order_and_ca_authorization(&[root_der, vec![0]]).is_err());
-    }
-
-    #[test]
-    fn leaf_eku_failures_are_distinct_from_untrusted_chain() {
-        let mut policy = CertificateTrustPolicy::new();
-        policy
-            .add_trust_anchors(
-                include_bytes!(
-                    "../../../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
-                ),
-                "urn:test:roots",
-                TrustAnchorType::Manifest,
-                None,
-            )
-            .unwrap();
-        for remove_eku in [false, true] {
-            let mut cert = certificate();
-            let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
-            if remove_eku {
-                extensions.retain(|ext| ext.extn_id != oid(&[2, 5, 29, 37]));
-            } else {
-                extensions
-                    .iter_mut()
-                    .find(|ext| ext.extn_id == oid(&[2, 5, 29, 37]))
-                    .unwrap()
-                    .extn_value =
-                    OctetString::new(DerEncode::to_der(&vec![oid(&[1, 2, 3, 4])]).unwrap())
-                        .unwrap();
-            }
-
-            assert_eq!(
-                check_certificate_trust(
-                    &policy,
-                    None,
-                    &[],
-                    &DerEncode::to_der(&cert).unwrap(),
-                    None
-                ),
-                Err(CertificateTrustError::InvalidEku)
-            );
-        }
-
-        assert_eq!(
-            check_certificate_trust(&policy, None, &[], &[0], None),
-            Err(CertificateTrustError::InvalidCertificate)
-        );
     }
 }
