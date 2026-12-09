@@ -27,9 +27,11 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
+#[cfg(any(test, feature = "sdk-compat"))]
+use crate::x509::ParsedCertificate;
 use crate::{
     ocsp::asn1::{BasicOcspResponse, CertId, CertStatus, OcspResponseStatus, ResponderId},
-    x509::{chain::ParsedChain, ParsedCertificate},
+    x509::chain::ParsedChain,
 };
 
 mod asn1;
@@ -165,7 +167,42 @@ impl<'response_der> ParsedOcspResponse<'response_der> {
         self,
         signing_chain: &[Vec<u8>],
     ) -> Result<SignatureVerifiedOcspResponse<'response_der>, VerificationError> {
-        self.verify_signature_inner(signing_chain.iter().map(Vec::as_slice), None)
+        let certificates = if let Some(certificates) = self.verify_embedded_responder()? {
+            if signing_chain.get(1) == certificates.first()
+                && !signing_chain
+                    .first()
+                    .is_some_and(|leaf| certificate_issued_by(leaf, &certificates[0]))
+            {
+                return Err(VerificationError::UnauthenticatedResponse);
+            }
+
+            certificates
+        } else {
+            let issuer_der = signing_chain
+                .get(1)
+                .ok_or(VerificationError::MissingIssuer)?;
+            let (remaining, issuer) = X509Certificate::from_der(issuer_der)
+                .map_err(|_| VerificationError::InvalidCertificate)?;
+
+            if !remaining.is_empty() {
+                return Err(VerificationError::InvalidCertificate);
+            }
+
+            if !signing_chain
+                .first()
+                .is_some_and(|leaf| certificate_issued_by(leaf, issuer_der))
+            {
+                return Err(VerificationError::UnauthenticatedResponse);
+            }
+
+            self.verify_issuer_signature(&issuer)?;
+            signing_chain[1..].to_vec()
+        };
+
+        Ok(SignatureVerifiedOcspResponse {
+            parsed: self,
+            certificates,
+        })
     }
 
     /// Authenticate a response using an already parsed signing chain.
@@ -183,14 +220,55 @@ impl<'response_der> ParsedOcspResponse<'response_der> {
         self,
         signing_chain: &ParsedChain<'_>,
     ) -> Result<SignatureVerifiedOcspResponse<'response_der>, VerificationError> {
-        self.verify_signature_inner(signing_chain.certificates(), Some(signing_chain))
+        let embedded = self.verify_embedded_responder()?;
+        let issuer_der = signing_chain.certificates().nth(1);
+
+        if embedded.is_none()
+            || issuer_der
+                == embedded
+                    .as_ref()
+                    .and_then(|certs| certs.first().map(Vec::as_slice))
+        {
+            let issuer_der = issuer_der.ok_or(VerificationError::MissingIssuer)?;
+
+            // Fallback parse failures differ from rejection of an embedded issuer.
+            let issuer = signing_chain
+                .parsed_certificate(1)
+                .ok()
+                .filter(|issuer| issuer.parsed().as_ref().len() == issuer_der.len())
+                .ok_or(if embedded.is_some() {
+                    VerificationError::UnauthenticatedResponse
+                } else {
+                    VerificationError::InvalidCertificate
+                })?;
+            let leaf = signing_chain.leaf();
+
+            if leaf.parsed().as_ref().len() != leaf.certificate_der().len()
+                || !leaf.is_issued_by(issuer)
+            {
+                return Err(VerificationError::UnauthenticatedResponse);
+            }
+
+            if embedded.is_none() {
+                self.verify_issuer_signature(issuer.parsed())?;
+            }
+        }
+
+        let certificates = embedded.unwrap_or_else(|| {
+            signing_chain
+                .certificates()
+                .skip(1)
+                .map(<[u8]>::to_vec)
+                .collect()
+        });
+
+        Ok(SignatureVerifiedOcspResponse {
+            parsed: self,
+            certificates,
+        })
     }
 
-    fn verify_signature_inner<'chain_der>(
-        self,
-        signing_chain: impl Iterator<Item = &'chain_der [u8]> + Clone,
-        parsed_chain: Option<&ParsedChain<'chain_der>>,
-    ) -> Result<SignatureVerifiedOcspResponse<'response_der>, VerificationError> {
+    fn verify_embedded_responder(&self) -> Result<Option<Vec<Vec<u8>>>, VerificationError> {
         let mut certificates = self
             .basic
             .certs
@@ -229,57 +307,27 @@ impl<'response_der> ParsedOcspResponse<'response_der> {
         if let Some(index) = responder_index {
             let responder = certificates.remove(index);
             certificates.insert(0, responder);
+
+            Ok(Some(certificates))
         } else {
-            let issuer_der = signing_chain
-                .clone()
-                .nth(1)
-                .ok_or(VerificationError::MissingIssuer)?;
-
-            let decoded_issuer;
-            let issuer = if let Some(chain) = parsed_chain {
-                let issuer = chain
-                    .parsed_certificate(1)
-                    .map_err(|_| VerificationError::InvalidCertificate)?;
-
-                if issuer.parsed().as_ref().len() != issuer_der.len() {
-                    return Err(VerificationError::InvalidCertificate);
-                }
-
-                issuer.parsed()
-            } else {
-                let (remaining, issuer) = X509Certificate::from_der(issuer_der)
-                    .map_err(|_| VerificationError::InvalidCertificate)?;
-
-                if !remaining.is_empty() {
-                    return Err(VerificationError::InvalidCertificate);
-                }
-
-                decoded_issuer = issuer;
-                &decoded_issuer
-            };
-
-            if !signing_chain_issued_by(&signing_chain, parsed_chain, issuer_der)
-                || !responder_id_matches(responder_id, issuer)
-            {
-                return Err(VerificationError::UnauthenticatedResponse);
-            }
-
-            self.validate_signature_with_key(&signature, issuer.public_key().raw)
-                .map_err(|_| VerificationError::UnauthenticatedResponse)?;
-
-            certificates = signing_chain.clone().skip(1).map(<[u8]>::to_vec).collect();
+            Ok(None)
         }
+    }
 
-        if signing_chain.clone().nth(1) == certificates.first().map(Vec::as_slice)
-            && !signing_chain_issued_by(&signing_chain, parsed_chain, &certificates[0])
-        {
+    fn verify_issuer_signature(
+        &self,
+        issuer: &X509Certificate<'_>,
+    ) -> Result<(), VerificationError> {
+        if !responder_id_matches(&self.basic.tbs_response_data.responder_id, issuer) {
             return Err(VerificationError::UnauthenticatedResponse);
         }
 
-        Ok(SignatureVerifiedOcspResponse {
-            parsed: self,
-            certificates,
-        })
+        let signature = bcder::OctetString::new(bytes::Bytes::copy_from_slice(
+            self.basic.signature.raw_bytes(),
+        ));
+
+        self.validate_signature_with_key(&signature, issuer.public_key().raw)
+            .map_err(|_| VerificationError::UnauthenticatedResponse)
     }
 
     fn validate_signature_with_key(
@@ -479,6 +527,7 @@ fn status_time(time: &asn1::OcspGeneralizedTime) -> Result<OffsetDateTime, Inval
     Ok(time.datetime)
 }
 
+#[cfg(any(test, feature = "sdk-compat"))]
 pub(crate) fn certificate_issued_by(cert_der: &[u8], issuer_der: &[u8]) -> bool {
     let (Ok(cert), Ok(issuer)) = (
         ParsedCertificate::from_der(cert_der),
@@ -488,29 +537,6 @@ pub(crate) fn certificate_issued_by(cert_der: &[u8], issuer_der: &[u8]) -> bool 
     };
 
     cert.is_issued_by(&issuer)
-}
-
-fn signing_chain_issued_by<'chain_der>(
-    signing_chain: &(impl Iterator<Item = &'chain_der [u8]> + Clone),
-    parsed_chain: Option<&ParsedChain<'chain_der>>,
-    issuer_der: &[u8],
-) -> bool {
-    if let Some(chain) = parsed_chain {
-        let Ok(issuer) = chain.parsed_certificate(1) else {
-            return false;
-        };
-
-        let leaf = chain.leaf();
-
-        leaf.parsed().as_ref().len() == leaf.certificate_der().len()
-            && issuer.parsed().as_ref().len() == issuer.certificate_der().len()
-            && leaf.is_issued_by(issuer)
-    } else {
-        signing_chain
-            .clone()
-            .next()
-            .is_some_and(|leaf| certificate_issued_by(leaf, issuer_der))
-    }
 }
 
 fn responder_id_matches(id: &ResponderId, cert: &X509Certificate<'_>) -> bool {

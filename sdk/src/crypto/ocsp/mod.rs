@@ -816,6 +816,15 @@ mod tests {
         let mut leaf = Certificate::from_der(&responder.chain[0]).unwrap();
         leaf.signature = x509_cert::der::asn1::BitString::from_bytes(&[0; 64]).unwrap();
         let chain = vec![leaf.to_der().unwrap(), responder.chain[1].clone()];
+        let context =
+            contentauth_pki::x509::chain::ParsedChain::from_der(&chain[0], &chain[1..]).unwrap();
+
+        assert!(matches!(
+            contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
+                .unwrap()
+                .verify_signature(&context),
+            Err(contentauth_pki::ocsp::VerificationError::UnauthenticatedResponse)
+        ));
 
         assert!(matches!(
             contentauth_pki::sdk_compat::verify_ocsp_signature(
