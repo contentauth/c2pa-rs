@@ -834,6 +834,11 @@ mod tests {
     fn issuer_signed_response_without_certs_authenticates_both_responder_ids() {
         let responder = IssuerResponder::new();
         let now = time::macros::datetime!(2025-03-08 00:00:00 UTC);
+        let signing_chain = contentauth_pki::x509::chain::ParsedChain::from_der(
+            &responder.chain[0],
+            &responder.chain[1..],
+        )
+        .unwrap();
 
         for by_name in [false, true] {
             for certs in [
@@ -849,6 +854,26 @@ mod tests {
                     .unwrap()
                     .verify_signature(&responder.chain)
                     .unwrap();
+
+                let typed = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
+                    .unwrap()
+                    .verify_signature_with_chain(&signing_chain)
+                    .unwrap();
+
+                assert_eq!(
+                    typed.responder_certificates(),
+                    verified.responder_certificates()
+                );
+                assert_eq!(
+                    typed
+                        .responses_for_chain(&signing_chain)
+                        .next()
+                        .unwrap()
+                        .claims()
+                        .status()
+                        .unwrap(),
+                    contentauth_pki::ocsp::ClaimedStatus::Good
+                );
 
                 assert_eq!(verified.responder_certificates()[0], responder.chain[1]);
                 assert_eq!(
@@ -873,6 +898,35 @@ mod tests {
                 assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
                 assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
             }
+        }
+
+        let der = responder.sign(responder.basic_response(false));
+
+        for (index, expected) in [
+            (
+                0,
+                contentauth_pki::ocsp::VerificationError::UnauthenticatedResponse,
+            ),
+            (
+                1,
+                contentauth_pki::ocsp::VerificationError::InvalidCertificate,
+            ),
+        ] {
+            let mut trailing = responder.chain.clone();
+            trailing[index].extend_from_slice(&[0xde, 0xad]);
+            let context =
+                contentauth_pki::sdk_compat::parse_chain(&trailing[0], &trailing[1..]).unwrap();
+            let typed = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
+                .unwrap()
+                .verify_signature_with_chain(&context);
+            let raw = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
+                .unwrap()
+                .verify_signature(&trailing);
+
+            let typed_error = typed.err();
+
+            assert_eq!(typed_error, raw.err());
+            assert_eq!(typed_error, Some(expected));
         }
     }
 

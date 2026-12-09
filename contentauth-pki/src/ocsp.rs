@@ -29,7 +29,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::{
     ocsp::asn1::{BasicOcspResponse, CertId, CertStatus, OcspResponseStatus, ResponderId},
-    x509::ParsedCertificate,
+    x509::{chain::ParsedChain, ParsedCertificate},
 };
 
 mod asn1;
@@ -167,9 +167,34 @@ impl<'response_der> ParsedOcspResponse<'response_der> {
     /// certificates. Direct issuance of `signing_chain[0]` and CA authority are
     /// checked in that case. Neither this chain nor embedded certificates are
     /// implicitly trusted, and delegated role/profile checks remain host-side.
+    ///
+    /// This compatibility entry point retains lazy handling of missing and
+    /// malformed chain inputs. Prefer [`Self::verify_signature_with_chain`]
+    /// when the host already has a parsed signing chain.
     pub fn verify_signature(
         self,
         signing_chain: &[Vec<u8>],
+    ) -> Result<SignatureVerifiedOcspResponse<'response_der>, VerificationError> {
+        self.verify_signature_inner(signing_chain.iter().map(Vec::as_slice), None)
+    }
+
+    /// Authenticate a response using an already parsed signing chain.
+    ///
+    /// Reuses parsed leaf and issuer certificates without checking the signing
+    /// chain's trust, profile, or validity. Embedded responder candidates remain
+    /// unordered and untrusted. OCSP's existing strict certificate-encoding and
+    /// direct-issuance checks also apply to SDK compatibility-parsed chains.
+    pub fn verify_signature_with_chain(
+        self,
+        signing_chain: &ParsedChain<'_>,
+    ) -> Result<SignatureVerifiedOcspResponse<'response_der>, VerificationError> {
+        self.verify_signature_inner(signing_chain.certificates(), Some(signing_chain))
+    }
+
+    fn verify_signature_inner<'chain_der>(
+        self,
+        signing_chain: impl Iterator<Item = &'chain_der [u8]> + Clone,
+        parsed_chain: Option<&ParsedChain<'chain_der>>,
     ) -> Result<SignatureVerifiedOcspResponse<'response_der>, VerificationError> {
         let mut certificates = self
             .basic
@@ -211,20 +236,35 @@ impl<'response_der> ParsedOcspResponse<'response_der> {
             certificates.insert(0, responder);
         } else {
             let issuer_der = signing_chain
-                .get(1)
+                .clone()
+                .nth(1)
                 .ok_or(VerificationError::MissingIssuer)?;
 
-            let (remaining, issuer) = X509Certificate::from_der(issuer_der)
-                .map_err(|_| VerificationError::InvalidCertificate)?;
+            let decoded_issuer;
+            let issuer = if let Some(chain) = parsed_chain {
+                let issuer = chain
+                    .parsed_certificate(1)
+                    .map_err(|_| VerificationError::InvalidCertificate)?;
 
-            if !remaining.is_empty() {
-                return Err(VerificationError::InvalidCertificate);
-            }
+                if issuer.parsed().as_ref().len() != issuer_der.len() {
+                    return Err(VerificationError::InvalidCertificate);
+                }
 
-            if !signing_chain
-                .first()
-                .is_some_and(|leaf| certificate_issued_by(leaf, issuer_der))
-                || !responder_id_matches(responder_id, &issuer)
+                issuer.parsed()
+            } else {
+                let (remaining, issuer) = X509Certificate::from_der(issuer_der)
+                    .map_err(|_| VerificationError::InvalidCertificate)?;
+
+                if !remaining.is_empty() {
+                    return Err(VerificationError::InvalidCertificate);
+                }
+
+                decoded_issuer = issuer;
+                &decoded_issuer
+            };
+
+            if !signing_chain_issued_by(&signing_chain, parsed_chain, issuer_der)
+                || !responder_id_matches(responder_id, issuer)
             {
                 return Err(VerificationError::UnauthenticatedResponse);
             }
@@ -232,13 +272,11 @@ impl<'response_der> ParsedOcspResponse<'response_der> {
             self.validate_signature_with_key(&signature, issuer.public_key().raw)
                 .map_err(|_| VerificationError::UnauthenticatedResponse)?;
 
-            certificates = signing_chain[1..].to_vec();
+            certificates = signing_chain.clone().skip(1).map(<[u8]>::to_vec).collect();
         }
 
-        if signing_chain.get(1) == certificates.first()
-            && !signing_chain
-                .first()
-                .is_some_and(|leaf| certificate_issued_by(leaf, &certificates[0]))
+        if signing_chain.clone().nth(1) == certificates.first().map(Vec::as_slice)
+            && !signing_chain_issued_by(&signing_chain, parsed_chain, &certificates[0])
         {
             return Err(VerificationError::UnauthenticatedResponse);
         }
@@ -308,6 +346,9 @@ impl<'response_der> SignatureVerifiedOcspResponse<'response_der> {
     /// no matching claim, not a Good status. Binding does not prove trust or
     /// delegated authority. Status times are decoded lazily so the host can
     /// retain its existing error and time-filtering precedence.
+    ///
+    /// This compatibility entry point accepts raw chain inputs. Prefer
+    /// [`Self::responses_for_chain`] to reuse a parsed signing chain.
     pub fn responses_for_certificate<'response>(
         &'response self,
         signing_chain: &'response [Vec<u8>],
@@ -318,6 +359,39 @@ impl<'response_der> SignatureVerifiedOcspResponse<'response_der> {
             .responses
             .iter()
             .filter(move |response| response.cert_id.matches_signer(signing_chain))
+            .map(|response| CertificateBoundResponse {
+                claim: SingleResponse { response },
+            })
+    }
+
+    /// Authenticated claims bound to the leaf and issuer of a parsed chain.
+    ///
+    /// Reuses the parsed certificates for serial and issuer-hash matching.
+    /// Missing or malformed issuers produce no matching claim. No trust,
+    /// delegated authority, freshness, or host acceptance is established.
+    pub fn responses_for_chain<'response, 'chain_der>(
+        &'response self,
+        signing_chain: &'response ParsedChain<'chain_der>,
+    ) -> impl Iterator<Item = CertificateBoundResponse<'response>>
+           + use<'response, 'chain_der, 'response_der> {
+        self.parsed
+            .basic
+            .tbs_response_data
+            .responses
+            .iter()
+            .filter(move |response| {
+                let Ok(issuer) = signing_chain.parsed_certificate(1) else {
+                    return false;
+                };
+
+                let leaf = signing_chain.leaf();
+
+                leaf.parsed().as_ref().len() == leaf.certificate_der().len()
+                    && issuer.parsed().as_ref().len() == issuer.certificate_der().len()
+                    && response
+                        .cert_id
+                        .matches_certificates(leaf.parsed(), issuer.parsed())
+            })
             .map(|response| CertificateBoundResponse {
                 claim: SingleResponse { response },
             })
@@ -421,6 +495,29 @@ pub(crate) fn certificate_issued_by(cert_der: &[u8], issuer_der: &[u8]) -> bool 
     cert.is_issued_by(&issuer)
 }
 
+fn signing_chain_issued_by<'chain_der>(
+    signing_chain: &(impl Iterator<Item = &'chain_der [u8]> + Clone),
+    parsed_chain: Option<&ParsedChain<'chain_der>>,
+    issuer_der: &[u8],
+) -> bool {
+    if let Some(chain) = parsed_chain {
+        let Ok(issuer) = chain.parsed_certificate(1) else {
+            return false;
+        };
+
+        let leaf = chain.leaf();
+
+        leaf.parsed().as_ref().len() == leaf.certificate_der().len()
+            && issuer.parsed().as_ref().len() == issuer.certificate_der().len()
+            && leaf.is_issued_by(issuer)
+    } else {
+        signing_chain
+            .clone()
+            .next()
+            .is_some_and(|leaf| certificate_issued_by(leaf, issuer_der))
+    }
+}
+
 fn responder_id_matches(id: &ResponderId, cert: &X509Certificate<'_>) -> bool {
     match id {
         ResponderId::ByName(name) => name.to_der().is_ok_and(|name| {
@@ -455,11 +552,19 @@ impl CertId {
             return false;
         };
 
+        subject_remaining.is_empty()
+            && issuer_remaining.is_empty()
+            && self.matches_certificates(&subject, &issuer)
+    }
+
+    fn matches_certificates(
+        &self,
+        subject: &X509Certificate<'_>,
+        issuer: &X509Certificate<'_>,
+    ) -> bool {
         // serialNumber identifies the end-entity certificate.
-        if !subject_remaining.is_empty()
-            || !issuer_remaining.is_empty()
-            || x509_parser::num_bigint::BigInt::from_signed_bytes_be(self.serial_number.as_bytes())
-                != x509_parser::num_bigint::BigInt::from_signed_bytes_be(subject.raw_serial())
+        if x509_parser::num_bigint::BigInt::from_signed_bytes_be(self.serial_number.as_bytes())
+            != x509_parser::num_bigint::BigInt::from_signed_bytes_be(subject.raw_serial())
         {
             return false;
         }
@@ -583,6 +688,87 @@ mod tests {
             damaged.verify_signature(&signing_chain),
             Err(VerificationError::UnauthenticatedResponse)
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn parsed_chain_reuses_signing_certificates_for_signature_and_binding() -> TestResult {
+        let chain = chain()?;
+        let context = ParsedChain::from_der(&chain[0], &chain[1..])?;
+        let raw = ParsedOcspResponse::from_der(GOOD)?.verify_signature(&chain)?;
+        let typed = ParsedOcspResponse::from_der(GOOD)?.verify_signature_with_chain(&context)?;
+
+        assert_eq!(typed.response_der(), raw.response_der());
+        assert_eq!(typed.responder_certificates(), raw.responder_certificates());
+
+        let raw_claim = raw
+            .responses_for_certificate(&chain)
+            .next()
+            .ok_or("missing raw-chain claim")?;
+        let typed_claim = typed
+            .responses_for_chain(&context)
+            .next()
+            .ok_or("missing parsed-chain claim")?;
+
+        assert_eq!(typed_claim.claims().status()?, raw_claim.claims().status()?);
+        assert_eq!(
+            typed_claim.claims().certificate_serial_number(),
+            raw_claim.claims().certificate_serial_number()
+        );
+
+        let leaf_only = ParsedChain::from_der(&chain[0], &[])?;
+
+        assert_eq!(typed.responses_for_chain(&leaf_only).count(), 0);
+
+        let mut no_embedded_signer = ParsedOcspResponse::from_der(GOOD)?;
+        no_embedded_signer.basic.certs = None;
+
+        assert!(matches!(
+            no_embedded_signer.verify_signature_with_chain(&leaf_only),
+            Err(VerificationError::MissingIssuer)
+        ));
+
+        let mut damaged = ParsedOcspResponse::from_der(GOOD)?;
+        damaged.basic.signature = der::asn1::BitString::from_bytes(&[0; 64])?;
+
+        assert!(matches!(
+            damaged.verify_signature_with_chain(&context),
+            Err(VerificationError::UnauthenticatedResponse)
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn raw_chain_compatibility_does_not_eagerly_parse_unused_certificates() -> TestResult {
+        let chain = chain()?;
+        let malformed = [chain[0].clone(), vec![0xde, 0xad]];
+        let verified = ParsedOcspResponse::from_der(GOOD)?.verify_signature(&malformed)?;
+
+        assert_eq!(verified.responses_for_certificate(&malformed).count(), 0);
+        assert!(ParsedOcspResponse::from_der(GOOD)?
+            .verify_signature(&[])
+            .is_ok());
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "sdk-compat")]
+    fn parsed_compatibility_chain_retains_ocsp_trailing_der_rejection() -> TestResult {
+        let chain = chain()?;
+
+        for index in [0, 1] {
+            let mut trailing = chain.clone();
+            trailing[index].extend_from_slice(&[0xde, 0xad]);
+            let context = crate::sdk_compat::parse_chain(&trailing[0], &trailing[1..])?;
+            let verified =
+                ParsedOcspResponse::from_der(GOOD)?.verify_signature_with_chain(&context)?;
+
+            assert_eq!(verified.responses_for_chain(&context).count(), 0);
+            assert_eq!(verified.responses_for_certificate(&trailing).count(), 0);
+        }
 
         Ok(())
     }

@@ -152,14 +152,15 @@ codes.
 ## OCSP boundary
 
 `ocsp::ParsedOcspResponse::from_der` decodes claims without authenticating them.
-`verify_signature` returns a distinct `SignatureVerifiedOcspResponse`, selecting
+`verify_signature_with_chain(&ParsedChain)` returns a distinct
+`SignatureVerifiedOcspResponse`, selecting
 an embedded responder by ID and signature rather than certificate order. An
 issuing CA can sign without embedded certificates; its direct issuance of the
 host's leaf, signature, and CA authority are checked with
 `x509::ParsedCertificate::is_issued_by`. That check is reusable for delegated
 issuance, but establishes no profile, validity time, path trust, or role policy.
 
-`responses_for_certificate` returns `CertificateBoundResponse` values only for
+`responses_for_chain(&ParsedChain)` returns `CertificateBoundResponse` values only for
 matching serial numbers, issuer-name hashes, and issuer-key hashes (the existing
 SHA-1/SHA-256 support). Unverified `SingleResponse` claims cannot construct that
 evidence. Neither evidence type means Good is accepted, fresh, trusted, or valid
@@ -167,6 +168,13 @@ for a host-selected role. ASN.1 codecs remain private. The SDK's delegated-issua
 adapter uses the existing feature-gated `sdk_compat::parse_certificate` to retain
 legacy trailing-certificate-byte acceptance; normal `ParsedCertificate::from_der`
 remains strict. No additional compatibility API or deprecation is introduced.
+
+Both entry points reuse the parsed signing leaf and issuer. Responder candidates
+remain DER collections, not a `ParsedChain`: their order does not establish a
+certificate path. The slice-based `verify_signature` and
+`responses_for_certificate` entry points remain available for compatibility.
+The SDK retains those paths where eagerly constructing a chain would change
+missing/malformed-input handling or error precedence.
 
 OCSP `ParseError` and `VerificationError` are non-exhaustive. Hosts must handle
 future categories without treating them as authenticated evidence or acceptance.
@@ -188,15 +196,15 @@ codec and test-only response builders/calendar regressions, without adding publi
 low-level types or a response-codec compatibility bridge.
 
 ```rust
-use contentauth_pki::ocsp::ParsedOcspResponse;
+use contentauth_pki::{ocsp::ParsedOcspResponse, x509::chain::ParsedChain};
 
-fn inspect(response: &[u8], signing_chain: &[Vec<u8>])
+fn inspect(response: &[u8], signing_chain: &ParsedChain<'_>)
     -> Result<(), Box<dyn std::error::Error>>
 {
     let parsed = ParsedOcspResponse::from_der(response)?;
-    let signed = parsed.verify_signature(signing_chain)?;
+    let signed = parsed.verify_signature_with_chain(signing_chain)?;
 
-    for bound in signed.responses_for_certificate(signing_chain) {
+    for bound in signed.responses_for_chain(signing_chain) {
         let claim = bound.claims();
         let _status = claim.status()?;
         let _this_update = claim.this_update()?;

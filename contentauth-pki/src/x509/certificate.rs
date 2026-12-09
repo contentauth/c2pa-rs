@@ -199,7 +199,7 @@ impl<'a> ParsedCertificate<'a> {
             .is_ok()
     }
 
-    pub(super) fn parsed(&self) -> &X509Certificate<'a> {
+    pub(crate) fn parsed(&self) -> &X509Certificate<'a> {
         &self.certificate
     }
 }
