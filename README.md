@@ -24,7 +24,7 @@ You can also read the documentation directly in GitHub:
 - [Using working stores and archives](https://github.com/contentauth/c2pa-rs/blob/main/docs/working-stores.md)
 - [Using the embeddable API](https://github.com/contentauth/c2pa-rs/blob/main/docs/embeddable-api.md) that provides explicit control over how a C2PA manifest is embedded into an asset.
 - [Progress and cancellation API](https://github.com/contentauth/c2pa-rs/blob/main/docs/progress_callbacks.md)
-- [Changelog](https://github.com/contentauth/c2pa-rs/blob/main/CHANGELOG.md)
+- [Changelog](https://github.com/contentauth/c2pa-rs/blob/stable/CHANGELOG.md) (NOTE: Refer to the Changelog on the `stable` branch, not `main`.)
 - [Contributing to the project](https://github.com/contentauth/c2pa-rs/blob/main/docs/project-contributions.md)
 
 - [C2PA Tool](https://github.com/contentauth/c2patool) (`c2patool`) now lives in its own repository.
