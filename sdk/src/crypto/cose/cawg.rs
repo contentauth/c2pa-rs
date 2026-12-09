@@ -535,11 +535,12 @@ mod tests {
         let der = rasn::der::encode(&certificate(&[SMIME_POLICIES[0]], &[EMAIL])).unwrap();
         let policy = CertificateTrustPolicy::default();
 
-        let cutoff = time::Date::from_calendar_date(2028, time::Month::January, 1)
+        let cutoff = chrono::NaiveDate::from_ymd_opt(2028, 1, 1)
             .unwrap()
-            .midnight()
-            .assume_utc()
-            .unix_timestamp();
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
 
         for now in [
             1_806_537_600, // The former cutoff: 1 April 2027, in UTC.
