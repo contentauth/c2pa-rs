@@ -36,7 +36,6 @@ pub(crate) use x509_ocsp::{OcspResponse as Response, OcspResponseStatus, Respond
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OcspGeneralizedTime {
     value: Vec<u8>,
-
     pub(crate) datetime: OffsetDateTime,
 }
 
@@ -113,9 +112,7 @@ impl EncodeValue for OcspGeneralizedTime {
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct BasicOcspResponse {
     pub(crate) tbs_response_data: ResponseData,
-
     pub(crate) signature_algorithm: AlgorithmIdentifierOwned,
-
     pub(crate) signature: BitString,
 
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
@@ -141,9 +138,7 @@ pub(crate) struct ResponseData {
     pub(crate) version: Option<Int>,
 
     pub(crate) responder_id: ResponderId,
-
     pub(crate) produced_at: OcspGeneralizedTime,
-
     pub(crate) responses: Vec<SingleResponse>,
 
     #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
@@ -153,9 +148,7 @@ pub(crate) struct ResponseData {
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct SingleResponse {
     pub(crate) cert_id: CertId,
-
     pub(crate) cert_status: CertStatus,
-
     pub(crate) this_update: OcspGeneralizedTime,
 
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
@@ -168,11 +161,8 @@ pub(crate) struct SingleResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct CertId {
     pub(crate) hash_algorithm: AlgorithmIdentifierOwned,
-
     pub(crate) issuer_name_hash: OctetString,
-
     pub(crate) issuer_key_hash: OctetString,
-
     pub(crate) serial_number: Int,
 }
 
