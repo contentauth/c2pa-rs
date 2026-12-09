@@ -24,7 +24,7 @@ You can also read the documentation directly in GitHub:
 - [Using working stores and archives](https://github.com/contentauth/c2pa-rs/blob/main/docs/working-stores.md)
 - [Using the embeddable API](https://github.com/contentauth/c2pa-rs/blob/main/docs/embeddable-api.md) that provides explicit control over how a C2PA manifest is embedded into an asset.
 - [Progress and cancellation API](https://github.com/contentauth/c2pa-rs/blob/main/docs/progress_callbacks.md)
-- [Release notes](https://github.com/contentauth/c2pa-rs/blob/main/docs/release-notes.md)
+- [Changelog](https://github.com/contentauth/c2pa-rs/blob/main/CHANGELOG.md)
 - [Contributing to the project](https://github.com/contentauth/c2pa-rs/blob/main/docs/project-contributions.md)
 
 - [C2PA Tool](https://github.com/contentauth/c2patool) (`c2patool`) now lives in its own repository.
@@ -67,11 +67,11 @@ This lets us keep moving quickly before 1.0 while giving you a predictable sched
 Every change lands on `main` first and is then brought onto `stable` for release, so `main` is always the superset of what has shipped.
 
 > [!NOTE]
-> The library supports [C2PA v2 claims](https://c2pa.org/specifications/specifications/2.4/specs/C2PA_Specification.html#_claims) by default, and signing deprecated v1 claims was removed in 0.93.0. For details, see [C2PA v2 claims](docs/release-notes.md#c2pa-v2-claims).
+> The library supports [C2PA v2 claims](https://c2pa.org/specifications/specifications/2.4/specs/C2PA_Specification.html#_claims) by default, and signing deprecated v1 claims was removed in 0.93.0. For details, see [C2PA v2 claims](CHANGELOG.md#v1-claim-signing-removed).
 
 ### New API
 
-The current release API replaces old methods of reading and writing C2PA data, which are deprecated. See the [release notes](docs/release-notes.md) for more information.
+The current release API replaces old methods of reading and writing C2PA data, which are deprecated. See the [changelog](CHANGELOG.md) for more information.
 
 ### Context API for configuration
 
