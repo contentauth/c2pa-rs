@@ -36,8 +36,8 @@ use crate::{
     validation_status,
 };
 
-// The first instant outside 31 March 2027, in UTC.
-const INTERIM_TRUST_END: i64 = 1_806_537_600;
+// The first instant outside 31 December 2027, in UTC.
+const INTERIM_TRUST_END: i64 = 1_830_297_600;
 const DOCUMENT_SIGNING: &str = "1.3.6.1.5.5.7.3.36";
 const SMIME_POLICIES: [&str; 6] = [
     "2.23.140.1.5.2.2",
@@ -534,19 +534,32 @@ mod tests {
     fn cutoff_includes_the_whole_utc_day_and_uses_only_attested_time() {
         let der = rasn::der::encode(&certificate(&[SMIME_POLICIES[0]], &[EMAIL])).unwrap();
         let policy = CertificateTrustPolicy::default();
+
+        let cutoff = chrono::NaiveDate::from_ymd_opt(2028, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+
         for now in [
-            INTERIM_TRUST_END - 86_400,
-            INTERIM_TRUST_END - 1,
-            INTERIM_TRUST_END,
+            1_806_537_600, // The former cutoff: 1 April 2027, in UTC.
+            cutoff - 86_400,
+            cutoff - 1,
+            cutoff,
+            cutoff + 1,
         ] {
             assert_eq!(
                 interim_certificate_is_acceptable(&der, at(now), None, &policy).unwrap(),
-                now < INTERIM_TRUST_END,
+                now < cutoff,
             );
+
             for time in [
-                INTERIM_TRUST_END - 86_400,
-                INTERIM_TRUST_END - 1,
-                INTERIM_TRUST_END,
+                1_806_537_600,
+                cutoff - 86_400,
+                cutoff - 1,
+                cutoff,
+                cutoff + 1,
             ] {
                 assert_eq!(
                     interim_certificate_is_acceptable(
@@ -556,7 +569,7 @@ mod tests {
                         &policy,
                     )
                     .unwrap(),
-                    now < INTERIM_TRUST_END || time < INTERIM_TRUST_END,
+                    now < cutoff || time < cutoff,
                 );
             }
         }
@@ -738,7 +751,10 @@ mod tests {
         for (time, accepted) in [
             (b"20270330000000Z".as_slice(), true),
             (b"20270331235959Z".as_slice(), true),
-            (b"20270401000000Z".as_slice(), false),
+            (b"20270401000000Z".as_slice(), true),
+            (b"20271231000000Z".as_slice(), true),
+            (b"20271231235959Z".as_slice(), true),
+            (b"20280101000000Z".as_slice(), false),
         ] {
             let (mut sign1, tsa) = timestamped_sign1(time);
             let leaf = cert_chain_from_sign1(&sign1).unwrap().remove(0);
@@ -812,7 +828,7 @@ mod tests {
         let (signature, _) = signed_cose(&[], &[DOCUMENT_SIGNING], &data);
         let mut sign1 = parse_cose_sign1(&signature, &data, &mut StatusTracker::default()).unwrap();
 
-        let tsa = add_timestamp(&mut sign1, b"20270331235959Z");
+        let tsa = add_timestamp(&mut sign1, b"20271231235959Z");
         sign1.payload = None;
         claim.set_signature_val(sign1.to_tagged_vec().unwrap());
 
