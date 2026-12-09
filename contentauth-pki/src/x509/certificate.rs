@@ -19,7 +19,10 @@ use c2pa_raw_crypto::{
 };
 #[cfg(any(feature = "rust_native_crypto", test))]
 use x509_parser::certificate::TbsCertificate;
-use x509_parser::{certificate::X509Certificate, x509::AlgorithmIdentifier};
+use x509_parser::{
+    certificate::X509Certificate, signature_algorithm::SignatureAlgorithm,
+    x509::AlgorithmIdentifier,
+};
 
 use crate::x509::{
     chain::ChainError,
@@ -140,8 +143,6 @@ impl<'a> ParsedCertificate<'a> {
 
         let algorithms = if cert.signature_algorithm.algorithm.as_bytes() == RSA_PSS_OID.as_bytes()
         {
-            use x509_parser::signature_algorithm::SignatureAlgorithm;
-
             let Ok(SignatureAlgorithm::RSASSA_PSS(params)) =
                 SignatureAlgorithm::try_from(&cert.signature_algorithm)
             else {
