@@ -30,7 +30,7 @@ use crate::{
 /// manifest/assertion. This raw credential holder does not request timestamps.
 /// CAWG permits omission of the assertion-local timestamp only when a valid
 /// enclosing or subsequent timestamp is expected; an untimestamped assertion
-/// cannot retain interim trust after 31 March 2027.
+/// cannot retain interim trust after 31 December 2027.
 ///
 /// [`SignatureVerifier`]: crate::identity::SignatureVerifier
 /// [§8.2, X.509 certificates and COSE signatures]: https://cawg.io/identity/1.3/#_x_509_certificates_and_cose_signatures
