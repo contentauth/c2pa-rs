@@ -1946,8 +1946,6 @@ impl Store {
 
         let mut to_both = Vec::new();
         let mut to_remove_from_incoming = Vec::new();
-        // incoming claims re-labeled to resolve a conflict, as (original label, new label)
-        let mut relabeled = Vec::new();
 
         let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
         let i_store = Store::from_jumbf_with_context(data, &mut report, context)?;
@@ -2082,11 +2080,6 @@ impl Store {
                                 None,
                                 &svi.ingredient_references,
                             )?;
-
-                            // keep the incoming copy from replacing the existing manifest that
-                            // holds the original label
-                            to_remove_from_incoming.push(conflict_label.clone());
-                            relabeled.push((conflict_label, new_label));
                         }
                     }
                 }
@@ -2181,16 +2174,6 @@ impl Store {
             Some(final_redactions.into_iter().collect()),
             &svi.ingredient_references,
         )?;
-
-        // Re-label the claims in the returned store the same way, so references the caller
-        // makes to them (activeManifest, claimSignature, thumbnail) use the new labels. The
-        // manifest box hash is computed over the box label, so it follows the new label too.
-        let mut i_store = i_store;
-        for (original, new_label) in relabeled {
-            if let Some(relabeled_claim) = i_store.get_claim_mut(&original) {
-                relabeled_claim.set_conflict_label(new_label);
-            }
-        }
         Ok(i_store)
     }
 }
