@@ -28,7 +28,11 @@ use der::{
 use sha1::Digest;
 use thiserror::Error;
 use time::OffsetDateTime;
-use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::{
+    der_parser::{oid, Oid},
+    extensions::{GeneralName, ParsedExtension},
+    prelude::{FromDer, X509Certificate},
+};
 
 use crate::{
     ocsp::asn1::{
@@ -45,6 +49,9 @@ const SHA256_OID: &str = "2.16.840.1.101.3.4.2.1";
 const SHA384_OID: &str = "2.16.840.1.101.3.4.2.2";
 const SHA512_OID: &str = "2.16.840.1.101.3.4.2.3";
 
+const AUTHORITY_INFO_ACCESS_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .1 .1);
+const AD_OCSP_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .48 .1);
+
 /// A failure to discover OCSP responder URI facts in a parsed certificate.
 #[derive(Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
@@ -58,42 +65,43 @@ pub enum DiscoveryError {
     MalformedAuthorityInfoAccess,
 }
 
-/// Return OCSP URI facts in certificate order, preserving duplicates.
-///
-/// Missing AIA or AIA without OCSP URIs returns an empty vector. URI syntax,
-/// schemes, responder selection, and transport remain host decisions. Discovery
-/// establishes no certificate authenticity, responder authority, or trust.
+/// Compatibility wrapper for [`ParsedCertificate::ocsp_responder_uris`].
+#[deprecated(note = "Use ParsedCertificate::ocsp_responder_uris")]
 pub fn responder_uris(certificate: &ParsedCertificate<'_>) -> Result<Vec<String>, DiscoveryError> {
-    use x509_parser::{
-        der_parser::oid,
-        extensions::{GeneralName, ParsedExtension},
-    };
+    certificate.ocsp_responder_uris()
+}
 
-    let extensions = certificate
-        .parsed()
-        .extensions_map()
-        .map_err(|_| DiscoveryError::DuplicateExtensions)?;
+impl ParsedCertificate<'_> {
+    /// Return OCSP URI facts in certificate order, preserving duplicates.
+    ///
+    /// Missing AIA or AIA without OCSP URIs returns an empty vector. URI syntax,
+    /// schemes, responder selection, and transport remain host decisions. Discovery
+    /// establishes no certificate authenticity, responder authority, or trust.
+    pub fn ocsp_responder_uris(&self) -> Result<Vec<String>, DiscoveryError> {
+        let extensions = self
+            .parsed()
+            .extensions_map()
+            .map_err(|_| DiscoveryError::DuplicateExtensions)?;
 
-    let Some(extension) = extensions.get(&oid!(1.3.6 .1 .5 .5 .7 .1 .1)) else {
-        return Ok(Vec::new());
-    };
+        let Some(extension) = extensions.get(&AUTHORITY_INFO_ACCESS_OID) else {
+            return Ok(Vec::new());
+        };
 
-    let ParsedExtension::AuthorityInfoAccess(aia) = extension.parsed_extension() else {
-        return Err(DiscoveryError::MalformedAuthorityInfoAccess);
-    };
+        let ParsedExtension::AuthorityInfoAccess(aia) = extension.parsed_extension() else {
+            return Err(DiscoveryError::MalformedAuthorityInfoAccess);
+        };
 
-    Ok(aia
-        .accessdescs
-        .iter()
-        .filter_map(|description| match description.access_location {
-            GeneralName::URI(uri)
-                if description.access_method == oid!(1.3.6 .1 .5 .5 .7 .48 .1) =>
-            {
-                Some(uri.to_owned())
-            }
-            _ => None,
-        })
-        .collect())
+        Ok(aia
+            .accessdescs
+            .iter()
+            .filter_map(|description| match description.access_location {
+                GeneralName::URI(uri) if description.access_method == AD_OCSP_OID => {
+                    Some(uri.to_owned())
+                }
+                _ => None,
+            })
+            .collect())
+    }
 }
 
 /// A failure to decode certificate inputs or encode an OCSP request.
@@ -123,39 +131,7 @@ pub enum RequestError {
 /// Hosts select the certificate pair and own URI/HTTP encoding and all policy;
 /// constructing a request is not evidence of a valid response or status.
 pub fn request_der(subject_der: &[u8], issuer_der: &[u8]) -> Result<Vec<u8>, RequestError> {
-    let inputs = CertificateIdInputs::from_der(subject_der, issuer_der)?;
-    let algorithm = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
-
-    let req_cert = CertId {
-        issuer_name_hash: OctetString::new(
-            hash_by_oid(&algorithm, &inputs.issuer_name).ok_or(RequestError::Encoding)?,
-        )
-        .map_err(|_| RequestError::Encoding)?,
-        issuer_key_hash: OctetString::new(
-            hash_by_oid(&algorithm, &inputs.issuer_key).ok_or(RequestError::Encoding)?,
-        )
-        .map_err(|_| RequestError::Encoding)?,
-        serial_number: Int::new(&inputs.serial).map_err(|_| RequestError::MalformedSubject)?,
-        hash_algorithm: spki::AlgorithmIdentifierOwned {
-            oid: algorithm,
-            parameters: Some(Any::null()),
-        },
-    };
-
-    let request = OcspRequest {
-        tbs_request: TbsRequest {
-            version: None,
-            requestor_name: None,
-            request_list: vec![Request {
-                req_cert,
-                single_request_extensions: None,
-            }],
-            request_extensions: None,
-        },
-        optional_signature: None,
-    };
-
-    request.to_der().map_err(|_| RequestError::Encoding)
+    CertificateIdInputs::from_der(subject_der, issuer_der)?.request_der()
 }
 
 struct CertificateIdInputs {
@@ -165,6 +141,40 @@ struct CertificateIdInputs {
 }
 
 impl CertificateIdInputs {
+    fn request_der(&self) -> Result<Vec<u8>, RequestError> {
+        let algorithm = ObjectIdentifier::new_unwrap(SHA1_OID);
+        let req_cert = CertId {
+            issuer_name_hash: OctetString::new(
+                hash_by_oid(&algorithm, &self.issuer_name).ok_or(RequestError::Encoding)?,
+            )
+            .map_err(|_| RequestError::Encoding)?,
+            issuer_key_hash: OctetString::new(
+                hash_by_oid(&algorithm, &self.issuer_key).ok_or(RequestError::Encoding)?,
+            )
+            .map_err(|_| RequestError::Encoding)?,
+            serial_number: Int::new(&self.serial).map_err(|_| RequestError::MalformedSubject)?,
+            hash_algorithm: spki::AlgorithmIdentifierOwned {
+                oid: algorithm,
+                parameters: Some(Any::null()),
+            },
+        };
+
+        let request = OcspRequest {
+            tbs_request: TbsRequest {
+                version: None,
+                requestor_name: None,
+                request_list: vec![Request {
+                    req_cert,
+                    single_request_extensions: None,
+                }],
+                request_extensions: None,
+            },
+            optional_signature: None,
+        };
+
+        request.to_der().map_err(|_| RequestError::Encoding)
+    }
+
     fn from_der(subject_der: &[u8], issuer_der: &[u8]) -> Result<Self, RequestError> {
         let (remaining, subject) =
             X509Certificate::from_der(subject_der).map_err(|_| RequestError::MalformedSubject)?;
@@ -819,7 +829,10 @@ mod tests {
 
         let mut aia = extensions.remove(index);
         let without_aia = certificate.to_der()?;
-        assert!(responder_uris(&ParsedCertificate::from_der(&without_aia)?)?.is_empty());
+
+        assert!(ParsedCertificate::from_der(&without_aia)?
+            .ocsp_responder_uris()?
+            .is_empty());
 
         // OCSP URI, CA-issuer URI, OCSP DNS name, invalid URL, and duplicate URI.
         let description = |method: u8, tag: u8, value: &[u8]| {
@@ -874,14 +887,24 @@ mod tests {
             certificate.tbs_certificate.extensions = Some(vec![aia.clone()]);
             let mut der = certificate.to_der()?;
             der.extend_from_slice(b"trailing");
-            let parsed = ParsedCertificate::from_der(&der)?;
-            assert_eq!(responder_uris(&parsed), expected);
+
+            assert!(ParsedCertificate::from_der(&der).is_err());
+
+            let parsed = ParsedCertificate::parse(&der, true)?;
+
+            assert_eq!(parsed.ocsp_responder_uris(), expected);
+
+            #[allow(deprecated)]
+            let compatibility_result = responder_uris(&parsed);
+
+            assert_eq!(compatibility_result, expected);
         }
 
         certificate.tbs_certificate.extensions = Some(vec![aia.clone(), aia]);
         let der = certificate.to_der()?;
+
         assert_eq!(
-            responder_uris(&ParsedCertificate::from_der(&der)?),
+            ParsedCertificate::from_der(&der)?.ocsp_responder_uris(),
             Err(DiscoveryError::DuplicateExtensions)
         );
 
@@ -898,6 +921,7 @@ mod tests {
         subject_fields[0] = Any::encode_from(&tbs_fields)?;
         let subject_der = subject_fields.to_der()?;
         let mut issuer = Certificate::from_der(&chain[1])?;
+
         let key = &mut issuer
             .tbs_certificate
             .subject_public_key_info
@@ -923,6 +947,7 @@ mod tests {
         assert_eq!(id.serial_number, serial);
         assert_eq!(id.issuer_name_hash.as_bytes(), expected_name_hash);
         assert_eq!(id.issuer_key_hash.as_bytes(), expected_key_hash);
+
         assert_eq!(
             id.hash_algorithm
                 .parameters
@@ -946,10 +971,12 @@ mod tests {
         trailing_subject.extend_from_slice(b"trailing");
         let mut trailing_issuer = issuer_der.clone();
         trailing_issuer.extend_from_slice(b"trailing");
+
         assert_eq!(
             request_der(&trailing_subject, &issuer_der),
             Err(RequestError::MalformedSubject)
         );
+
         assert_eq!(
             request_der(&subject_der, &trailing_issuer),
             Err(RequestError::MalformedIssuer)

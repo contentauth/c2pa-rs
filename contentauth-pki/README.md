@@ -152,7 +152,7 @@ codes.
 
 ## OCSP boundary
 
-`ocsp::responder_uris` accepts an opaque `x509::ParsedCertificate` and returns
+`x509::ParsedCertificate::ocsp_responder_uris` returns
 ordered OCSP URI facts, including duplicates and syntactically invalid URLs.
 Missing AIA or no OCSP URI produces an empty vector; duplicate certificate
 extensions and malformed AIA produce typed `DiscoveryError` failures.
@@ -162,7 +162,10 @@ certificate decoding, issuer-name re-encoding, key-bit hashing, and signed seria
 semantics; it does not enforce issuer linkage or certificate policy. Request
 inputs must contain a complete certificate without trailing bytes, matching
 the pinned main migration; discovery retains the opaque certificate parser's
-trailing-byte compatibility. Request bytes for canonical fixtures are unchanged.
+trailing-byte compatibility through the explicit SDK certificate parsing bridge.
+Normal certificate parsing is strict. The deprecated `ocsp::responder_uris`
+function remains as a compatibility wrapper around the receiver method.
+Request bytes for canonical fixtures are unchanged.
 `RequestError` distinguishes malformed subject, malformed issuer, and encoding
 failures. Both new error enums are non-exhaustive.
 

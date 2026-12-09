@@ -14,7 +14,7 @@
 use std::io::{self, Read};
 
 use async_generic::async_generic;
-use contentauth_pki::{ocsp, x509::ParsedCertificate};
+use contentauth_pki::{ocsp, sdk_compat::parse_certificate};
 use http::header;
 
 use crate::{
@@ -90,10 +90,11 @@ fn process_ocsp_responders(
     let subject_der = certs.get(subject_index)?;
     let issuer_der = certs.get(subject_index + 1)?;
 
-    let cert = ParsedCertificate::from_der(subject_der).ok()?;
+    let cert = parse_certificate(subject_der).ok()?;
 
     // Discovery failures retain the historical missing-responder fallback.
-    let requests: Vec<_> = ocsp::responder_uris(&cert)
+    let requests: Vec<_> = cert
+        .ocsp_responder_uris()
         .ok()
         .into_iter()
         .flat_map(|responders| {
@@ -244,6 +245,7 @@ mod tests {
                 let mut trailing = der.to_vec();
                 trailing.extend_from_slice(b"trailing");
                 assert_eq!(&der[..2], &[0x30, 0x82]);
+
                 let mut nonminimal_length = vec![0x30, 0x83, 0x00];
                 nonminimal_length.extend_from_slice(&der[2..]);
                 [trailing, nonminimal_length]
@@ -408,18 +410,23 @@ mod tests {
             vec![aia.clone(), aia.clone()],
             {
                 aia.extn_value = OctetString::new(vec![0xff]).unwrap();
+
                 vec![aia.clone()]
             },
             {
                 aia.extn_value = OctetString::new(vec![0x30, 0]).unwrap();
+
                 vec![aia]
             },
         ] {
             leaf.tbs_certificate.extensions = Some(extensions);
             let chain = vec![leaf.to_der().unwrap(), certs[1].clone()];
+
             assert!(process_ocsp_responders(&chain, 0).is_none());
+
             let (resolver, requests) = resolver(Reply::Bytes);
             let context = Context::new().with_resolver(resolver);
+
             assert!(fetch_ocsp_response(&chain, 0, &context).is_none());
             assert!(requests.lock().unwrap().is_empty());
         }
@@ -443,6 +450,7 @@ mod tests {
         let uri = b"http://leaf-ocsp.test";
         let start = invalid.windows(uri.len()).position(|w| w == uri).unwrap();
         invalid[start..start + uri.len()].fill(b'!');
+
         let invalid = Any::new(x509_cert::der::Tag::Sequence, invalid).unwrap();
         extension.extn_value = OctetString::new(
             vec![invalid.clone(), original[0].clone(), invalid]
@@ -457,10 +465,12 @@ mod tests {
 
         let (resolver, requests) = resolver(Reply::Bytes);
         let context = Context::new().with_resolver(resolver);
+
         assert_eq!(
             fetch_ocsp_response(&certs, 0, &context),
             Some(vec![1, 2, 3])
         );
+
         assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
