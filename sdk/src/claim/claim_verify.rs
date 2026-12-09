@@ -108,7 +108,7 @@ pub(crate) const ALLOWED_UPDATE_MANIFEST_ACTIONS: [&str; 4] = [
 ///
 /// This fails closed: an exclusion that cannot be checked against a manifest found
 /// in the asset (none there, or the lookup failed) does not match.
-fn data_hash_exclusions_match_manifest(
+pub(super) fn data_hash_exclusions_match_manifest(
     exclusions: &[HashRange],
     manifest_store_range: Option<&HashRange>,
 ) -> bool {
@@ -1297,6 +1297,17 @@ impl Claim {
                                 continue;
                             }
                             Err(e) => {
+                                if Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                    &e,
+                                )? {
+                                    continue;
+                                }
+
                                 log_item!(
                                     claim.assertion_uri(&hash_binding_assertion.label()),
                                     format!("asset hash error, name: {name}, error: {e}"),
@@ -1421,6 +1432,17 @@ impl Claim {
                             continue;
                         }
                         Err(e) => {
+                            if Self::verify_multi_asset_hash(
+                                claim,
+                                asset_data,
+                                svi,
+                                validation_log,
+                                context,
+                                &e,
+                            )? {
+                                continue;
+                            }
+
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
                                 validation_status::ASSERTION_BMFFHASH_MALFORMED,
@@ -1532,6 +1554,17 @@ impl Claim {
                             continue;
                         }
                         Err(e) => {
+                            if Self::verify_multi_asset_hash(
+                                claim,
+                                asset_data,
+                                svi,
+                                validation_log,
+                                context,
+                                &e,
+                            )? {
+                                continue;
+                            }
+
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
                                 validation_status::ASSERTION_BOXESHASH_MALFORMED,

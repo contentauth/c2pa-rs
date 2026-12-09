@@ -15,6 +15,7 @@ mod claim_assertion;
 mod claim_core;
 mod claim_signature;
 mod claim_verify;
+mod multi_asset_hash;
 
 #[cfg(test)]
 pub(crate) use self::claim_core::AssertionStoreJsonFormat;
