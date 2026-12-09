@@ -296,7 +296,7 @@ impl<'response_der> SignatureVerifiedOcspResponse<'response_der> {
         &self.certificates
     }
 
-    /// Unaccepted `producedAt` claim, without freshness validation.
+    /// Signature-authenticated `producedAt` claim; freshness remains unverified.
     pub fn produced_at(&self) -> OffsetDateTime {
         self.parsed.basic.tbs_response_data.produced_at.datetime
     }
