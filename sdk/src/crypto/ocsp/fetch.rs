@@ -334,10 +334,11 @@ mod tests {
             let mut basic = responder.basic_response(false);
             basic.tbs_response_data.responses[0].cert_id = id.clone();
             let response_der = responder.delegated_response(basic);
-            let verified = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&response_der)
-                .unwrap()
-                .verify_signature(&certs[index..])
-                .unwrap();
+            let verified = contentauth_pki::sdk_compat::verify_ocsp_signature(
+                contentauth_pki::ocsp::ParsedOcspResponse::from_der(&response_der).unwrap(),
+                &certs[index..],
+            )
+            .unwrap();
 
             assert_eq!(
                 verified.responses_for_certificate(&certs[index..]).count(),

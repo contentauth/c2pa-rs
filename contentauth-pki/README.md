@@ -152,7 +152,7 @@ codes.
 ## OCSP boundary
 
 `ocsp::ParsedOcspResponse::from_der` decodes claims without authenticating them.
-`verify_signature_with_chain(&ParsedChain)` returns a distinct
+`verify_signature(&ParsedChain)` returns a distinct
 `SignatureVerifiedOcspResponse`, selecting
 an embedded responder by ID and signature rather than certificate order. An
 issuing CA can sign without embedded certificates; its direct issuance of the
@@ -167,14 +167,15 @@ evidence. Neither evidence type means Good is accepted, fresh, trusted, or valid
 for a host-selected role. ASN.1 codecs remain private. The SDK's delegated-issuance
 adapter uses the existing feature-gated `sdk_compat::parse_certificate` to retain
 legacy trailing-certificate-byte acceptance; normal `ParsedCertificate::from_der`
-remains strict. No additional compatibility API or deprecation is introduced.
+remains strict.
 
 Both entry points reuse the parsed signing leaf and issuer. Responder candidates
 remain DER collections, not a `ParsedChain`: their order does not establish a
-certificate path. The slice-based `verify_signature` and
-`responses_for_certificate` entry points remain available for compatibility.
-The SDK retains those paths where eagerly constructing a chain would change
-missing/malformed-input handling or error precedence.
+certificate path. The SDK uses the feature-gated
+`sdk_compat::verify_ocsp_signature` bridge where eagerly constructing a chain
+would change missing/malformed-input handling or error precedence. Raw
+signing-chain verification is not part of the normal OCSP API. The slice-based
+`responses_for_certificate` entry point remains available for compatibility.
 
 OCSP `ParseError` and `VerificationError` are non-exhaustive. Hosts must handle
 future categories without treating them as authenticated evidence or acceptance.
@@ -202,7 +203,7 @@ fn inspect(response: &[u8], signing_chain: &ParsedChain<'_>)
     -> Result<(), Box<dyn std::error::Error>>
 {
     let parsed = ParsedOcspResponse::from_der(response)?;
-    let signed = parsed.verify_signature_with_chain(signing_chain)?;
+    let signed = parsed.verify_signature(signing_chain)?;
 
     for bound in signed.responses_for_chain(signing_chain) {
         let claim = bound.claims();

@@ -160,18 +160,8 @@ impl<'response_der> ParsedOcspResponse<'response_der> {
             .map(|response| SingleResponse { response })
     }
 
-    /// Authenticate the responder ID and signature, without granting authority.
-    ///
-    /// Embedded certificates are unordered candidates. If none authenticates,
-    /// `signing_chain[1]` may sign directly, including without embedded
-    /// certificates. Direct issuance of `signing_chain[0]` and CA authority are
-    /// checked in that case. Neither this chain nor embedded certificates are
-    /// implicitly trusted, and delegated role/profile checks remain host-side.
-    ///
-    /// This compatibility entry point retains lazy handling of missing and
-    /// malformed chain inputs. Prefer [`Self::verify_signature_with_chain`]
-    /// when the host already has a parsed signing chain.
-    pub fn verify_signature(
+    #[cfg(any(test, feature = "sdk-compat"))]
+    pub(crate) fn verify_signature_legacy(
         self,
         signing_chain: &[Vec<u8>],
     ) -> Result<SignatureVerifiedOcspResponse<'response_der>, VerificationError> {
@@ -184,7 +174,12 @@ impl<'response_der> ParsedOcspResponse<'response_der> {
     /// chain's trust, profile, or validity. Embedded responder candidates remain
     /// unordered and untrusted. OCSP's existing strict certificate-encoding and
     /// direct-issuance checks also apply to SDK compatibility-parsed chains.
-    pub fn verify_signature_with_chain(
+    ///
+    /// If no embedded candidate authenticates, the signing leaf's issuer may
+    /// sign directly, including without embedded certificates. Its direct
+    /// issuance of the leaf and CA authority are checked in that case.
+    /// Delegated role/profile checks remain host-side.
+    pub fn verify_signature(
         self,
         signing_chain: &ParsedChain<'_>,
     ) -> Result<SignatureVerifiedOcspResponse<'response_der>, VerificationError> {
@@ -657,7 +652,8 @@ mod tests {
         );
 
         let signing_chain = chain()?;
-        let verified = parsed.verify_signature(&signing_chain)?;
+        let context = ParsedChain::from_der(&signing_chain[0], &signing_chain[1..])?;
+        let verified = parsed.verify_signature(&context)?;
 
         assert_eq!(verified.response_der(), GOOD);
         assert!(!verified.responder_certificates().is_empty());
@@ -685,7 +681,7 @@ mod tests {
         damaged.basic.signature = der::asn1::BitString::from_bytes(&[0; 64])?;
 
         assert!(matches!(
-            damaged.verify_signature(&signing_chain),
+            damaged.verify_signature(&context),
             Err(VerificationError::UnauthenticatedResponse)
         ));
 
@@ -696,8 +692,8 @@ mod tests {
     fn parsed_chain_reuses_signing_certificates_for_signature_and_binding() -> TestResult {
         let chain = chain()?;
         let context = ParsedChain::from_der(&chain[0], &chain[1..])?;
-        let raw = ParsedOcspResponse::from_der(GOOD)?.verify_signature(&chain)?;
-        let typed = ParsedOcspResponse::from_der(GOOD)?.verify_signature_with_chain(&context)?;
+        let raw = ParsedOcspResponse::from_der(GOOD)?.verify_signature_legacy(&chain)?;
+        let typed = ParsedOcspResponse::from_der(GOOD)?.verify_signature(&context)?;
 
         assert_eq!(typed.response_der(), raw.response_der());
         assert_eq!(typed.responder_certificates(), raw.responder_certificates());
@@ -725,7 +721,7 @@ mod tests {
         no_embedded_signer.basic.certs = None;
 
         assert!(matches!(
-            no_embedded_signer.verify_signature_with_chain(&leaf_only),
+            no_embedded_signer.verify_signature(&leaf_only),
             Err(VerificationError::MissingIssuer)
         ));
 
@@ -733,7 +729,7 @@ mod tests {
         damaged.basic.signature = der::asn1::BitString::from_bytes(&[0; 64])?;
 
         assert!(matches!(
-            damaged.verify_signature_with_chain(&context),
+            damaged.verify_signature(&context),
             Err(VerificationError::UnauthenticatedResponse)
         ));
 
@@ -741,15 +737,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sdk-compat")]
     fn raw_chain_compatibility_does_not_eagerly_parse_unused_certificates() -> TestResult {
         let chain = chain()?;
         let malformed = [chain[0].clone(), vec![0xde, 0xad]];
-        let verified = ParsedOcspResponse::from_der(GOOD)?.verify_signature(&malformed)?;
+        let verified = crate::sdk_compat::verify_ocsp_signature(
+            ParsedOcspResponse::from_der(GOOD)?,
+            &malformed,
+        )?;
 
         assert_eq!(verified.responses_for_certificate(&malformed).count(), 0);
-        assert!(ParsedOcspResponse::from_der(GOOD)?
-            .verify_signature(&[])
-            .is_ok());
+        assert!(
+            crate::sdk_compat::verify_ocsp_signature(ParsedOcspResponse::from_der(GOOD)?, &[])
+                .is_ok()
+        );
 
         Ok(())
     }
@@ -763,8 +764,7 @@ mod tests {
             let mut trailing = chain.clone();
             trailing[index].extend_from_slice(&[0xde, 0xad]);
             let context = crate::sdk_compat::parse_chain(&trailing[0], &trailing[1..])?;
-            let verified =
-                ParsedOcspResponse::from_der(GOOD)?.verify_signature_with_chain(&context)?;
+            let verified = ParsedOcspResponse::from_der(GOOD)?.verify_signature(&context)?;
 
             assert_eq!(verified.responses_for_chain(&context).count(), 0);
             assert_eq!(verified.responses_for_certificate(&trailing).count(), 0);
@@ -901,14 +901,14 @@ mod tests {
 
         for missing_issuer in [vec![], chain[..1].to_vec()] {
             assert!(matches!(
-                ParsedOcspResponse::from_der(&der)?.verify_signature(&missing_issuer),
+                ParsedOcspResponse::from_der(&der)?.verify_signature_legacy(&missing_issuer),
                 Err(VerificationError::MissingIssuer)
             ));
         }
 
         assert!(matches!(
             ParsedOcspResponse::from_der(&der)?
-                .verify_signature(&[chain[0].clone(), vec![0xde, 0xad]]),
+                .verify_signature_legacy(&[chain[0].clone(), vec![0xde, 0xad]]),
             Err(VerificationError::InvalidCertificate)
         ));
 
@@ -934,8 +934,11 @@ mod tests {
         bytes.response = der::asn1::OctetString::new(basic.to_der()?)?;
         let der = envelope.to_der()?;
 
+        let chain = chain()?;
+        let context = ParsedChain::from_der(&chain[0], &chain[1..])?;
+
         assert!(matches!(
-            ParsedOcspResponse::from_der(&der)?.verify_signature(&chain()?),
+            ParsedOcspResponse::from_der(&der)?.verify_signature(&context),
             Err(VerificationError::InvalidEmbeddedCertificate)
         ));
 

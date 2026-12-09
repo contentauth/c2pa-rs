@@ -110,30 +110,31 @@ impl OcspResponse {
             return Ok(output);
         };
 
-        let verified = match parsed.verify_signature(signing_cert_chain) {
-            Ok(verified) => verified,
-            Err(VerificationError::MissingIssuer) => return Ok(output),
-            Err(VerificationError::InvalidCertificate) => {
-                return Err(OcspError::InvalidCertificate);
-            }
+        let verified =
+            match contentauth_pki::sdk_compat::verify_ocsp_signature(parsed, signing_cert_chain) {
+                Ok(verified) => verified,
+                Err(VerificationError::MissingIssuer) => return Ok(output),
+                Err(VerificationError::InvalidCertificate) => {
+                    return Err(OcspError::InvalidCertificate);
+                }
 
-            Err(VerificationError::InvalidEmbeddedCertificate) => {
-                log_item!(
-                    "",
-                    "OCSP response ignored: invalid embedded certificate",
-                    "check_ocsp_response"
-                )
-                .informational(validation_log);
+                Err(VerificationError::InvalidEmbeddedCertificate) => {
+                    log_item!(
+                        "",
+                        "OCSP response ignored: invalid embedded certificate",
+                        "check_ocsp_response"
+                    )
+                    .informational(validation_log);
 
-                return Ok(output);
-            }
+                    return Ok(output);
+                }
 
-            Err(VerificationError::UnauthenticatedResponse) => {
-                return Ok(OcspResponse::default());
-            }
+                Err(VerificationError::UnauthenticatedResponse) => {
+                    return Ok(OcspResponse::default());
+                }
 
-            Err(err) => return Err(OcspError::Verification(err)),
-        };
+                Err(err) => return Err(OcspError::Verification(err)),
+            };
 
         let mut internal_validation_log = StatusTracker::default();
         output.ocsp_certs = Some(verified.responder_certificates().to_vec());
@@ -817,9 +818,10 @@ mod tests {
         let chain = vec![leaf.to_der().unwrap(), responder.chain[1].clone()];
 
         assert!(matches!(
-            contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
-                .unwrap()
-                .verify_signature(&chain),
+            contentauth_pki::sdk_compat::verify_ocsp_signature(
+                contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der).unwrap(),
+                &chain,
+            ),
             Err(contentauth_pki::ocsp::VerificationError::UnauthenticatedResponse)
         ));
 
@@ -850,14 +852,15 @@ mod tests {
                 let mut basic = responder.basic_response(by_name);
                 basic.certs = certs;
                 let der = responder.sign(basic);
-                let verified = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
-                    .unwrap()
-                    .verify_signature(&responder.chain)
-                    .unwrap();
+                let verified = contentauth_pki::sdk_compat::verify_ocsp_signature(
+                    contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der).unwrap(),
+                    &responder.chain,
+                )
+                .unwrap();
 
                 let typed = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
                     .unwrap()
-                    .verify_signature_with_chain(&signing_chain)
+                    .verify_signature(&signing_chain)
                     .unwrap();
 
                 assert_eq!(
@@ -918,10 +921,11 @@ mod tests {
                 contentauth_pki::sdk_compat::parse_chain(&trailing[0], &trailing[1..]).unwrap();
             let typed = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
                 .unwrap()
-                .verify_signature_with_chain(&context);
-            let raw = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
-                .unwrap()
-                .verify_signature(&trailing);
+                .verify_signature(&context);
+            let raw = contentauth_pki::sdk_compat::verify_ocsp_signature(
+                contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der).unwrap(),
+                &trailing,
+            );
 
             let typed_error = typed.err();
 
@@ -1330,10 +1334,11 @@ mod tests {
         let mut basic = responder.basic_response(false);
         basic.tbs_response_data.responses[0].cert_id = cert_id.clone();
         let der = responder.delegated_response(basic);
-        let verified = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
-            .unwrap()
-            .verify_signature(&responder.chain)
-            .unwrap();
+        let verified = contentauth_pki::sdk_compat::verify_ocsp_signature(
+            contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der).unwrap(),
+            &responder.chain,
+        )
+        .unwrap();
 
         verified.responses_for_certificate(chain).count() == 1
     }
