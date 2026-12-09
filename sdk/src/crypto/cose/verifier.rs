@@ -113,6 +113,7 @@ impl Verifier<'_> {
         validation_log: &mut StatusTracker,
     ) -> Result<CertificateInfo, CoseError> {
         let sign1 = parse_cose_sign1(cose_sign1, data, validation_log)?;
+
         let certificates = if !matches!(self, Self::IgnoreProfileAndTrustPolicy) {
             let certificates = certificate_chain_from_sign1_for_sdk(&sign1)?;
 
@@ -292,6 +293,7 @@ impl Verifier<'_> {
 
                     CoseError::from(error)
                 })?;
+
         let sign_cert = verified.signer_certificate();
 
         Ok(CertificateInfo {
@@ -349,22 +351,13 @@ impl Verifier<'_> {
             }
         };
 
-        let end_entity_cert_der = &certs[0];
+        let mut effective_policy = Cow::Borrowed(ctp.as_ref());
 
         if let Some(ekus) = additional_ekus {
-            let mut adjusted_ctp = ctp.clone();
-            adjusted_ctp.to_mut().add_valid_ekus(ekus.as_bytes());
-
-            Ok(adjusted_ctp.check_profile(
-                end_entity_cert_der,
-                validation_log,
-                tst_info,
-                true,
-                None,
-            )?)
-        } else {
-            Ok(ctp.check_profile(end_entity_cert_der, validation_log, tst_info, true, None)?)
+            effective_policy.to_mut().add_valid_ekus(ekus.as_bytes());
         }
+
+        Ok(effective_policy.check_profile(&certs[0], validation_log, tst_info, true, None)?)
     }
 
     /// Verify certificate trust if so configured.
