@@ -11,25 +11,19 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Provisional timestamp-fact bridge for deferred SDK policy consumers.
+//! Provisional compatibility bridges for deferred SDK policy consumers.
 //!
-//! Enabled only by `sdk-compat`. These decoded values carry no verification,
-//! profile-validity, or trust guarantees. This bridge is not a stable public API.
+//! Enabled only by `sdk-compat`. Parsing establishes no verification, profile
+//! validity, or trust. Verification bridges establish only their documented
+//! guarantees. These bridges are not a stable public API.
 
 pub use crate::{
-    asn1::{reconstruct_der_bytes, AlgorithmIdentifier, GeneralizedTime},
+    asn1::{canonical_name_der, reconstruct_der_bytes, AlgorithmIdentifier, GeneralizedTime},
     timestamp::response::{
         EncapsulatedContentInfo, IssuerAndSerialNumber, SignedData, SignerIdentifier, SignerInfo,
         SignerInfos,
     },
 };
-
-/// Canonicalize an issuer name using the upstream CMS name representation.
-pub fn canonical_name_der(encoded: &[u8]) -> Result<Vec<u8>, der::Error> {
-    use der::{Decode, Encode};
-
-    cms::x509_cert::name::Name::from_der(encoded)?.to_der()
-}
 
 /// Timestamp structures still consumed by SDK timestamp, OCSP, and acquisition adapters.
 pub mod rfc3161 {
@@ -75,6 +69,20 @@ pub fn parse_chain<'a>(
     intermediates: &'a [Vec<u8>],
 ) -> Result<crate::x509::chain::ParsedChain<'a>, crate::x509::chain::ChainFailure> {
     crate::x509::chain::ParsedChain::parse(leaf, intermediates, true)
+}
+
+/// Authenticate an OCSP response with the SDK's lazy signing-chain handling.
+///
+/// Unused missing or malformed chain certificates do not prevent an embedded
+/// responder from authenticating. Constructing a parsed chain first would change
+/// that behavior and error precedence. This establishes no responder authority,
+/// profile validity, freshness, or trust.
+pub fn verify_ocsp_signature<'response_der>(
+    response: crate::ocsp::ParsedOcspResponse<'response_der>,
+    signing_chain: &[Vec<u8>],
+) -> Result<crate::ocsp::SignatureVerifiedOcspResponse<'response_der>, crate::ocsp::VerificationError>
+{
+    response.verify_signature_legacy(signing_chain)
 }
 
 /// Preserve SDK rejection precedence for Unix seconds outside OffsetDateTime's range.

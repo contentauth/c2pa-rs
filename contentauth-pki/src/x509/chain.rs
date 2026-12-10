@@ -136,7 +136,7 @@ impl<'chain_der> ParsedChain<'chain_der> {
     }
 
     /// Bound certificates in supplied order, beginning with the leaf.
-    pub fn certificates(&self) -> impl DoubleEndedIterator<Item = &'chain_der [u8]> {
+    pub fn certificates(&self) -> impl DoubleEndedIterator<Item = &'chain_der [u8]> + Clone {
         std::iter::once(self.leaf.certificate_der())
             .chain(self.intermediate_ders.iter().map(Vec::as_slice))
     }
@@ -221,7 +221,7 @@ impl<'chain_der> ParsedChain<'chain_der> {
         Ok(())
     }
 
-    fn parsed_certificate(
+    pub(crate) fn parsed_certificate(
         &self,
         depth: usize,
     ) -> Result<&ParsedCertificate<'chain_der>, ChainFailure> {
@@ -229,7 +229,12 @@ impl<'chain_der> ParsedChain<'chain_der> {
             return Ok(&self.leaf);
         }
 
-        self.intermediates[depth - 1]
+        self.intermediates
+            .get(depth - 1)
+            .ok_or(ChainFailure {
+                kind: ChainError::InvalidCertificate,
+                diagnostic: "certificate index is outside the supplied chain",
+            })?
             .get_or_init(|| {
                 ParsedCertificate::parse(&self.intermediate_ders[depth - 1], self.leaf.is_legacy())
                     .map_err(|error| ChainFailure {

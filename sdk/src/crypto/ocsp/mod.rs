@@ -13,26 +13,17 @@
 
 //! Tools for working with OCSP responses.
 
-use std::str::FromStr;
-
-use c2pa_raw_crypto::RawSignatureValidationError;
-use der::{asn1::ObjectIdentifier, Decode, Encode, SliceReader};
+use contentauth_pki::ocsp::{ClaimedStatus, ParsedOcspResponse, VerificationError};
 use thiserror::Error;
-use x509_parser::{
-    certificate::X509Certificate, prelude::FromDer, signature_algorithm::SignatureAlgorithm,
-};
 
 use crate::{
-    crypto::{
-        internal,
-        ocsp::asn1::{
-            BasicOcspResponse, CertId, CertStatus, CrlReason, OcspResponseStatus, ResponderId,
-        },
-    },
-    log_item,
-    status_tracker::StatusTracker,
-    validation_results::validation_codes,
+    crypto::internal, log_item, status_tracker::StatusTracker, validation_results::validation_codes,
 };
+
+/// RFC 5280 CRL reason code for removing a certificate from the CRL.
+const REMOVE_FROM_CRL_REASON: u8 = cms::x509_cert::ext::pkix::crl::CrlReason::RemoveFromCRL as u8;
+
+const DEFAULT_RESPONSE_VALIDITY_SECONDS: i64 = 24 * 60 * 60;
 
 /// OcspResponse - struct to contain the OCSPResponse DER and the time
 /// for the next OCSP check
@@ -115,161 +106,81 @@ impl OcspResponse {
 
         // Per spec if we cannot interpret the OCSP data, we must treat it as if it did
         // not exist.
-        let Ok(mut reader) = SliceReader::new(der) else {
-            return Ok(output);
-        };
-        // The previous decoder accepted bytes after a complete OCSP envelope.
-        let Ok(ocsp_response) = asn1::Response::decode(&mut reader) else {
+        let Ok(parsed) = ParsedOcspResponse::from_der(der) else {
             return Ok(output);
         };
 
-        if ocsp_response.response_status != OcspResponseStatus::Successful {
-            return Ok(output);
-        }
+        let verified =
+            match contentauth_pki::sdk_compat::verify_ocsp_signature(parsed, signing_cert_chain) {
+                Ok(verified) => verified,
+                Err(VerificationError::MissingIssuer) => return Ok(output),
+                Err(VerificationError::InvalidCertificate) => {
+                    return Err(OcspError::InvalidCertificate);
+                }
 
-        let Some(response_bytes) = ocsp_response.response_bytes else {
-            return Ok(output);
-        };
+                Err(VerificationError::InvalidEmbeddedCertificate) => {
+                    log_item!(
+                        "",
+                        "OCSP response ignored: invalid embedded certificate",
+                        "check_ocsp_response"
+                    )
+                    .informational(validation_log);
 
-        let Ok((basic_response, tbs)) =
-            BasicOcspResponse::decode_with_signed_data(response_bytes.response.as_bytes())
-        else {
-            return Ok(output);
-        };
+                    return Ok(output);
+                }
+
+                Err(VerificationError::UnauthenticatedResponse) => {
+                    return Ok(OcspResponse::default());
+                }
+
+                Err(err) => return Err(OcspError::Verification(err)),
+            };
 
         let mut internal_validation_log = StatusTracker::default();
-        let response_data = &basic_response.tbs_response_data;
+        output.ocsp_certs = Some(verified.responder_certificates().to_vec());
 
-        let Ok(sig_alg) = bcder::Oid::from_str(&basic_response.signature_algorithm.oid.to_string())
-        else {
-            return Ok(output);
-        };
+        for single_response in verified.responses_for_certificate(signing_cert_chain) {
+            let single_response = single_response.claims();
 
-        let Some(hash_alg) = hash_alg_for_sig_alg(&basic_response.signature_algorithm.oid) else {
-            return Ok(output);
-        };
-
-        let Some(signature) = basic_response.signature.as_bytes() else {
-            return Ok(output);
-        };
-        let sig_val = bcder::OctetString::new(bytes::Bytes::copy_from_slice(signature));
-
-        let mut cert_der_vec = basic_response
-            .certs
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|cert| cert.to_der().map_err(|_| OcspError::InvalidCertificate))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if cert_der_vec.iter().any(|der| {
-            !X509Certificate::from_der(der).is_ok_and(|(remaining, _)| remaining.is_empty())
-        }) {
-            log_item!(
-                "",
-                "OCSP response ignored: invalid embedded certificate",
-                "check_ocsp_response"
-            )
-            .informational(validation_log);
-
-            return Ok(output);
-        }
-
-        // Embedded certificates are unordered. Only a certificate identifying
-        // the responder and verifying the signature can become the path's leaf.
-        let responder_index = cert_der_vec.iter().position(|der| {
-            let Ok((_, cert)) = X509Certificate::from_der(der) else {
-                return false;
-            };
-
-            responder_id_matches(&response_data.responder_id, &cert)
-                && validate_ocsp_sig(&sig_alg, &hash_alg, &sig_val, tbs, cert.public_key().raw)
-                    .is_ok()
-        });
-
-        if let Some(index) = responder_index {
-            let responder = cert_der_vec.remove(index);
-            cert_der_vec.insert(0, responder);
-        } else {
-            // RFC 6960 section 4.2.2.2 permits the issuing CA to sign without
-            // embedding its certificate. x5chain is only candidate input:
-            // authenticate issuance as well as the responder ID and signature.
-            let Some(issuer_der) = signing_cert_chain.get(1) else {
-                return Ok(output);
-            };
-            let (remaining, issuer) =
-                X509Certificate::from_der(issuer_der).map_err(|_| OcspError::InvalidCertificate)?;
-            if !remaining.is_empty() {
-                return Err(OcspError::InvalidCertificate);
-            }
-
-            if !signing_cert_chain
-                .first()
-                .is_some_and(|leaf| certificate_issued_by(leaf, issuer_der))
-                || !responder_id_matches(&response_data.responder_id, &issuer)
-            {
-                return Ok(OcspResponse::default());
-            }
-
-            if validate_ocsp_sig(&sig_alg, &hash_alg, &sig_val, tbs, issuer.public_key().raw)
-                .is_err()
-            {
-                return Ok(OcspResponse::default());
-            }
-
-            cert_der_vec = signing_cert_chain[1..].to_vec();
-        }
-
-        // The embedded issuer case must obey the same issuance checks as the
-        // certificate-less case; neither CertID hashes nor names prove issuance.
-        if signing_cert_chain.get(1) == cert_der_vec.first()
-            && !signing_cert_chain
-                .first()
-                .is_some_and(|leaf| certificate_issued_by(leaf, &cert_der_vec[0]))
-        {
-            return Ok(OcspResponse::default());
-        }
-
-        output.ocsp_certs = Some(cert_der_vec);
-
-        for single_response in &response_data.responses {
             // RFC 6960 §4.1.1/§4.2.1: only a single response whose `certId`
             // identifies the signing certificate tells us anything about that
             // certificate. Skip any response for a different certificate;
             // otherwise an attacker could staple a validly-signed "good"
             // response issued for an unrelated certificate and obtain a false
             // "not revoked" attestation for a revoked signing certificate.
-            if !cert_id_matches_signer(&single_response.cert_id, signing_cert_chain) {
-                continue;
-            }
-
             // C2PA only accepts a response whose thisUpdate is not in the future
             // ("The current time is no earlier than thisUpdate"). Such a response
             // says nothing about the certificate, whatever its status.
-            let this_update = status_time(&single_response.this_update)?.unix_timestamp();
+            let this_update = single_response
+                .this_update()
+                .map_err(|_| OcspError::InvalidCertificate)?
+                .unix_timestamp();
+
             if now < this_update {
                 continue;
             }
 
-            let cert_status = &single_response.cert_status;
+            let cert_status = single_response
+                .status()
+                .map_err(|_| OcspError::InvalidCertificate)?;
 
             // Extract certificate serial number from cert_id
             if output.certificate_serial_num.is_empty() {
-                output.certificate_serial_num =
-                    x509_parser::num_bigint::BigInt::from_signed_bytes_be(
-                        single_response.cert_id.serial_number.as_bytes(),
-                    )
-                    .to_string();
+                output.certificate_serial_num = single_response.certificate_serial_number();
             }
 
             match cert_status {
-                CertStatus::Good(()) => {
+                ClaimedStatus::Good => {
                     // check cert range against signing time
-                    let next_update = if let Some(nu) = &single_response.next_update {
-                        status_time(nu)?.unix_timestamp()
+                    let claimed_next_update = single_response
+                        .next_update()
+                        .map_err(|_| OcspError::InvalidCertificate)?;
+
+                    let next_update = if let Some(nu) = claimed_next_update {
+                        nu.unix_timestamp()
                     } else {
-                        // use producedAt + 24hr when there is no nextUpdate
-                        response_data.produced_at.datetime.unix_timestamp() + (24 * 60 * 60)
+                        // Use producedAt + 24hr when there is no nextUpdate.
+                        verified.produced_at().unix_timestamp() + DEFAULT_RESPONSE_VALIDITY_SECONDS
                     };
 
                     // Was signing time within the acceptable range?
@@ -282,8 +193,8 @@ impl OcspResponse {
                         now >= this_update && now <= next_update
                     };
 
-                    if let Some(nu) = &single_response.next_update {
-                        output.next_update = status_time(nu)?;
+                    if let Some(nu) = claimed_next_update {
+                        output.next_update = nu;
                     }
 
                     // A good response outside its validity window cannot be
@@ -298,14 +209,15 @@ impl OcspResponse {
                     }
                 }
 
-                CertStatus::Revoked(revoked_info) => {
-                    let revocation_time = &revoked_info.revocation_time;
+                ClaimedStatus::Revoked {
+                    revocation_time,
+                    reason,
+                } => {
+                    let revoked_at = revocation_time.unix_timestamp();
+                    let revoked_at_native = revocation_time;
 
-                    let revoked_at_native = status_time(revocation_time)?;
-                    let revoked_at = revoked_at_native.unix_timestamp();
-
-                    if let Some(reason) = revoked_info.revocation_reason {
-                        if reason == CrlReason::RemoveFromCRL {
+                    if let Some(reason) = reason {
+                        if reason == REMOVE_FROM_CRL_REASON {
                             // Was signing time prior to revocation?
                             let in_range = if let Some(st) = signing_time {
                                 revoked_at > st.unix_timestamp()
@@ -368,7 +280,7 @@ impl OcspResponse {
                     }
                 }
 
-                CertStatus::Unknown(_) => {
+                ClaimedStatus::Unknown => {
                     log_item!("", "unknown certStatus", "check_ocsp_response")
                         .validation_status(validation_codes::SIGNING_CREDENTIAL_OCSP_UNKNOWN)
                         .informational(&mut internal_validation_log);
@@ -383,202 +295,26 @@ impl OcspResponse {
     }
 }
 
-fn validate_ocsp_sig(
-    sig_alg: &bcder::Oid,
-    hash_alg: &bcder::Oid,
-    sig_val: &bcder::OctetString,
-    tbs: &[u8],
-    signing_key_der: &[u8],
-) -> Result<(), RawSignatureValidationError> {
-    if let Some(validator) = c2pa_raw_crypto::validator_for_sig_and_hash_algs(
-        &c2pa_raw_crypto::Oid::new(sig_alg.as_ref()),
-        &c2pa_raw_crypto::Oid::new(hash_alg.as_ref()),
-    ) {
-        validator
-            .validate(&sig_val.to_bytes(), tbs, signing_key_der)
-            .map_err(|e| RawSignatureValidationError::CryptoLibraryError(e.to_string()))
-    } else {
-        Err(RawSignatureValidationError::UnsupportedAlgorithm)
-    }
-}
-
-fn responder_id_matches(id: &ResponderId, cert: &X509Certificate<'_>) -> bool {
-    match id {
-        ResponderId::ByName(name) => name.to_der().is_ok_and(|name| {
-            let expected = crate::crypto::asn1::canonical_name_der(cert.subject().as_raw());
-            let actual = crate::crypto::asn1::canonical_name_der(&name);
-
-            matches!((actual, expected), (Ok(actual), Ok(expected)) if actual == expected)
-        }),
-        ResponderId::ByKey(hash) => {
-            hash.as_bytes() == crate::crypto::hash::sha1(&cert.public_key().subject_public_key.data)
-        }
-    }
-}
-
 /// Checks direct issuance and CA authority, not path trust or validity times.
 pub(crate) fn certificate_issued_by(cert_der: &[u8], issuer_der: &[u8]) -> bool {
-    let (Ok((_, cert)), Ok((_, issuer))) = (
-        X509Certificate::from_der(cert_der),
-        X509Certificate::from_der(issuer_der),
-    ) else {
-        return false;
-    };
+    use contentauth_pki::sdk_compat::parse_certificate;
 
-    if cert.issuer() != issuer.subject()
-        || cert.tbs_certificate.signature != cert.signature_algorithm
-        || !issuer
-            .basic_constraints()
-            .is_ok_and(|bc| bc.is_some_and(|bc| bc.value.ca))
-        || !issuer
-            .key_usage()
-            .is_ok_and(|ku| ku.is_none_or(|ku| ku.value.key_cert_sign()))
-    {
-        return false;
-    }
-
-    let Ok(sig_alg) = bcder::Oid::from_str(&cert.signature_algorithm.algorithm.to_id_string())
+    let (Ok(cert), Ok(issuer)) = (parse_certificate(cert_der), parse_certificate(issuer_der))
     else {
         return false;
     };
 
-    let hash_alg = if cert.signature_algorithm.algorithm.to_id_string() == "1.2.840.113549.1.1.10" {
-        let Ok(SignatureAlgorithm::RSASSA_PSS(params)) =
-            SignatureAlgorithm::try_from(&cert.signature_algorithm)
-        else {
-            return false;
-        };
-        let hash_oid = params.hash_algorithm_oid().to_id_string();
-        let digest_len = match hash_oid.as_str() {
-            "2.16.840.1.101.3.4.2.1" => 32,
-            "2.16.840.1.101.3.4.2.2" => 48,
-            "2.16.840.1.101.3.4.2.3" => 64,
-            _ => return false,
-        };
-
-        let Ok(mgf) = params.mask_gen_algorithm() else {
-            return false;
-        };
-
-        if mgf.mgf.to_id_string() != "1.2.840.113549.1.1.8"
-            || mgf.hash.to_id_string() != hash_oid
-            || params.salt_length() != digest_len
-            || params.trailer_field() != 1
-        {
-            return false;
-        }
-
-        let Ok(hash_alg) = bcder::Oid::from_str(&hash_oid) else {
-            return false;
-        };
-
-        hash_alg
-    } else {
-        let Ok(oid) = ObjectIdentifier::new(&cert.signature_algorithm.algorithm.to_id_string())
-        else {
-            return false;
-        };
-        let Some(hash_alg) = hash_alg_for_sig_alg(&oid) else {
-            return false;
-        };
-
-        hash_alg
-    };
-
-    validate_ocsp_sig(
-        &sig_alg,
-        &hash_alg,
-        &bcder::OctetString::new(bytes::Bytes::copy_from_slice(cert.signature_value.as_ref())),
-        cert.tbs_certificate.as_ref(),
-        issuer.public_key().raw,
-    )
-    .is_ok()
-}
-
-/// Returns `true` only if `cert_id` identifies the end-entity certificate
-/// described by `signing_cert_chain` (`chain[0]` = end-entity certificate,
-/// `chain[1]` = its issuer), per RFC 6960 §4.1.1.
-///
-/// The `serialNumber`, `issuerNameHash`, and `issuerKeyHash` must all match.
-/// Fails closed (returns `false`) if the chain, the issuer certificate, or the
-/// `certId` hash algorithm is missing or cannot be reconstructed.
-fn cert_id_matches_signer(cert_id: &CertId, signing_cert_chain: &[Vec<u8>]) -> bool {
-    // Both the end-entity certificate and its issuer are required to
-    // reconstruct the certId: the serial number comes from the end-entity
-    // certificate, and the issuer hashes come from the issuer certificate.
-    let (Some(subject_der), Some(issuer_der)) =
-        (signing_cert_chain.first(), signing_cert_chain.get(1))
-    else {
-        return false;
-    };
-
-    let Ok((subject_remaining, subject)) = X509Certificate::from_der(subject_der) else {
-        return false;
-    };
-    let Ok((issuer_remaining, issuer)) = X509Certificate::from_der(issuer_der) else {
-        return false;
-    };
-
-    // serialNumber identifies the end-entity certificate.
-    if !subject_remaining.is_empty()
-        || !issuer_remaining.is_empty()
-        || x509_parser::num_bigint::BigInt::from_signed_bytes_be(cert_id.serial_number.as_bytes())
-            != x509_parser::num_bigint::BigInt::from_signed_bytes_be(subject.raw_serial())
-    {
-        return false;
-    }
-
-    // issuerNameHash and issuerKeyHash are computed over the issuer using the
-    // hash algorithm named in the response's certId (this matches how the OCSP
-    // request is constructed in `ocsp/fetch.rs`).
-    let Ok(issuer_name_raw) = crate::crypto::asn1::canonical_name_der(issuer.subject().as_raw())
-    else {
-        return false;
-    };
-    let issuer_key_raw = &issuer.public_key().subject_public_key.data;
-
-    let Some(expected_name_hash) = hash_by_oid(&cert_id.hash_algorithm.oid, &issuer_name_raw)
-    else {
-        return false;
-    };
-    let Some(expected_key_hash) = hash_by_oid(&cert_id.hash_algorithm.oid, issuer_key_raw) else {
-        return false;
-    };
-
-    cert_id.issuer_name_hash.as_bytes() == expected_name_hash.as_slice()
-        && cert_id.issuer_key_hash.as_bytes() == expected_key_hash.as_slice()
-}
-
-/// Hashes `data` with the digest algorithm identified by `alg`, or returns
-/// `None` if it is not an OCSP `certId` digest algorithm we support.
-fn hash_by_oid(alg: &ObjectIdentifier, data: &[u8]) -> Option<Vec<u8>> {
-    match alg.to_string().as_str() {
-        // SHA-1 (the default OCSP certId digest per RFC 6960)
-        "1.3.14.3.2.26" => Some(crate::crypto::hash::sha1(data)),
-        // SHA-256
-        "2.16.840.1.101.3.4.2.1" => Some(crate::crypto::hash::sha256(data)),
-        _ => None,
-    }
-}
-
-/// Return the hash algorithm oid for the given signature algorithm.
-fn hash_alg_for_sig_alg(sig_alg: &ObjectIdentifier) -> Option<bcder::Oid> {
-    match sig_alg.to_string().as_ref() {
-        "1.2.840.10045.4.3.2" => Some(bcder::Oid::from_str("2.16.840.1.101.3.4.2.1").ok()?),
-        "1.2.840.10045.4.3.3" => Some(bcder::Oid::from_str("2.16.840.1.101.3.4.2.2").ok()?),
-        "1.2.840.10045.4.3.4" => Some(bcder::Oid::from_str("2.16.840.1.101.3.4.2.3").ok()?),
-        "1.2.840.113549.1.1.11" => Some(bcder::Oid::from_str("2.16.840.1.101.3.4.2.1").ok()?),
-        "1.2.840.113549.1.1.12" => Some(bcder::Oid::from_str("2.16.840.1.101.3.4.2.2").ok()?),
-        "1.2.840.113549.1.1.13" => Some(bcder::Oid::from_str("2.16.840.1.101.3.4.2.3").ok()?),
-        "1.3.101.112" => Some(bcder::Oid::from_str("2.16.840.1.101.3.4.2.3").ok()?),
-        _ => None,
-    }
+    cert.is_issued_by(&issuer)
 }
 
 /// Describes errors that can be identified when parsing an OCSP response.
 #[derive(Debug, Eq, Error, PartialEq)]
 #[allow(unused)] // InvalidSystemTime may not exist on all platforms.
 pub(crate) enum OcspError {
+    /// An unrecognized verification failure, retaining the underlying diagnostic.
+    #[error("OCSP verification failed: {0}")]
+    Verification(#[source] VerificationError),
+
     /// An invalid certificate was detected.
     #[error("Invalid certificate detected")]
     InvalidCertificate,
@@ -594,14 +330,6 @@ pub(crate) enum OcspError {
     /// The certificate's status can not be determined.
     #[error("Unknown certificate status")]
     CertificateStatusUnknown,
-}
-
-fn status_time(value: &asn1::OcspGeneralizedTime) -> Result<time::OffsetDateTime, OcspError> {
-    if value.datetime.nanosecond() != 0 {
-        return Err(OcspError::InvalidCertificate);
-    }
-
-    Ok(value.datetime)
 }
 
 pub(crate) mod asn1;
@@ -1060,9 +788,68 @@ mod tests {
     }
 
     #[test]
+    fn invalid_issuer_is_a_typed_error_without_status_diagnostics() {
+        let responder = crate::crypto::ocsp::test_responder::IssuerResponder::new();
+        let der = responder.sign(responder.basic_response(false));
+        let mut log = StatusTracker::default();
+
+        let result = OcspResponse::from_der_checked(
+            &der,
+            &[responder.chain[0].clone(), vec![0xde, 0xad]],
+            None,
+            &mut log,
+        );
+
+        assert!(matches!(
+            result,
+            Err(crate::crypto::ocsp::OcspError::InvalidCertificate)
+        ));
+        assert!(log.logged_items().is_empty());
+    }
+
+    #[test]
+    fn embedded_issuer_signature_does_not_authenticate_an_unissued_leaf() {
+        let responder = crate::crypto::ocsp::test_responder::IssuerResponder::new();
+        let mut basic = responder.basic_response(false);
+        basic.certs = Some(vec![Any::from_der(&responder.chain[1]).unwrap()]);
+        let der = responder.sign(basic);
+        let mut leaf = Certificate::from_der(&responder.chain[0]).unwrap();
+        leaf.signature = x509_cert::der::asn1::BitString::from_bytes(&[0; 64]).unwrap();
+        let chain = vec![leaf.to_der().unwrap(), responder.chain[1].clone()];
+        let context =
+            contentauth_pki::x509::chain::ParsedChain::from_der(&chain[0], &chain[1..]).unwrap();
+
+        assert!(matches!(
+            contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
+                .unwrap()
+                .verify_signature(&context),
+            Err(contentauth_pki::ocsp::VerificationError::UnauthenticatedResponse)
+        ));
+
+        assert!(matches!(
+            contentauth_pki::sdk_compat::verify_ocsp_signature(
+                contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der).unwrap(),
+                &chain,
+            ),
+            Err(contentauth_pki::ocsp::VerificationError::UnauthenticatedResponse)
+        ));
+
+        let mut log = StatusTracker::default();
+        let output = OcspResponse::from_der_checked(&der, &chain, None, &mut log).unwrap();
+        assert!(output.ocsp_der.is_empty());
+        assert!(output.ocsp_certs.is_none());
+        assert!(log.logged_items().is_empty());
+    }
+
+    #[test]
     fn issuer_signed_response_without_certs_authenticates_both_responder_ids() {
         let responder = IssuerResponder::new();
         let now = time::macros::datetime!(2025-03-08 00:00:00 UTC);
+        let signing_chain = contentauth_pki::x509::chain::ParsedChain::from_der(
+            &responder.chain[0],
+            &responder.chain[1..],
+        )
+        .unwrap();
 
         for by_name in [false, true] {
             for certs in [
@@ -1074,6 +861,44 @@ mod tests {
                 let mut basic = responder.basic_response(by_name);
                 basic.certs = certs;
                 let der = responder.sign(basic);
+                let verified = contentauth_pki::sdk_compat::verify_ocsp_signature(
+                    contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der).unwrap(),
+                    &responder.chain,
+                )
+                .unwrap();
+
+                let typed = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
+                    .unwrap()
+                    .verify_signature(&signing_chain)
+                    .unwrap();
+
+                assert_eq!(
+                    typed.responder_certificates(),
+                    verified.responder_certificates()
+                );
+                assert_eq!(
+                    typed
+                        .responses_for_chain(&signing_chain)
+                        .next()
+                        .unwrap()
+                        .claims()
+                        .status()
+                        .unwrap(),
+                    contentauth_pki::ocsp::ClaimedStatus::Good
+                );
+
+                assert_eq!(verified.responder_certificates()[0], responder.chain[1]);
+                assert_eq!(
+                    verified
+                        .responses_for_certificate(&responder.chain)
+                        .next()
+                        .unwrap()
+                        .claims()
+                        .status()
+                        .unwrap(),
+                    contentauth_pki::ocsp::ClaimedStatus::Good
+                );
+
                 let mut log = StatusTracker::default();
                 let parsed =
                     OcspResponse::from_der_checked_at(&der, &responder.chain, None, now, &mut log)
@@ -1085,6 +910,36 @@ mod tests {
                 assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
                 assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
             }
+        }
+
+        let der = responder.sign(responder.basic_response(false));
+
+        for (index, expected) in [
+            (
+                0,
+                contentauth_pki::ocsp::VerificationError::UnauthenticatedResponse,
+            ),
+            (
+                1,
+                contentauth_pki::ocsp::VerificationError::InvalidCertificate,
+            ),
+        ] {
+            let mut trailing = responder.chain.clone();
+            trailing[index].extend_from_slice(&[0xde, 0xad]);
+            let context =
+                contentauth_pki::sdk_compat::parse_chain(&trailing[0], &trailing[1..]).unwrap();
+            let typed = contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der)
+                .unwrap()
+                .verify_signature(&context);
+            let raw = contentauth_pki::sdk_compat::verify_ocsp_signature(
+                contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der).unwrap(),
+                &trailing,
+            );
+
+            let typed_error = typed.err();
+
+            assert_eq!(typed_error, raw.err());
+            assert_eq!(typed_error, Some(expected));
         }
     }
 
@@ -1241,7 +1096,7 @@ mod tests {
             )
             .unwrap();
 
-            assert!(super::certificate_issued_by(
+            assert!(crate::crypto::ocsp::certificate_issued_by(
                 &leaf.to_der().unwrap(),
                 &issuer
             ));
@@ -1284,7 +1139,7 @@ mod tests {
                 )
                 .unwrap();
 
-                assert!(!super::certificate_issued_by(
+                assert!(!crate::crypto::ocsp::certificate_issued_by(
                     &leaf.to_der().unwrap(),
                     &issuer
                 ));
@@ -1293,20 +1148,50 @@ mod tests {
     }
 
     #[test]
+    fn issuance_authentication_preserves_legacy_trailing_certificate_bytes() {
+        let responder = IssuerResponder::new();
+        let [leaf, issuer] = responder.chain.as_slice() else {
+            panic!("test chain must contain the leaf and its issuer");
+        };
+
+        let mut trailing_leaf = leaf.clone();
+        trailing_leaf.extend_from_slice(&[0xde, 0xad]);
+
+        let mut trailing_issuer = issuer.clone();
+        trailing_issuer.extend_from_slice(&[0xde, 0xad]);
+
+        assert!(contentauth_pki::x509::ParsedCertificate::from_der(&trailing_leaf).is_err());
+        assert!(contentauth_pki::x509::ParsedCertificate::from_der(&trailing_issuer).is_err());
+
+        for leaf in [leaf, &trailing_leaf] {
+            for issuer in [issuer, &trailing_issuer] {
+                assert!(crate::crypto::ocsp::certificate_issued_by(leaf, issuer));
+            }
+        }
+    }
+
+    #[test]
     fn issuance_authentication_rejects_malformed_and_unsupported_certificates() {
-        let responder = super::test_responder::IssuerResponder::new();
+        let responder = crate::crypto::ocsp::test_responder::IssuerResponder::new();
         let [leaf_der, issuer_der] = responder.chain.as_slice() else {
             panic!("test chain must contain the leaf and its issuer");
         };
 
-        assert!(!super::certificate_issued_by(&[0xde, 0xad], issuer_der));
-        assert!(!super::certificate_issued_by(leaf_der, &[0xde, 0xad]));
+        assert!(!crate::crypto::ocsp::certificate_issued_by(
+            &[0xde, 0xad],
+            issuer_der
+        ));
+
+        assert!(!crate::crypto::ocsp::certificate_issued_by(
+            leaf_der,
+            &[0xde, 0xad]
+        ));
 
         let leaf = Certificate::from_der(leaf_der).unwrap();
         let mut mismatched = leaf.clone();
         mismatched.tbs_certificate.signature.oid =
             x509_cert::der::asn1::ObjectIdentifier::new_unwrap("1.2.3.4");
-        assert!(!super::certificate_issued_by(
+        assert!(!crate::crypto::ocsp::certificate_issued_by(
             &mismatched.to_der().unwrap(),
             issuer_der,
         ));
@@ -1315,7 +1200,7 @@ mod tests {
         unsupported.signature_algorithm.oid =
             x509_cert::der::asn1::ObjectIdentifier::new_unwrap("1.2.3.4");
         unsupported.tbs_certificate.signature = unsupported.signature_algorithm.clone();
-        assert!(!super::certificate_issued_by(
+        assert!(!crate::crypto::ocsp::certificate_issued_by(
             &unsupported.to_der().unwrap(),
             issuer_der,
         ));
@@ -1453,20 +1338,34 @@ mod tests {
         assert!(log.logged_items().is_empty());
     }
 
+    pub(crate) fn cert_id_matches_signer(cert_id: &super::asn1::CertId, chain: &[Vec<u8>]) -> bool {
+        let responder = IssuerResponder::new();
+        let mut basic = responder.basic_response(false);
+        basic.tbs_response_data.responses[0].cert_id = cert_id.clone();
+        let der = responder.delegated_response(basic);
+        let verified = contentauth_pki::sdk_compat::verify_ocsp_signature(
+            contentauth_pki::ocsp::ParsedOcspResponse::from_der(&der).unwrap(),
+            &responder.chain,
+        )
+        .unwrap();
+
+        verified.responses_for_certificate(chain).count() == 1
+    }
+
     #[test]
     fn cert_id_requires_serial_both_issuer_hashes_and_supported_algorithm() {
         let chain = signing_cert_chain();
         let original = basic_response().tbs_response_data.responses[0]
             .cert_id
             .clone();
-        assert!(super::cert_id_matches_signer(&original, &chain));
+        assert!(cert_id_matches_signer(&original, &chain));
         for invalid_chain in [
             vec![],
             chain[..1].to_vec(),
             vec![vec![0], chain[1].clone()],
             vec![chain[0].clone(), vec![0]],
         ] {
-            assert!(!super::cert_id_matches_signer(&original, &invalid_chain));
+            assert!(!cert_id_matches_signer(&original, &invalid_chain));
         }
 
         let mut wrong_serial = original.clone();
@@ -1478,7 +1377,7 @@ mod tests {
         let mut unsupported = original.clone();
         unsupported.hash_algorithm.oid = ObjectIdentifier::new_unwrap("1.2.3.4");
         for invalid in [wrong_serial, wrong_name, wrong_key, unsupported] {
-            assert!(!super::cert_id_matches_signer(&invalid, &chain));
+            assert!(!cert_id_matches_signer(&invalid, &chain));
         }
 
         let (_, issuer) = X509Certificate::from_der(&chain[1]).unwrap();
@@ -1490,45 +1389,41 @@ mod tests {
             &issuer.public_key().subject_public_key.data,
         ))
         .unwrap();
-        assert!(super::cert_id_matches_signer(&sha256, &chain));
+        assert!(cert_id_matches_signer(&sha256, &chain));
     }
 
     #[test]
     fn signature_algorithm_hash_mapping_and_unsupported_validator() {
-        for (signature, digest) in [
-            ("1.2.840.10045.4.3.2", "2.16.840.1.101.3.4.2.1"),
-            ("1.2.840.10045.4.3.3", "2.16.840.1.101.3.4.2.2"),
-            ("1.2.840.10045.4.3.4", "2.16.840.1.101.3.4.2.3"),
-            ("1.2.840.113549.1.1.11", "2.16.840.1.101.3.4.2.1"),
-            ("1.2.840.113549.1.1.12", "2.16.840.1.101.3.4.2.2"),
-            ("1.2.840.113549.1.1.13", "2.16.840.1.101.3.4.2.3"),
-            ("1.3.101.112", "2.16.840.1.101.3.4.2.3"),
+        for signature in [
+            "1.2.840.10045.4.3.2",
+            "1.2.840.10045.4.3.3",
+            "1.2.840.10045.4.3.4",
+            "1.2.840.113549.1.1.11",
+            "1.2.840.113549.1.1.12",
+            "1.2.840.113549.1.1.13",
+            "1.3.101.112",
         ] {
-            let oid = der::asn1::ObjectIdentifier::new(signature).unwrap();
-            assert_eq!(
-                super::hash_alg_for_sig_alg(&oid).unwrap().to_string(),
-                digest
+            let mut basic = basic_response();
+            basic.signature_algorithm.oid = ObjectIdentifier::new(signature).unwrap();
+            assert!(
+                contentauth_pki::ocsp::ParsedOcspResponse::from_der(&encode_response(&basic))
+                    .is_ok()
             );
         }
 
-        let unsupported = "1.2.3.4".parse::<bcder::Oid>().unwrap();
-        assert_eq!(
-            super::validate_ocsp_sig(
-                &unsupported,
-                &unsupported,
-                &bcder::OctetString::new(bytes::Bytes::new()),
-                b"data",
-                b"key",
-            ),
-            Err(c2pa_raw_crypto::RawSignatureValidationError::UnsupportedAlgorithm)
-        );
+        let mut basic = basic_response();
+        basic.signature_algorithm.oid = ObjectIdentifier::new_unwrap("1.2.3.4");
+        assert!(matches!(
+            contentauth_pki::ocsp::ParsedOcspResponse::from_der(&encode_response(&basic)),
+            Err(contentauth_pki::ocsp::ParseError::UnsupportedAlgorithm)
+        ));
     }
 
     // Re-sign mutated response data so the tests exercise status interpretation,
     // rather than stopping at signature verification.
     #[cfg(feature = "openssl")]
     fn sign_response(basic: BasicOcspResponse) -> Vec<u8> {
-        super::test_responder::TestResponder::new().sign(basic)
+        crate::crypto::ocsp::test_responder::TestResponder::new().sign(basic)
     }
 
     #[cfg(feature = "openssl")]
@@ -1797,7 +1692,10 @@ mod tests {
                 None,
                 &mut log,
             );
-            assert!(matches!(result, Err(super::OcspError::InvalidCertificate)));
+            assert!(matches!(
+                result,
+                Err(crate::crypto::ocsp::OcspError::InvalidCertificate)
+            ));
             assert!(log.logged_items().is_empty());
         }
     }
