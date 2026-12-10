@@ -1,7 +1,28 @@
 # Experimental asset-io integration
 
-Enable the non-default `unstable_asset_io` Cargo feature to use this integration.
-It is covered by the [experimental features policy](experimental-features.md).
+The `unstable_asset_io` Cargo feature is enabled by default during the transition
+to asset-io. Its name and custom handler APIs remain experimental; see the
+[experimental features policy](experimental-features.md).
+
+To use the legacy handlers, disable default features and explicitly restore any
+other defaults you need. For example, to keep OpenSSL and the default HTTP clients:
+
+```toml
+c2pa = { version = "0.93", default-features = false, features = ["openssl", "default_http"] }
+```
+
+Add any other required features, such as `file_io` or `pdf`, separately. Cargo
+features are additive across the dependency graph: the legacy handlers are used
+only if no dependency enables `unstable_asset_io`. Builds that already disable
+default features must explicitly enable `unstable_asset_io` to use asset-io,
+including Wasm and WASI builds using custom feature sets.
+
+The C FFI also enables asset-io by default and in its release builds. To build
+the C FFI with legacy handlers, disable its defaults and omit `unstable_asset_io`:
+
+```sh
+cargo build -p c2pa-c-ffi --no-default-features --features rust_native_crypto,http,add_thumbnails
+```
 
 ## Direct save
 
