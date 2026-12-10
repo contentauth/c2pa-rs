@@ -74,7 +74,7 @@ pub fn check_certificate_profile(
 /// authenticate headers, or apply certificate profile or trust policy.
 #[deprecated(
     since = "0.93.0",
-    note = "Use ParsedCoseSignature::from_tagged_slice instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    note = "For independent COSE parsing, use contentauth_pki::cose::ParsedSign1::from_tagged_slice with host-managed payload binding and reporting. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
 pub fn parse_cose_sign1(
     cose_bytes: &[u8],
@@ -87,7 +87,7 @@ pub fn parse_cose_sign1(
 /// Decode the protected algorithm without authenticating the signature.
 #[deprecated(
     since = "0.93.0",
-    note = "Use ParsedCoseSignature::signing_algorithm instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    note = "Use contentauth_pki::cose::ParsedSign1::signing_algorithm instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
 pub fn signing_alg_from_sign1(sign1: &CoseSign1) -> Result<SigningAlg, CoseError> {
     sign1::signing_algorithm_from_sign1_for_sdk(sign1)
@@ -96,7 +96,7 @@ pub fn signing_alg_from_sign1(sign1: &CoseSign1) -> Result<SigningAlg, CoseError
 /// Extract unverified certificate bytes, preferring integer label 33 over "x5chain".
 #[deprecated(
     since = "0.93.0",
-    note = "Use ParsedCoseSignature::certificate_chain instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    note = "Use contentauth_pki::cose::ParsedSign1::certificate_chain with CertificateHeaderPolicy::C2pa instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
 pub fn cert_chain_from_sign1(sign1: &CoseSign1) -> Result<Vec<Vec<u8>>, CoseError> {
     sign1::certificate_chain_from_sign1_for_sdk(sign1)
@@ -106,7 +106,7 @@ pub fn cert_chain_from_sign1(sign1: &CoseSign1) -> Result<Vec<Vec<u8>>, CoseErro
 #[async_generic]
 #[deprecated(
     since = "0.93.0",
-    note = "Use ParsedCoseSignature::signing_time or signing_time_async instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    note = "Use high-level SDK validation for timestamp policy and reporting. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
 pub fn signing_time_from_sign1(
     sign1: &CoseSign1,
@@ -125,7 +125,7 @@ pub fn signing_time_from_sign1(
 /// The returned DER bytes are unverified metadata.
 #[deprecated(
     since = "0.93.0",
-    note = "Use ParsedCoseSignature::ocsp_response_der instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    note = "Use high-level SDK validation for revocation reporting; raw OCSP-header extraction has no replacement SDK API. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
 pub fn get_ocsp_der(sign1: &CoseSign1) -> Option<Vec<u8>> {
     ocsp::get_ocsp_der(sign1)
@@ -145,7 +145,7 @@ pub fn get_ocsp_der(sign1: &CoseSign1) -> Option<Vec<u8>> {
 #[allow(clippy::too_many_arguments)]
 #[deprecated(
     since = "0.93.0",
-    note = "Use ParsedCoseSignature::check_ocsp_status or check_ocsp_status_async instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    note = "Use high-level SDK validation for OCSP policy and reporting. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
 pub fn check_ocsp_status(
     sign1: &CoseSign1,
@@ -194,4 +194,112 @@ pub fn check_ocsp_status(
 )]
 pub fn timestamptoken_from_timestamprsp(ts: &[u8]) -> crate::Result<Vec<u8>> {
     sigtst::timestamp_token_from_response(ts)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use coset::{cbor::value::Value, HeaderBuilder, ProtectedHeader, TaggedCborSerializable};
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+    use crate::validation_status::CLAIM_SIGNATURE_MISMATCH;
+
+    #[c2pa_macros::c2pa_test_async]
+    #[allow(
+        deprecated,
+        reason = "Verify compatibility until the legacy API's scheduled removal."
+    )]
+    async fn legacy_api_preserves_bytes_metadata_and_missing_timestamp_behavior() {
+        use crate::crypto::cose::{
+            cert_chain_from_sign1, get_ocsp_der, parse_cose_sign1, signing_alg_from_sign1,
+            signing_time_from_sign1, signing_time_from_sign1_async,
+        };
+
+        let protected = vec![0xa1, 0x18, 0x01, 0x38, 0x06];
+        let inner = CoseSign1 {
+            protected: ProtectedHeader {
+                original_data: Some(protected.clone()),
+                header: HeaderBuilder::new()
+                    .algorithm(coset::iana::Algorithm::ES256)
+                    .build(),
+            },
+            unprotected: HeaderBuilder::new()
+                .value(33, Value::Bytes(b"leaf".to_vec()))
+                .text_value(
+                    "rVals".into(),
+                    Value::Map(vec![(
+                        Value::Text("ocspVals".into()),
+                        Value::Array(vec![Value::Bytes(b"ocsp".to_vec())]),
+                    )]),
+                )
+                .build(),
+            payload: Some(b"embedded".to_vec()),
+            signature: vec![1, 2],
+        };
+        let encoded = inner.to_tagged_vec().unwrap();
+        let mut log = StatusTracker::default();
+        let parsed: CoseSign1 = parse_cose_sign1(&encoded, b"supplied", &mut log).unwrap();
+
+        assert_eq!(
+            parsed.protected.original_data.as_deref(),
+            Some(protected.as_slice())
+        );
+        assert_eq!(parsed.payload.as_deref(), Some(b"supplied".as_slice()));
+        assert_eq!(parsed.signature, [1, 2]);
+        assert_eq!(signing_alg_from_sign1(&parsed).unwrap(), SigningAlg::Es256);
+        assert_eq!(
+            cert_chain_from_sign1(&parsed).unwrap(),
+            vec![b"leaf".to_vec()]
+        );
+        assert_eq!(get_ocsp_der(&parsed), Some(b"ocsp".to_vec()));
+        assert!(log.logged_items().is_empty());
+
+        assert!(signing_time_from_sign1(&parsed, b"supplied", false).is_none());
+        assert!(signing_time_from_sign1_async(&parsed, b"supplied", false)
+            .await
+            .is_none());
+
+        let mut log = StatusTracker::default();
+        assert!(matches!(
+            parse_cose_sign1(&encoded[1..], b"", &mut log),
+            Err(CoseError::CborParsingError(_))
+        ));
+        assert!(log.has_status(CLAIM_SIGNATURE_MISMATCH));
+    }
+
+    #[test]
+    #[allow(
+        deprecated,
+        reason = "Verify compatibility until the legacy API's scheduled removal."
+    )]
+    fn legacy_api_retains_typed_credential_conflicts() {
+        use crate::crypto::cose::{
+            cert_chain_from_sign1, parse_cose_sign1, signing_alg_from_sign1,
+        };
+
+        let inner = CoseSign1 {
+            protected: ProtectedHeader {
+                header: HeaderBuilder::new()
+                    .value(33, Value::Bytes(b"leaf".to_vec()))
+                    .build(),
+                ..Default::default()
+            },
+            unprotected: HeaderBuilder::new().value(33, Value::Null).build(),
+            ..Default::default()
+        };
+        let encoded = inner.to_tagged_vec().unwrap();
+        let parsed = parse_cose_sign1(&encoded, b"", &mut StatusTracker::default()).unwrap();
+
+        assert!(matches!(
+            cert_chain_from_sign1(&parsed),
+            Err(CoseError::MultipleSigningCertificateChains)
+        ));
+        assert!(matches!(
+            signing_alg_from_sign1(&parsed),
+            Err(CoseError::UnsupportedSigningAlgorithm)
+        ));
+    }
 }

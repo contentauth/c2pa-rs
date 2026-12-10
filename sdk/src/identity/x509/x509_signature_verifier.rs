@@ -23,7 +23,7 @@ use crate::{
     crypto::{
         cose::{
             parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateInfo, CertificateTrustPolicy,
-            CoseError, ParsedCoseSignature, TrustAnchorType, Verifier,
+            CoseError, TrustAnchorType, Verifier,
         },
         internal,
     },
@@ -201,7 +201,7 @@ pub struct X509SignatureInfo {
     /// Parsed COSE signature.
     #[deprecated(
         since = "0.93.0",
-        note = "Use X509SignatureInfo::cose_signature instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+        note = "Use cert_info for certificate and signature reporting; raw COSE access has no replacement SDK API. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
     )]
     pub cose_sign1: CoseSign1,
 
@@ -223,17 +223,6 @@ impl X509SignatureInfo {
             signer_payload,
             cose_sign1,
             cert_info,
-        }
-    }
-
-    /// Return an opaque copy of the parsed signature, without exposing codec types.
-    #[allow(
-        deprecated,
-        reason = "Read the legacy backing field until its scheduled removal."
-    )]
-    pub fn cose_signature(&self) -> ParsedCoseSignature {
-        ParsedCoseSignature {
-            inner: self.cose_sign1.clone(),
         }
     }
 }

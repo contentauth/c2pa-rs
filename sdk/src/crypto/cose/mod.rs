@@ -56,9 +56,6 @@ pub(crate) use ocsp::{
     fetch_and_check_ocsp_response_async, get_ocsp_der as get_ocsp_der_for_sdk,
 };
 
-mod parsed_signature;
-pub use parsed_signature::ParsedCoseSignature;
-
 mod sign;
 pub use sign::CosePayload;
 pub(crate) use sign::{cose_reserve_size, sign, sign_async};

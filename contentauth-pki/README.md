@@ -499,26 +499,29 @@ Unprotected headers are not authenticated, even after payload verification.
 Timestamps and OCSP claims still require their own checks. The SDK retains role/
 EKU selection, trust/profile/time policy, CAWG acceptance, timestamp and OCSP
 orchestration, settings/context, I/O, and C2PA/CAWG status reporting.
-`ParsedCoseSignature::from_tagged_slice` provides the SDK-owned opaque boundary,
-including SDK error reporting and supplied-payload restoration. Its read-only
-methods expose signature, protected-header, and supplied-payload bytes, algorithm,
-and certificate chain. `signing_time`/`signing_time_async`, `ocsp_response_der`,
-and `check_ocsp_status`/`check_ocsp_status_async` preserve the SDK's timestamp and
-OCSP orchestration without exposing the codec. `X509SignatureInfo::cose_signature`
-returns an opaque copy. There is no public conversion, dereference, or mutable
-header access from the new type to the codec.
+The SDK does not add a public parsed-signature wrapper or raw-signature accessor.
+Independent COSE consumers use this crate's `ParsedSign1`; SDK consumers use
+high-level validation and its certificate, timestamp, and revocation reporting.
 
 Existing public APIs that expose `coset` retain their signatures for compatibility:
 `parse_cose_sign1`, `signing_alg_from_sign1`, `cert_chain_from_sign1`,
 `signing_time_from_sign1` and its async counterpart, `get_ocsp_der`,
 `check_ocsp_status` and its async counterpart, and
 `X509SignatureInfo::cose_sign1`. All are deprecated since 0.93.0 and will be
-removed in 0.94.0 (scheduled for mid-March 2027); their notices identify opaque
-replacements. The raw APIs therefore remain temporarily visible, not immediately
-source-breaking. SDK-internal consumers use private helpers with unchanged typed
-errors and owned chain bytes. `Verifier` and other codec-independent trust/status
-orchestration are not deprecated. Previous error/status mappings and check
-ordering remain in the SDK adapter.
+removed in 0.94.0 (scheduled for mid-March 2027). Parse original tagged bytes with
+`ParsedSign1::from_tagged_slice` for independent mechanics, then use
+`signing_algorithm` or `certificate_chain` with `CertificateHeaderPolicy::C2pa`;
+decoded values remain unverified. Hosts manage payload binding and reporting.
+Use high-level SDK validation for timestamp and OCSP policy, and
+`X509SignatureInfo::cert_info` for certificate and signature reporting.
+Raw signature and OCSP-header access have no replacement SDK API.
+The legacy shims live together in the SDK's private `crypto/cose/deprecated.rs`
+module and retain their existing public re-exports. They therefore remain
+temporarily visible, not immediately source-breaking. SDK-internal consumers use
+private helpers with unchanged typed errors and owned chain bytes.
+`Verifier` and other codec-independent trust/status orchestration are not
+deprecated. Previous error/status mappings and check ordering remain in the SDK
+adapter.
 
 The ICA `From<coset::CoseError>` conversion for
 `ValidationError<IcaValidationError>` is also documented as deprecated since
