@@ -22,8 +22,8 @@ use serde::Serialize;
 use crate::{
     crypto::{
         cose::{
-            parse_cose_sign1, CertificateInfo, CertificateTrustPolicy, CoseError, TrustAnchorType,
-            Verifier,
+            parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateInfo, CertificateTrustPolicy,
+            CoseError, ParsedCoseSignature, TrustAnchorType, Verifier,
         },
         internal,
     },
@@ -169,10 +169,8 @@ impl X509SignatureVerifier<'_> {
 
                             e => ValidationError::SignatureError(e),
                         })
-                        .map(|cert_info| X509SignatureInfo {
-                            signer_payload: signer_payload.clone(),
-                            cose_sign1,
-                            cert_info,
+                        .map(|cert_info| {
+                            X509SignatureInfo::new(signer_payload.clone(), cose_sign1, cert_info)
                         })
                 }
 
@@ -201,10 +199,43 @@ pub struct X509SignatureInfo {
     pub signer_payload: SignerPayload,
 
     /// Parsed COSE signature.
+    #[deprecated(
+        since = "0.93.0",
+        note = "Use X509SignatureInfo::cose_signature instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    )]
     pub cose_sign1: CoseSign1,
 
     /// Information about the X.509 certificate chain.
     pub cert_info: CertificateInfo,
+}
+
+impl X509SignatureInfo {
+    #[allow(
+        deprecated,
+        reason = "Populate the legacy public field until its scheduled removal."
+    )]
+    pub(crate) fn new(
+        signer_payload: SignerPayload,
+        cose_sign1: CoseSign1,
+        cert_info: CertificateInfo,
+    ) -> Self {
+        Self {
+            signer_payload,
+            cose_sign1,
+            cert_info,
+        }
+    }
+
+    /// Return an opaque copy of the parsed signature, without exposing codec types.
+    #[allow(
+        deprecated,
+        reason = "Read the legacy backing field until its scheduled removal."
+    )]
+    pub fn cose_signature(&self) -> ParsedCoseSignature {
+        ParsedCoseSignature {
+            inner: self.cose_sign1.clone(),
+        }
+    }
 }
 
 impl ToCredentialSummary for X509SignatureInfo {

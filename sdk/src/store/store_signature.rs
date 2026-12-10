@@ -20,8 +20,8 @@ use crate::{
     cose_sign::{cose_sign, cose_sign_async},
     cose_validator::{check_ocsp_status, check_ocsp_status_async, verify_cose, verify_cose_async},
     crypto::cose::{
-        fetch_and_check_ocsp_response, fetch_and_check_ocsp_response_async, parse_cose_sign1,
-        TimeStampStorage,
+        fetch_and_check_ocsp_response, fetch_and_check_ocsp_response_async,
+        parse_cose_sign1_for_sdk as parse_cose_sign1, TimeStampStorage,
     },
     error::{Error, Result},
     settings::{builder::OcspFetchScope, Settings},

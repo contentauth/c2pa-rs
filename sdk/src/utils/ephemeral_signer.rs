@@ -138,8 +138,8 @@ mod tests {
         cose_sign::{cose_sign, sign_claim},
         cose_validator::verify_cose,
         crypto::cose::{
-            certificate_chain_from_sign1_for_sdk, parse_cose_sign1, CertificateTrustPolicy,
-            TimeStampStorage,
+            certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
+            CertificateTrustPolicy, TimeStampStorage,
         },
         settings::Settings,
         status_tracker::StatusTracker,

@@ -1769,8 +1769,8 @@ pub(crate) mod message_imprint_regression {
 
         use crate::{
             crypto::cose::{
-                parse_cose_sign1, sign, trusted_cawg_timestamp, RawSignerCoseSigner,
-                TimeStampStorage, TrustAnchorType,
+                parse_cose_sign1_for_sdk as parse_cose_sign1, sign, trusted_cawg_timestamp,
+                RawSignerCoseSigner, TimeStampStorage, TrustAnchorType,
             },
             utils::{
                 test::{create_test_store, create_test_streams},

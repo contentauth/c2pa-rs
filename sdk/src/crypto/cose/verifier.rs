@@ -16,7 +16,7 @@ use std::{borrow::Cow, io::Write};
 use async_generic::async_generic;
 use c2pa_raw_crypto::RawSignatureValidationError;
 use contentauth_pki::{
-    cose::{CertificateHeaderPolicy, VerificationError},
+    cose::{CertificateHeaderPolicy, ParsedSign1, VerificationError},
     sdk_compat::cose as pki_cose,
 };
 use coset::CoseSign1;
@@ -27,7 +27,7 @@ use crate::{
         asn1::rfc3161::TstInfo,
         base64::encode,
         cose::{
-            certificate_chain_from_sign1_for_sdk, parse_cose_sign1,
+            certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
             signing_algorithm_from_sign1_for_sdk, CertificateInfo, CertificateRole,
             CertificateTrustError, CertificateTrustPolicy, CoseError, TrustAnchorType,
         },
@@ -150,7 +150,9 @@ impl Verifier<'_> {
             return Err(CoseError::UnsupportedSigningAlgorithm);
         };
 
-        if pki_cose::check_signature_encoding(&sign1, alg).is_err() {
+        let parsed = ParsedSign1::from_tagged_slice(cose_sign1)?;
+
+        if pki_cose::check_parsed_signature_encoding(&parsed, alg).is_err() {
             // Should have been in P1363 format, not DER.
             log_item!(
                 "Cose_Sign1",
@@ -209,8 +211,8 @@ impl Verifier<'_> {
         }
 
         let certs = certificate_chain_from_sign1_for_sdk(&sign1)?;
-        let verified = pki_cose::verify_signature(
-            &sign1,
+        let verified = pki_cose::verify_parsed_signature(
+            &parsed,
             data,
             additional_data,
             CertificateHeaderPolicy::C2pa,

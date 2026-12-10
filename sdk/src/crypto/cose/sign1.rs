@@ -13,8 +13,11 @@
 
 use async_generic::async_generic;
 use c2pa_raw_crypto::SigningAlg;
-use contentauth_pki::{cose::CertificateHeaderPolicy, sdk_compat::cose as pki_cose};
-use coset::CoseSign1;
+use contentauth_pki::{
+    cose::{CertificateHeaderPolicy, VerificationError},
+    sdk_compat::cose as pki_cose,
+};
+use coset::{CoseSign1, TaggedCborSerializable};
 
 use crate::{
     crypto::cose::{
@@ -28,12 +31,13 @@ use crate::{
 /// Parse a byte slice as a COSE Sign1 data structure.
 ///
 /// Log errors that might occur to the provided [`StatusTracker`].
-pub fn parse_cose_sign1(
+pub(crate) fn parse_cose_sign1(
     cose_bytes: &[u8],
     data: &[u8],
     validation_log: &mut StatusTracker,
 ) -> Result<CoseSign1, CoseError> {
-    let mut sign1 = pki_cose::parse_tagged(cose_bytes)
+    let mut sign1 = CoseSign1::from_tagged_slice(cose_bytes)
+        .map_err(|error| VerificationError::CborParsingError(error.to_string()))
         .map_err(CoseError::from)
         .inspect_err(|error| {
             log_item!(
@@ -51,40 +55,20 @@ pub fn parse_cose_sign1(
     Ok(sign1)
 }
 
-/// Decode the protected signing algorithm without authenticating the signature.
-///
-/// Use [`contentauth_pki::cose::ParsedSign1::signing_algorithm`] after parsing
-/// the original tagged bytes. Neither operation authenticates the algorithm.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use contentauth_pki::cose::ParsedSign1::signing_algorithm instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+#[allow(
+    deprecated,
+    reason = "Adapt legacy decoded headers without changing SDK acceptance."
 )]
-pub fn signing_alg_from_sign1(sign1: &coset::CoseSign1) -> Result<SigningAlg, CoseError> {
-    signing_algorithm_from_sign1_for_sdk(sign1)
-}
-
 pub(crate) fn signing_algorithm_from_sign1_for_sdk(
     sign1: &coset::CoseSign1,
 ) -> Result<SigningAlg, CoseError> {
     pki_cose::signing_algorithm(sign1).map_err(Into::into)
 }
 
-/// Extract the signing certificate chain, preferring integer label 33 over "x5chain".
-///
-/// C2PA 2.5 section 13.5 treats the two labels as one credential, but rejects
-/// the same label appearing in both protected and unprotected headers.
-///
-/// Use [`contentauth_pki::cose::ParsedSign1::certificate_chain`] with
-/// [`CertificateHeaderPolicy::C2pa`] after parsing the original tagged bytes.
-/// The returned certificate bytes remain unverified.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use contentauth_pki::cose::ParsedSign1::certificate_chain with CertificateHeaderPolicy::C2pa instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+#[allow(
+    deprecated,
+    reason = "Adapt legacy decoded headers without changing SDK acceptance."
 )]
-pub fn cert_chain_from_sign1(sign1: &coset::CoseSign1) -> Result<Vec<Vec<u8>>, CoseError> {
-    certificate_chain_from_sign1_for_sdk(sign1)
-}
-
 pub(crate) fn certificate_chain_from_sign1_for_sdk(
     sign1: &coset::CoseSign1,
 ) -> Result<Vec<Vec<u8>>, CoseError> {
@@ -100,7 +84,7 @@ pub(crate) fn certificate_chain_from_sign1_for_sdk(
 ///
 /// Should not be used for certificate validation.
 #[async_generic]
-pub fn signing_time_from_sign1(
+pub(crate) fn signing_time_from_sign1(
     sign1: &coset::CoseSign1,
     data: &[u8],
     verify_trust: bool,
@@ -144,6 +128,8 @@ mod tests {
         reason = "Exercise the retained public compatibility wrappers."
     )]
     fn deprecated_mechanics_preserve_results_and_typed_failures() {
+        use crate::crypto::cose::{cert_chain_from_sign1, signing_alg_from_sign1};
+
         let mut sign1 = CoseSign1::default();
         sign1.protected.header.alg = Some(RegisteredLabelWithPrivate::Assigned(Algorithm::ES256));
         sign1
@@ -152,6 +138,14 @@ mod tests {
             .push((Label::Int(33), Value::Bytes(b"leaf".to_vec())));
 
         assert_eq!(signing_alg_from_sign1(&sign1).unwrap(), SigningAlg::Es256);
+        assert_eq!(
+            cert_chain_from_sign1(&sign1).unwrap(),
+            vec![b"leaf".to_vec()]
+        );
+
+        // Legacy helpers inspect caller-supplied headers without reparsing them.
+        sign1.unprotected.rest.push((Label::Int(33), Value::Null));
+
         assert_eq!(
             cert_chain_from_sign1(&sign1).unwrap(),
             vec![b"leaf".to_vec()]

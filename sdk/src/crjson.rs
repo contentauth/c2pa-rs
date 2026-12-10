@@ -28,8 +28,9 @@ use crate::{
     crypto::{
         base64,
         cose::{
-            certificate_chain_from_sign1_for_sdk, parse_cose_sign1,
-            signing_algorithm_from_sign1_for_sdk, signing_time_from_sign1,
+            certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
+            signing_algorithm_from_sign1_for_sdk,
+            signing_time_from_sign1_for_sdk as signing_time_from_sign1,
             timestamp_token_bytes_from_sign1,
         },
         internal,

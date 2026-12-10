@@ -24,9 +24,9 @@ use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{
-            certificate_chain_from_sign1_for_sdk, get_cose_tst_info, parse_cose_sign1,
-            validate_cose_tst_info, CertificateInfo, CertificateTrustError, CertificateTrustPolicy,
-            CoseError, TimeStampStorage, Verifier,
+            certificate_chain_from_sign1_for_sdk, get_cose_tst_info,
+            parse_cose_sign1_for_sdk as parse_cose_sign1, validate_cose_tst_info, CertificateInfo,
+            CertificateTrustError, CertificateTrustPolicy, CoseError, TimeStampStorage, Verifier,
         },
         internal,
         time_stamp::{verify_time_stamp, TimeStampError},

@@ -41,20 +41,32 @@ mod error;
 pub use error::CoseError;
 
 mod ocsp;
-pub use ocsp::{check_ocsp_status, check_ocsp_status_async, get_ocsp_der, OcspFetchPolicy};
-pub(crate) use ocsp::{fetch_and_check_ocsp_response, fetch_and_check_ocsp_response_async};
+pub use ocsp::OcspFetchPolicy;
+pub(crate) use ocsp::{
+    check_ocsp_status as check_ocsp_status_for_sdk,
+    check_ocsp_status_async as check_ocsp_status_for_sdk_async, fetch_and_check_ocsp_response,
+    fetch_and_check_ocsp_response_async, get_ocsp_der as get_ocsp_der_for_sdk,
+};
+
+mod parsed_signature;
+#[allow(deprecated)]
+pub use parsed_signature::{
+    cert_chain_from_sign1, check_ocsp_status, check_ocsp_status_async, get_ocsp_der,
+    parse_cose_sign1, signing_alg_from_sign1, signing_time_from_sign1,
+    signing_time_from_sign1_async, ParsedCoseSignature,
+};
 
 mod sign;
 pub use sign::CosePayload;
 pub(crate) use sign::{cose_reserve_size, sign, sign_async};
 
 mod sign1;
-#[allow(deprecated)]
-pub use sign1::{cert_chain_from_sign1, signing_alg_from_sign1};
 pub(crate) use sign1::{
-    certificate_chain_from_sign1_for_sdk, signing_algorithm_from_sign1_for_sdk,
+    certificate_chain_from_sign1_for_sdk, parse_cose_sign1 as parse_cose_sign1_for_sdk,
+    signing_algorithm_from_sign1_for_sdk,
+    signing_time_from_sign1 as signing_time_from_sign1_for_sdk,
+    signing_time_from_sign1_async as signing_time_from_sign1_for_sdk_async,
 };
-pub use sign1::{parse_cose_sign1, signing_time_from_sign1, signing_time_from_sign1_async};
 
 mod sigtst;
 #[allow(deprecated, unused_imports)]

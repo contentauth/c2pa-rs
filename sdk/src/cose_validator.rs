@@ -24,10 +24,12 @@ use crate::{
         asn1::rfc3161::TstInfo,
         base64,
         cose::{
-            certificate_chain_from_sign1_for_sdk, parse_cose_sign1,
-            signing_algorithm_from_sign1_for_sdk, signing_time_from_sign1,
-            signing_time_from_sign1_async, validate_cose_tst_info, validate_cose_tst_info_async,
-            CertificateInfo, CertificateTrustPolicy, OcspFetchPolicy, Verifier,
+            certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
+            signing_algorithm_from_sign1_for_sdk,
+            signing_time_from_sign1_for_sdk as signing_time_from_sign1,
+            signing_time_from_sign1_for_sdk_async as signing_time_from_sign1_async,
+            validate_cose_tst_info, validate_cose_tst_info_async, CertificateInfo,
+            CertificateTrustPolicy, OcspFetchPolicy, Verifier,
         },
         ocsp::OcspResponse,
     },
@@ -56,7 +58,7 @@ pub(crate) fn check_ocsp_status(
     };
 
     if _sync {
-        Ok(crate::crypto::cose::check_ocsp_status(
+        Ok(crate::crypto::cose::check_ocsp_status_for_sdk(
             sign1,
             data,
             fetch_policy,
@@ -67,7 +69,7 @@ pub(crate) fn check_ocsp_status(
             context,
         )?)
     } else {
-        Ok(crate::crypto::cose::check_ocsp_status_async(
+        Ok(crate::crypto::cose::check_ocsp_status_for_sdk_async(
             sign1,
             data,
             fetch_policy,

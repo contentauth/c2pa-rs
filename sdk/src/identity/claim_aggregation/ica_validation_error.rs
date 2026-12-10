@@ -92,6 +92,13 @@ pub enum IcaValidationError {
     SignerPayloadMismatch,
 }
 
+/// Legacy codec conversion, deprecated since SDK 0.93.0.
+///
+/// Will be removed in 0.94.0 (scheduled for mid-March 2027). Rust does not support
+/// deprecating trait implementations, so this notice cannot produce a compiler
+/// warning. New code should construct
+/// `ValidationError::SignatureError(IcaValidationError::CoseDecodeError(message))`
+/// without exposing the codec's error type.
 impl From<coset::CoseError> for ValidationError<IcaValidationError> {
     fn from(err: coset::CoseError) -> Self {
         // We capture the string error because `coset::CoseError` doesn't implement Eq

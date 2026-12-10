@@ -21,6 +21,16 @@
 //! retain all C2PA/CAWG orchestration and reporting. This is not a signing framework
 //! or a general-purpose COSE environment.
 //!
+//! We intend to replace the internal `coset` codec with `c2pa_cbor::cose`.
+//! Its current parser applies header-policy checks before the SDK can preserve
+//! its established diagnostics and rejection order, and its COSE errors lack
+//! typed categories for that mapping. Migration therefore needs an explicit
+//! structural parsing path and typed errors, followed by compatibility tests:
+//! <https://github.com/contentauth/c2pa-cbor/issues/44> and
+//! <https://github.com/contentauth/c2pa-cbor/issues/45>.
+//! Keep codec types out of new public APIs so that switch remains internal.
+//! Existing codec-exposing compatibility APIs are deprecated for SDK 0.94.0 removal.
+//!
 //! ```rust
 //! use contentauth_pki::cose::{CertificateHeaderPolicy, ParsedSign1, Payload, VerificationError};
 //!
@@ -465,8 +475,17 @@ mod tests {
 
         #[cfg(feature = "sdk-compat")]
         {
-            let verified =
-                crate::sdk_compat::cose::verify_signature(&sign1, b"payload", b"aad", POLICY)?;
+            let parsed = ParsedSign1::from_tagged_slice(&encoded)?;
+            assert_eq!(parsed.signing_algorithm()?, SigningAlg::Es256);
+            assert_eq!(
+                parsed.certificate_chain(POLICY)?,
+                vec![certificate_der.as_slice()]
+            );
+            crate::sdk_compat::cose::check_parsed_signature_encoding(&parsed, SigningAlg::Es256)?;
+
+            let verified = crate::sdk_compat::cose::verify_parsed_signature(
+                &parsed, b"payload", b"aad", POLICY,
+            )?;
 
             assert_eq!(verified.payload(), b"payload");
         }

@@ -622,8 +622,8 @@ mod tests {
     use super::*;
     use crate::{
         crypto::cose::{
-            cose_signer::tests::TestSigner, get_ocsp_der, signing_algorithm_from_sign1_for_sdk,
-            Verifier,
+            cose_signer::tests::TestSigner, get_ocsp_der_for_sdk as get_ocsp_der,
+            signing_algorithm_from_sign1_for_sdk, Verifier,
         },
         status_tracker::StatusTracker,
     };

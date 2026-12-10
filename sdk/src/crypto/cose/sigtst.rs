@@ -476,7 +476,10 @@ mod tests {
         use openssl::hash::MessageDigest;
 
         use crate::crypto::{
-            cose::{signing_time_from_sign1, signing_time_from_sign1_async},
+            cose::{
+                signing_time_from_sign1_for_sdk as signing_time_from_sign1,
+                signing_time_from_sign1_for_sdk_async as signing_time_from_sign1_async,
+            },
             time_stamp::verify::message_imprint_regression::{build_token, OID_SHA256},
         };
 

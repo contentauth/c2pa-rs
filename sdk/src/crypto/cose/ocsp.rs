@@ -50,7 +50,7 @@ use crate::{
     context: &Context,
 ))]
 #[allow(clippy::too_many_arguments)]
-pub fn check_ocsp_status(
+pub(crate) fn check_ocsp_status(
     sign1: &CoseSign1,
     data: &[u8],
     fetch_policy: OcspFetchPolicy,
@@ -865,7 +865,7 @@ fn validate_fetched_ocsp(
 }
 
 /// Returns the DER-encoded OCSP response from the "rVals" unprotected header in a COSE_Sign1 message.
-pub fn get_ocsp_der(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
+pub(crate) fn get_ocsp_der(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
     let der = sign1
         .unprotected
         .rest
@@ -933,7 +933,10 @@ mod tests {
         crypto::{
             asn1::{rfc3161::MessageImprint, AlgorithmIdentifier, GeneralizedTime},
             cert_chain_pem_to_der,
-            cose::{parse_cose_sign1, CertificateTrustPolicy, TrustAnchorType},
+            cose::{
+                parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateTrustPolicy,
+                TrustAnchorType,
+            },
             ocsp::{
                 test_responder::{
                     encode_response, good_basic_response, ocsp_time, IssuerResponder,
