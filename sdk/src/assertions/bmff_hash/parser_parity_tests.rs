@@ -192,12 +192,15 @@ fn assets_with_merkle_proof_boxes_parse_the_same() {
 #[cfg(feature = "file_io")]
 #[test]
 fn signed_fragments_parse_the_same() {
-    use crate::{utils::test::test_context, Builder, BuilderIntent, DigitalSourceType};
+    use crate::{
+        utils::{io_utils::tempdirectory, test::test_context},
+        Builder, BuilderIntent, DigitalSourceType,
+    };
 
     let context = test_context().into_shared();
     let mut builder = Builder::from_shared_context(&context);
     builder.set_intent(BuilderIntent::Create(DigitalSourceType::Empty));
-    let output = tempfile::tempdir().unwrap();
+    let output = tempdirectory().unwrap();
     let init = fixture_path("bunny/**/BigBuckBunny_2s_init.mp4");
     builder
         .sign_fragmented_files(
