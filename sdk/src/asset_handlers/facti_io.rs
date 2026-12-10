@@ -43,9 +43,9 @@ static SUPPORTED_TYPES: [&str; 6] = [
 ];
 
 // Magic bytes for each format variant (first 2 bytes differ, last 2 are always 41 00)
-const MAGIC_FACTI: [u8; 4] = [0xFA, 0x49, 0x41, 0x00];
-const MAGIC_FACTA: [u8; 4] = [0xFA, 0x41, 0x41, 0x00];
-const MAGIC_FACTV: [u8; 4] = [0xFA, 0x56, 0x41, 0x00];
+const MAGIC_FACTI: [u8; 4] = [0xfa, 0x49, 0x41, 0x00];
+const MAGIC_FACTA: [u8; 4] = [0xfa, 0x41, 0x41, 0x00];
+const MAGIC_FACTV: [u8; 4] = [0xfa, 0x56, 0x41, 0x00];
 
 const C2PA_BLOCK_TYPE: &[u8; 4] = b"C2PA";
 
@@ -78,7 +78,9 @@ fn parse_layout(reader: &mut dyn ReadSeek) -> Result<FactiLayout> {
         .read_exact(&mut magic)
         .map_err(|_| Error::InvalidAsset("Too short for .fact* magic".to_string()))?;
     if !is_valid_magic(&magic) {
-        return Err(Error::InvalidAsset("Invalid .fact* magic bytes".to_string()));
+        return Err(Error::InvalidAsset(
+            "Invalid .fact* magic bytes".to_string(),
+        ));
     }
 
     // Read metadata length
@@ -339,7 +341,7 @@ pub mod tests {
     /// Contains a small JPEG payload and space for extension blocks.
     pub fn build_test_facti_container() -> Vec<u8> {
         let metadata = br#"{"format_version":2,"image_length":2,"creator":"test"}"#;
-        let media = [0xFF, 0xD8]; // minimal JPEG SOI marker
+        let media = [0xff, 0xd8]; // minimal JPEG SOI marker
         let meta_len = metadata.len() as u32;
 
         let mut buf = Vec::new();

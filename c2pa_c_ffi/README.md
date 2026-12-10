@@ -22,6 +22,21 @@ The C language is not object-oriented, does not perform garbage collection, and 
 
 For these reasons, use the the C++ API unless you have a specific reason to use C.
 
+## Byte-buffer ownership
+
+Returned byte buffers are library-owned and read-only. Release each non-null
+allocation exactly once with `c2pa_free`, never C `free`, `realloc`, C++ `delete`,
+or a foreign container's deallocator. Follow the returning function's documented
+byte count and lifetime.
+
+Stream callbacks borrow buffers only for the duration of the callback; do not
+retain or free them. HTTP resolver callbacks instead transfer ownership of a
+`malloc`-allocated response body to Rust and must not access or free it afterward.
+Rust releases that allocation when the response body reader is dropped.
+
+See the [API reference](https://docs.rs/c2pa-c-ffi/latest/c2pa_c/) for
+function-specific ownership requirements.
+
 ## Building locally
 
 Pre-requisite: You must have the Rust toolchain (cargo) installed.
@@ -34,3 +49,22 @@ make test
 
 The build will have two features activated: `rust_native_crypto` and `file_io`.
 Note that running the `make test` command will also check formatting of the code.
+
+The build generates `c2pa.h` alongside the library in the target profile directory
+(for example, `target/aarch64-apple-ios/release`). Set `C2PA_HEADER_DIR` to override
+the header output directory.
+
+### Building for Emscripten
+
+With the Emscripten SDK activated, run:
+
+```sh
+make release TARGET=wasm32-unknown-emscripten
+```
+
+This installs and uses `nightly-2026-10-30`, including `rust-src`, to rebuild the
+standard library. This is the last-green compiler before a newer nightly caused
+an async-drop query cycle in `rasn`. The Emscripten pins in the Tier 2 and library
+release workflows must stay in sync with `EMSCRIPTEN_TOOLCHAIN` in the Makefile.
+To test another compiler locally, pass `EMSCRIPTEN_TOOLCHAIN=nightly-YYYY-MM-DD`
+to `make`; other targets and formatting keep their existing toolchains.

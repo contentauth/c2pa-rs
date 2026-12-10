@@ -45,10 +45,9 @@ const MAX_MERKLE_LEAVES_SIZE: u64 = 32 * 1024 * 1024;
 use crate::{
     assertion::{Assertion, AssertionBase, AssertionCbor},
     assertions::labels,
-    asset_handlers::bmff_io::{
-        bmff_to_jumbf_exclusions, read_bmff_c2pa_boxes, BmffSampleReader, BoxInfoLite,
-        C2PABmffBoxes,
-    },
+    // Transitional: timed-media sample tables are read by the legacy parser
+    // until asset-io exposes them.
+    asset_handlers::bmff_io::BmffSampleReader,
     asset_io::ReadSeek,
     cbor_types::UriT,
     settings::Settings,
@@ -65,6 +64,53 @@ use crate::{
 };
 
 const ASSERTION_CREATION_VERSION: usize = 3;
+
+// Where boxes are found. Hashing and Merkle algorithms below are shared; only
+// the parser differs. The legacy one stays available to tests as an oracle.
+#[cfg(feature = "unstable_asset_io")]
+mod asset_io_parser;
+#[cfg(any(not(feature = "unstable_asset_io"), test))]
+mod legacy_parser;
+#[cfg(all(test, feature = "unstable_asset_io"))]
+mod parser_parity_tests;
+
+#[cfg(feature = "unstable_asset_io")]
+use asset_io_parser as parser;
+#[cfg(not(feature = "unstable_asset_io"))]
+use legacy_parser as parser;
+
+/// A box of a BMFF asset: its type and where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BoxInfoLite {
+    pub path: String,
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl BoxInfoLite {
+    pub fn start(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn end(&self) -> u64 {
+        self.offset + self.size
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+/// The boxes of a BMFF asset that BMFF hashing needs.
+#[derive(Debug, PartialEq)]
+pub(crate) struct BmffLayout {
+    /// Top-level boxes, in file order.
+    pub box_infos: Vec<BoxInfoLite>,
+    /// The C2PA Merkle proof boxes' maps, in file order.
+    pub bmff_merkle: Vec<BmffMerkleMap>,
+    /// Where each of `bmff_merkle` is.
+    pub bmff_merkle_box_infos: Vec<BoxInfoLite>,
+}
 
 // A group of `BmffMerkleMap` proof boxes for one MerkleMap, paired with the
 // parallel box-info offsets `BmffHash::verify_sequential_merkle_locations`
@@ -443,7 +489,7 @@ impl BmffHash {
         self.exclusions.push(mdat);
 
         // get the merkle hashes for the mdat boxes
-        let boxes = read_bmff_c2pa_boxes(asset_stream)?;
+        let boxes = parser::layout(asset_stream)?;
         let mut mdat_boxes = boxes.box_infos.clone();
         mdat_boxes.retain(|b| b.path == "mdat");
 
@@ -1086,8 +1132,7 @@ impl BmffHash {
         let bmff_exclusions = &self.exclusions;
 
         // convert BMFF exclusion map to flat exclusion list
-        let exclusions =
-            bmff_to_jumbf_exclusions(asset_stream, bmff_exclusions, self.bmff_version > 1)?;
+        let exclusions = parser::exclusions(asset_stream, bmff_exclusions, self.bmff_version > 1)?;
 
         let hash = crate::utils::hash_utils::hash_stream_by_alg_with_progress(
             &alg,
@@ -1126,11 +1171,8 @@ impl BmffHash {
                 },
             };
 
-            let exclusions = bmff_to_jumbf_exclusions(
-                &mut init_stream,
-                &self.exclusions,
-                self.bmff_version > 1,
-            )?;
+            let exclusions =
+                parser::exclusions(&mut init_stream, &self.exclusions, self.bmff_version > 1)?;
 
             init_stream.rewind()?;
             let hash = hash_stream_by_alg(&curr_alg, &mut init_stream, Some(exclusions), true)?;
@@ -1355,7 +1397,7 @@ impl BmffHash {
         };
 
         // convert BMFF exclusion map to flat exclusion list
-        let exclusions = bmff_to_jumbf_exclusions(reader, &self.exclusions, self.bmff_version > 1)?;
+        let exclusions = parser::exclusions(reader, &self.exclusions, self.bmff_version > 1)?;
 
         let mut step = 0u32;
 
@@ -1379,7 +1421,7 @@ impl BmffHash {
         // merkle hashed BMFF
         if let Some(mm_vec) = self.merkle() {
             // get merkle boxes from asset
-            let c2pa_boxes = read_bmff_c2pa_boxes(reader)?;
+            let c2pa_boxes = parser::layout(reader)?;
             let bmff_merkle = &c2pa_boxes.bmff_merkle;
             let bmff_merkle_box_infos = &c2pa_boxes.bmff_merkle_box_infos;
             let box_infos = &c2pa_boxes.box_infos;
@@ -1721,7 +1763,7 @@ impl BmffHash {
                 let mut fragment_stream = std::fs::File::open(fp)?;
 
                 // get merkle boxes from segment
-                let c2pa_boxes = read_bmff_c2pa_boxes(&mut fragment_stream)?;
+                let c2pa_boxes = parser::layout(&mut fragment_stream)?;
                 let bmff_merkle = c2pa_boxes.bmff_merkle;
 
                 if bmff_merkle.is_empty() {
@@ -1746,7 +1788,7 @@ impl BmffHash {
                             if !init_hashes.contains(&init_hash_str) {
                                 // convert BMFF exclusion map to flat exclusion list
                                 init_stream.rewind()?;
-                                let exclusions = bmff_to_jumbf_exclusions(
+                                let exclusions = parser::exclusions(
                                     init_stream,
                                     bmff_exclusions,
                                     self.bmff_version > 1,
@@ -1770,7 +1812,7 @@ impl BmffHash {
 
                             // check the segments
                             fragment_stream.rewind()?;
-                            let fragment_exclusions = bmff_to_jumbf_exclusions(
+                            let fragment_exclusions = parser::exclusions(
                                 &mut fragment_stream,
                                 bmff_exclusions,
                                 self.bmff_version > 1,
@@ -1856,7 +1898,7 @@ impl BmffHash {
         // Merkle hashed BMFF
         if let Some(mm_vec) = self.merkle() {
             // get merkle boxes from segment
-            let c2pa_boxes = read_bmff_c2pa_boxes(fragment_stream)?;
+            let c2pa_boxes = parser::layout(fragment_stream)?;
             let bmff_merkle = c2pa_boxes.bmff_merkle;
 
             if bmff_merkle.is_empty() {
@@ -1880,7 +1922,7 @@ impl BmffHash {
 
                         // convert BMFF exclusion map to flat exclusion list
                         init_stream.rewind()?;
-                        let exclusions = bmff_to_jumbf_exclusions(
+                        let exclusions = parser::exclusions(
                             init_stream,
                             bmff_exclusions,
                             self.bmff_version > 1,
@@ -1897,7 +1939,7 @@ impl BmffHash {
                             return Err(Error::HashMismatch("BMFF inithash mismatch".to_string()));
                         }
 
-                        let fragment_exclusions = bmff_to_jumbf_exclusions(
+                        let fragment_exclusions = parser::exclusions(
                             fragment_stream,
                             bmff_exclusions,
                             self.bmff_version > 1,
@@ -1966,7 +2008,7 @@ impl BmffHash {
         for (location, seg) in (0_usize..).zip(fragment_paths.iter()) {
             let mut seg_reader = std::fs::File::open(seg)?;
 
-            let c2pa_boxes = read_bmff_c2pa_boxes(&mut seg_reader)?;
+            let c2pa_boxes = parser::layout(&mut seg_reader)?;
             let box_infos = &c2pa_boxes.box_infos;
 
             if box_infos.iter().filter(|b| b.path == "moof").count() != 1 {
@@ -2051,7 +2093,7 @@ impl BmffHash {
             if let Some(path) = location_to_fragment_map.get(&i) {
                 let mut fragment_stream = std::fs::File::open(path)?;
 
-                let fragment_exclusions = bmff_to_jumbf_exclusions(
+                let fragment_exclusions = parser::exclusions(
                     &mut fragment_stream,
                     bmff_exclusions,
                     self.bmff_version > 1,
@@ -2075,7 +2117,7 @@ impl BmffHash {
                     .write(true)
                     .open(dest_path)?;
 
-                let c2pa_boxes = read_bmff_c2pa_boxes(&mut fragment_stream)?;
+                let c2pa_boxes = parser::layout(&mut fragment_stream)?;
                 let merkle_box_infos = &c2pa_boxes.bmff_merkle_box_infos;
                 let merkle_boxes = &c2pa_boxes.bmff_merkle;
 
@@ -2319,68 +2361,10 @@ impl BmffHash {
     ) -> crate::Result<Vec<Vec<u8>>> {
         // build the Merkle tree
         let m_tree = self.create_merkle_tree_for_merkle_map(reader, box_info, merkle_map)?;
-        let num_leaves = m_tree.leaves.len();
-
-        // save desired Merkle tree row
-        let tree_row = std::cmp::min(max_proofs, m_tree.layers.len() - 1);
-        let merkle_row = m_tree.layers[tree_row].clone();
-        let mut new_hash_row = Vec::new();
-        for mn in merkle_row {
-            let bb = ByteBuf::from(mn.0);
-            new_hash_row.push(bb);
-        }
-        merkle_map.hashes = VecByteBuf(new_hash_row);
-        merkle_map.count = m_tree.leaves.len(); // number of leaves
-
-        // if we are storing the leaves there is no need to generate UUID boxes
-        if tree_row == 0 {
-            return Ok(Vec::new());
-        }
-
-        // generate a Vec containing the BmffMerkleMaps with the proof hashes
-        let mut bmff_merkle_maps = Vec::new();
-        for i in 0..num_leaves {
-            let mut bmff_mm = BmffMerkleMap {
-                unique_id: merkle_map.unique_id,
-                local_id: merkle_map.local_id,
-                location: i,
-                hashes: None,
-            };
-
-            // get proof for this location and replace temp proof
-            let proof = m_tree.get_proof_by_index(bmff_mm.location, max_proofs)?;
-            if !proof.is_empty() {
-                let mut proof_vec = Vec::new();
-                for v in proof {
-                    let bb = ByteBuf::from(v);
-                    proof_vec.push(bb);
-                }
-
-                bmff_mm.hashes = Some(VecByteBuf(proof_vec));
-            }
-
-            bmff_merkle_maps.push(bmff_mm);
-        }
-
-        // generate UUID C2PA Merkle boxes containing each BmffMerkleMap
-        let mut uuid_boxes = Vec::new();
-        for bmff_mm in bmff_merkle_maps {
-            let mm_cbor = c2pa_cbor::to_vec(&bmff_mm)
-                .map_err(|err| Error::AssertionEncoding(err.to_string()))?;
-
-            uuid_boxes.push(mm_cbor);
-        }
-
-        // pad the uuid boxes  with zeros to the same length as the longest box per the spec
-        let max_length = uuid_boxes.iter().map(|b| b.len()).max().unwrap_or(0);
-        for uuid_box in &mut uuid_boxes {
-            if uuid_box.len() < max_length {
-                uuid_box.resize(max_length, 0);
-            }
-        }
+        let proofs = Self::merkle_map_from_tree(&m_tree, merkle_map, max_proofs)?;
 
         // convert the cbor Vecs to BMFF UUID boxes
-        uuid_boxes = uuid_boxes
+        Ok(proofs
             .iter()
             .map(|cbor_data| {
                 let mut uuid_box_data: Vec<u8> = Vec::with_capacity(cbor_data.len() + 32);
@@ -2394,16 +2378,92 @@ impl BmffHash {
                 .unwrap_or_default(); // this cannot fail unless the vec allocation above fails
                 uuid_box_data
             })
-            .collect();
+            .collect())
+    }
+
+    /// Fill `merkle_map` from `m_tree` with the stored tree row and the leaf count,
+    /// and return the payload of each Merkle proof box, padded to one length. There
+    /// are none when the leaves themselves are stored. A tree built from any leaves
+    /// of the same number and hash length has the same shape, and so the same sizes.
+    pub(crate) fn merkle_map_from_tree(
+        m_tree: &C2PAMerkleTree,
+        merkle_map: &mut MerkleMap,
+        max_proofs: usize,
+    ) -> crate::Result<Vec<Vec<u8>>> {
+        let tree_row = Self::store_merkle_row(m_tree, merkle_map, max_proofs);
+
+        // if we are storing the leaves there is no need to generate UUID boxes
+        if tree_row == 0 {
+            return Ok(Vec::new());
+        }
+
+        // the BmffMerkleMap of each leaf, with the proof hashes
+        let mut uuid_boxes = Vec::new();
+        for location in 0..m_tree.leaves.len() {
+            uuid_boxes.push(Self::merkle_proof_payload(
+                m_tree,
+                merkle_map.unique_id,
+                merkle_map.local_id,
+                location,
+                max_proofs,
+            )?);
+        }
+
+        // pad the uuid boxes  with zeros to the same length as the longest box per the spec
+        let max_length = uuid_boxes.iter().map(|b| b.len()).max().unwrap_or(0);
+        for uuid_box in &mut uuid_boxes {
+            if uuid_box.len() < max_length {
+                uuid_box.resize(max_length, 0);
+            }
+        }
 
         Ok(uuid_boxes)
+    }
+
+    /// Store the tree row `max_proofs` rows above the leaves (or the root, if there
+    /// are fewer) and the leaf count in `merkle_map`. Returns the row's index, which
+    /// is 0 when the leaves themselves are stored.
+    pub(crate) fn store_merkle_row(
+        m_tree: &C2PAMerkleTree,
+        merkle_map: &mut MerkleMap,
+        max_proofs: usize,
+    ) -> usize {
+        let tree_row = std::cmp::min(max_proofs, m_tree.layers.len() - 1);
+        merkle_map.hashes = VecByteBuf(
+            m_tree.layers[tree_row]
+                .iter()
+                .map(|node| ByteBuf::from(node.0.clone()))
+                .collect(),
+        );
+        merkle_map.count = m_tree.leaves.len(); // number of leaves
+        tree_row
+    }
+
+    /// The payload of the Merkle proof box of leaf `location` of `m_tree`: its
+    /// `BmffMerkleMap`, with the proof hashes unless there are none.
+    pub(crate) fn merkle_proof_payload(
+        m_tree: &C2PAMerkleTree,
+        unique_id: usize,
+        local_id: usize,
+        location: usize,
+        max_proofs: usize,
+    ) -> crate::Result<Vec<u8>> {
+        let proof = m_tree.get_proof_by_index(location, max_proofs)?;
+        let bmff_mm = BmffMerkleMap {
+            unique_id,
+            local_id,
+            location,
+            hashes: (!proof.is_empty())
+                .then(|| VecByteBuf(proof.into_iter().map(ByteBuf::from).collect())),
+        };
+        c2pa_cbor::to_vec(&bmff_mm).map_err(|err| Error::AssertionEncoding(err.to_string()))
     }
 
     // validate the MerkleMap for the mdat box
     pub(crate) fn validate_merkle_maps_mdat_boxes(
         &self,
         reader: &mut dyn ReadSeek,
-        c2pa_boxes: &C2PABmffBoxes,
+        c2pa_boxes: &BmffLayout,
     ) -> crate::Result<()> {
         let mm_vec = self
             .merkle()
@@ -2422,7 +2482,12 @@ impl BmffHash {
         // build map of uniqueId and localId to mdat hash ranges
         let mut mdats = c2pa_boxes.box_infos.clone();
         mdats.retain(|bi| bi.path == "mdat");
-        let mut mdat_ranges = HashMap::new();
+        // Positional list: `mdat_ranges[i]` holds the hash ranges for the i-th
+        // mdat box, paired with the i-th signed MerkleMap. This must stay an
+        // ordered Vec, never a HashMap: driving the MerkleMap-to-mdat pairing
+        // off unspecified HashMap iteration order let a keyless attacker swap
+        // two equal-size mdat payloads and still validate as trusted.
+        let mut mdat_ranges: Vec<Vec<HashRange>> = Vec::new();
 
         // there should be one MerkeMap per mdat
         if mdats.len() != mm_vec.len() {
@@ -2438,7 +2503,7 @@ impl BmffHash {
         const MDAT_EXCLUSION_SIZE: u64 = 16;
 
         // find the hash ranges for each mdat
-        for (index, (box_info, merkle_map)) in mdats.into_iter().zip(mm_vec).enumerate() {
+        for (box_info, merkle_map) in mdats.into_iter().zip(mm_vec) {
             if let Some(fixed_block_size) = merkle_map.fixed_block_size {
                 let mut block_start = box_info.start().saturating_add(MDAT_EXCLUSION_SIZE);
                 let mut bytes_left = box_info.size().saturating_sub(MDAT_EXCLUSION_SIZE);
@@ -2461,7 +2526,7 @@ impl BmffHash {
                     bytes_left -= leaf_length;
                     block_start += leaf_length;
                 }
-                mdat_ranges.insert(index, hash_ranges);
+                mdat_ranges.push(hash_ranges);
             } else if let Some(variable_block_sizes) = &merkle_map.variable_block_sizes {
                 let mut block_start = box_info.start().saturating_add(MDAT_EXCLUSION_SIZE);
 
@@ -2482,16 +2547,13 @@ impl BmffHash {
                     hash_ranges.push(HashRange::new(block_start, *block_size));
                     block_start += block_size;
                 }
-                mdat_ranges.insert(index, hash_ranges);
+                mdat_ranges.push(hash_ranges);
             } else {
                 // only one leaf, so just hash the entire box
-                mdat_ranges.insert(
-                    index,
-                    vec![HashRange::new(
-                        box_info.start().saturating_add(MDAT_EXCLUSION_SIZE),
-                        box_info.size().saturating_sub(MDAT_EXCLUSION_SIZE),
-                    )],
-                );
+                mdat_ranges.push(vec![HashRange::new(
+                    box_info.start().saturating_add(MDAT_EXCLUSION_SIZE),
+                    box_info.size().saturating_sub(MDAT_EXCLUSION_SIZE),
+                )]);
             }
         }
 
@@ -2503,7 +2565,10 @@ impl BmffHash {
 
         // if no BmffMerkleMaps try to check directly against MerkleMap
         if c2pa_boxes.bmff_merkle.is_empty() {
-            for (mm, ranges) in mm_vec.iter().zip(mdat_ranges.values()) {
+            // Pair positionally: the i-th signed MerkleMap is checked against
+            // the i-th mdat box's bytes. Zipping two ordered Vecs keeps this
+            // deterministic (a prior HashMap `.values()` zip did not).
+            for (mm, ranges) in mm_vec.iter().zip(mdat_ranges.iter()) {
                 let alg = match &mm.alg {
                     Some(a) => a,
                     None => self
@@ -2568,16 +2633,21 @@ impl BmffHash {
                 ));
             }
 
-            // validate the BmffMerkleMaps against the mdats corresponding Merkle tree
-            let merkle_maps_with_ranges = bmff_merkle_maps
-                .values()
-                .zip(mdat_ranges.values())
-                .collect::<Vec<(&BmffMerkleGroup, &Vec<HashRange>)>>();
-
-            for (mm_index, ((bmff_mm, bmff_mm_infos), ranges)) in
-                merkle_maps_with_ranges.into_iter().enumerate()
-            {
-                let current_mm = &mm_vec[mm_index];
+            // Validate each signed MerkleMap against the mdat box it covers.
+            // The pairing is positional (the i-th MerkleMap covers the i-th
+            // mdat box, i.e. `mdat_ranges[i]`) and the proof-box group is
+            // looked up by the map's own `local_id`. Both associations must be
+            // deterministic: driving them off HashMap iteration order let a
+            // keyless attacker swap two equal-size mdat payloads (and their
+            // proof boxes) and still validate as trusted.
+            for (mm_index, current_mm) in mm_vec.iter().enumerate() {
+                let ranges = &mdat_ranges[mm_index];
+                let (bmff_mm, bmff_mm_infos) =
+                    bmff_merkle_maps.get(&current_mm.local_id).ok_or_else(|| {
+                        Error::HashMismatch(
+                            "no Merkle proof boxes for MerkleMap local_id".to_string(),
+                        )
+                    })?;
 
                 let alg = match &current_mm.alg {
                     Some(a) => a,
@@ -2657,6 +2727,9 @@ impl AssertionBase for BmffHash {
     }
 }
 
+#[cfg(feature = "unstable_asset_io")]
+mod asset_io_binding;
+
 #[cfg(test)]
 mod bmff_hash_tests {
     #![allow(clippy::expect_used)]
@@ -2665,7 +2738,6 @@ mod bmff_hash_tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::asset_handlers::bmff_io::{BoxInfoLite, C2PABmffBoxes};
 
     /// `set_default_exclusions` (no args) must keep excluding `/free`/`/skip`,
     /// matching its existing, documented default behavior.
@@ -2842,24 +2914,12 @@ mod bmff_hash_tests {
             .collect()
     }
 
-    fn make_c2pa_boxes(bmff_merkle: Vec<BmffMerkleMap>) -> C2PABmffBoxes {
+    fn make_c2pa_boxes(bmff_merkle: Vec<BmffMerkleMap>) -> BmffLayout {
         let bmff_merkle_box_infos = sequential_merkle_box_infos(bmff_merkle.len());
-        C2PABmffBoxes {
-            manifest_bytes: None,
-            original_bytes: None,
-            update_bytes: None,
-            c2pa_box_present: true,
-            manifest_box_bytes: None,
-            update_box_bytes: None,
+        BmffLayout {
             bmff_merkle,
             bmff_merkle_box_infos,
             box_infos: vec![small_mdat_box_info()],
-            xmp: None,
-            manifest_box_offset: None,
-            update_box_offset: None,
-            first_aux_uuid_offset: 0,
-            xmp_box_offset: 0,
-            xmp_box_size: 0,
         }
     }
 
@@ -2960,18 +3020,12 @@ mod bmff_hash_tests {
         (bmff_hash, honest_bmff_merkle, honest_asset_bytes)
     }
 
-    fn bmff_merkle_reorder_c2pa_boxes(bmff_merkle: Vec<BmffMerkleMap>) -> C2PABmffBoxes {
+    fn bmff_merkle_reorder_c2pa_boxes(bmff_merkle: Vec<BmffMerkleMap>) -> BmffLayout {
         // These boxes' physical order (ascending offset) matches the order the
         // caller passes `bmff_merkle` in, exactly like the real parser records
         // `bmff_merkle_box_infos` in the order boxes are read from the file.
         let bmff_merkle_box_infos = sequential_merkle_box_infos(bmff_merkle.len());
-        C2PABmffBoxes {
-            manifest_bytes: None,
-            original_bytes: None,
-            update_bytes: None,
-            c2pa_box_present: true,
-            manifest_box_bytes: None,
-            update_box_bytes: None,
+        BmffLayout {
             bmff_merkle,
             bmff_merkle_box_infos,
             box_infos: vec![BoxInfoLite {
@@ -2979,12 +3033,6 @@ mod bmff_hash_tests {
                 offset: 0,
                 size: 32,
             }],
-            xmp: None,
-            manifest_box_offset: None,
-            update_box_offset: None,
-            first_aux_uuid_offset: 0,
-            xmp_box_offset: 0,
-            xmp_box_size: 0,
         }
     }
 
@@ -3033,6 +3081,167 @@ mod bmff_hash_tests {
         assert!(
             matches!(result, Err(Error::HashMismatch(_))),
             "chunk+proof reordering must be rejected, got {result:?}"
+        );
+    }
+
+    // Two equal-size, single-leaf `mdat` boxes (scene A then scene B), each
+    // with its own signed `MerkleMap` (`local_id` = positional index). The
+    // Merkle root is stored directly in the map, so no auxiliary proof boxes
+    // are needed and validation takes the `bmff_merkle.is_empty()` branch.
+    // Returns the assertion and the honest, physically-ordered asset bytes:
+    // `[16-byte mdat exclusion header][chunk_a][16-byte header][chunk_b]`.
+    fn two_mdat_direct_fixture() -> (BmffHash, Vec<u8>) {
+        let alg = "sha256";
+        let chunk_a = b"AAAAAAAA".to_vec();
+        let chunk_b = b"BBBBBBBB".to_vec();
+
+        let mm_a = MerkleMap {
+            unique_id: 0,
+            local_id: 0,
+            count: 1,
+            alg: Some(alg.to_string()),
+            init_hash: None,
+            hashes: VecByteBuf(vec![ByteBuf::from(hash_by_alg(alg, &chunk_a, None))]),
+            fixed_block_size: None,
+            variable_block_sizes: None,
+        };
+        let mm_b = MerkleMap {
+            unique_id: 1,
+            local_id: 1,
+            count: 1,
+            alg: Some(alg.to_string()),
+            init_hash: None,
+            hashes: VecByteBuf(vec![ByteBuf::from(hash_by_alg(alg, &chunk_b, None))]),
+            fixed_block_size: None,
+            variable_block_sizes: None,
+        };
+
+        let mut bmff_hash = BmffHash::new("test", alg, None);
+        bmff_hash.set_merkle(vec![mm_a, mm_b]);
+
+        let mut asset = vec![0u8; 16];
+        asset.extend_from_slice(&chunk_a);
+        asset.extend_from_slice(&[0u8; 16]);
+        asset.extend_from_slice(&chunk_b);
+
+        (bmff_hash, asset)
+    }
+
+    fn two_mdat_c2pa_boxes() -> BmffLayout {
+        BmffLayout {
+            bmff_merkle: vec![],
+            bmff_merkle_box_infos: vec![],
+            box_infos: vec![
+                BoxInfoLite {
+                    path: "mdat".to_string(),
+                    offset: 0,
+                    size: 24,
+                },
+                BoxInfoLite {
+                    path: "mdat".to_string(),
+                    offset: 24,
+                    size: 24,
+                },
+            ],
+        }
+    }
+
+    /// Fixture sanity check: the two honest, physically-ordered mdat boxes
+    /// must validate.
+    #[test]
+    fn test_validate_merkle_maps_two_mdat_boxes_accepts_honest_order() {
+        let (bmff_hash, honest) = two_mdat_direct_fixture();
+        let c2pa_boxes = two_mdat_c2pa_boxes();
+        let mut reader: Box<dyn ReadSeek> = Box::new(Cursor::new(honest));
+
+        bmff_hash
+            .validate_merkle_maps_mdat_boxes(reader.as_mut(), &c2pa_boxes)
+            .expect("two honest mdat boxes must validate");
+    }
+
+    /// A keyless attacker swaps the payload bodies of two equal-size `mdat`
+    /// boxes, leaving every other byte -- the signed assertion included --
+    /// bit-identical. Each signed `MerkleMap` is keyed to its mdat by
+    /// positional index (`local_id`), so the i-th map must be checked against
+    /// the i-th mdat's bytes. Before the fix the map-to-mdat pairing was
+    /// driven by unspecified `HashMap` iteration order, so a reordering that
+    /// re-united each signed root with its original bytes validated as
+    /// trusted. The pairing is now deterministic, so the swap is always
+    /// rejected.
+    #[test]
+    fn test_validate_merkle_maps_two_mdat_boxes_rejects_payload_swap() {
+        let (bmff_hash, honest) = two_mdat_direct_fixture();
+
+        // mdat0 payload is honest[16..24] (scene A), mdat1 payload is
+        // honest[40..48] (scene B). Swap the two bodies in place.
+        let mut swapped = honest.clone();
+        swapped[16..24].copy_from_slice(&honest[40..48]);
+        swapped[40..48].copy_from_slice(&honest[16..24]);
+
+        let c2pa_boxes = two_mdat_c2pa_boxes();
+        let mut reader: Box<dyn ReadSeek> = Box::new(Cursor::new(swapped));
+
+        let result = bmff_hash.validate_merkle_maps_mdat_boxes(reader.as_mut(), &c2pa_boxes);
+        assert!(
+            matches!(result, Err(Error::HashMismatch(_))),
+            "swapping two equal-size mdat payloads must be rejected, got {result:?}"
+        );
+    }
+
+    // The same two-mdat scenario, but each mdat carries an auxiliary Merkle
+    // proof UUID box, so validation takes the `bmff_merkle` (non-empty)
+    // branch that looks the proof group up by `local_id`.
+    fn two_mdat_proof_c2pa_boxes() -> BmffLayout {
+        let mut boxes = two_mdat_c2pa_boxes();
+        boxes.bmff_merkle = vec![
+            BmffMerkleMap {
+                unique_id: 0,
+                local_id: 0,
+                location: 0,
+                hashes: Some(VecByteBuf(vec![])),
+            },
+            BmffMerkleMap {
+                unique_id: 1,
+                local_id: 1,
+                location: 0,
+                hashes: Some(VecByteBuf(vec![])),
+            },
+        ];
+        boxes.bmff_merkle_box_infos = sequential_merkle_box_infos(2);
+        boxes
+    }
+
+    /// Fixture sanity check for the proof-box branch: honest order validates.
+    #[test]
+    fn test_validate_merkle_maps_two_mdat_boxes_with_proofs_accepts_honest_order() {
+        let (bmff_hash, honest) = two_mdat_direct_fixture();
+        let c2pa_boxes = two_mdat_proof_c2pa_boxes();
+        let mut reader: Box<dyn ReadSeek> = Box::new(Cursor::new(honest));
+
+        bmff_hash
+            .validate_merkle_maps_mdat_boxes(reader.as_mut(), &c2pa_boxes)
+            .expect("two honest mdat boxes with proof boxes must validate");
+    }
+
+    /// The payload swap on the `bmff_merkle` (proof-box) branch: the signed
+    /// map's proof group is fetched by `local_id` and paired with the mdat
+    /// bytes positionally, so the swap is rejected deterministically rather
+    /// than depending on `HashMap` iteration order.
+    #[test]
+    fn test_validate_merkle_maps_two_mdat_boxes_with_proofs_rejects_payload_swap() {
+        let (bmff_hash, honest) = two_mdat_direct_fixture();
+
+        let mut swapped = honest.clone();
+        swapped[16..24].copy_from_slice(&honest[40..48]);
+        swapped[40..48].copy_from_slice(&honest[16..24]);
+
+        let c2pa_boxes = two_mdat_proof_c2pa_boxes();
+        let mut reader: Box<dyn ReadSeek> = Box::new(Cursor::new(swapped));
+
+        let result = bmff_hash.validate_merkle_maps_mdat_boxes(reader.as_mut(), &c2pa_boxes);
+        assert!(
+            matches!(result, Err(Error::HashMismatch(_))),
+            "swapping two equal-size mdat payloads must be rejected, got {result:?}"
         );
     }
 
@@ -3129,22 +3338,10 @@ mod bmff_hash_tests {
         let mut bmff_hash = BmffHash::new("test", "sha256", None);
         bmff_hash.set_merkle(vec![minimal_merkle_map()]);
 
-        let c2pa_boxes = C2PABmffBoxes {
-            manifest_bytes: None,
-            original_bytes: None,
-            update_bytes: None,
-            c2pa_box_present: true,
-            manifest_box_bytes: None,
-            update_box_bytes: None,
+        let c2pa_boxes = BmffLayout {
             bmff_merkle: Vec::new(),
             bmff_merkle_box_infos: Vec::new(),
             box_infos: vec![small_mdat_box_info()],
-            xmp: None,
-            manifest_box_offset: None,
-            update_box_offset: None,
-            first_aux_uuid_offset: 0,
-            xmp_box_offset: 0,
-            xmp_box_size: 0,
         };
 
         let mut reader: Box<dyn ReadSeek> = Box::new(Cursor::new(vec![0u8; 64]));
@@ -3171,13 +3368,7 @@ mod bmff_hash_tests {
             variable_block_sizes: None,
         }]);
 
-        let c2pa_boxes = C2PABmffBoxes {
-            manifest_bytes: None,
-            original_bytes: None,
-            update_bytes: None,
-            c2pa_box_present: true,
-            manifest_box_bytes: None,
-            update_box_bytes: None,
+        let c2pa_boxes = BmffLayout {
             // Only 1 BmffMerkleMap entry (count=1), but mdat yields 2 hash ranges.
             bmff_merkle: vec![BmffMerkleMap {
                 unique_id: 0,
@@ -3192,12 +3383,6 @@ mod bmff_hash_tests {
                 offset: 0,
                 size: 80,
             }],
-            xmp: None,
-            manifest_box_offset: None,
-            update_box_offset: None,
-            first_aux_uuid_offset: 0,
-            xmp_box_size: 0,
-            xmp_box_offset: 0,
         };
 
         let mut reader: Box<dyn ReadSeek> = Box::new(Cursor::new(vec![0u8; 128]));
@@ -3270,22 +3455,10 @@ mod bmff_hash_tests {
             fixed_block_size: Some(2),
             variable_block_sizes: None,
         }]);
-        let c2pa_boxes2 = C2PABmffBoxes {
-            manifest_bytes: None,
-            original_bytes: None,
-            update_bytes: None,
-            c2pa_box_present: true,
-            manifest_box_bytes: None,
-            update_box_bytes: None,
+        let c2pa_boxes2 = BmffLayout {
             bmff_merkle: Vec::new(),
             bmff_merkle_box_infos: Vec::new(),
             box_infos: vec![oversized_box2],
-            xmp: None,
-            manifest_box_offset: None,
-            update_box_offset: None,
-            first_aux_uuid_offset: 0,
-            xmp_box_size: 0,
-            xmp_box_offset: 0,
         };
         let mut reader2: Box<dyn ReadSeek> =
             Box::new(Cursor::new(vec![0u8; (bytes_left + 16) as usize]));

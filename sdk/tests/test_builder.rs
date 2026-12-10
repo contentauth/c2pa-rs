@@ -28,6 +28,49 @@ use common::compare_stream_to_known_good;
 use common::{test_context, test_settings, test_signer};
 
 #[test]
+fn test_v1_claim_signing_removed() -> Result<()> {
+    let context = test_context().into_shared();
+
+    for claim_version in [Some(1), None, Some(2)] {
+        let mut builder = Builder::from_shared_context(&context);
+        builder.definition.claim_version = claim_version;
+        builder.set_intent(BuilderIntent::Edit);
+
+        let mut source = Cursor::new(include_bytes!("fixtures/CA.jpg"));
+        let mut dest = Cursor::new(Vec::new());
+        let result = builder.sign(context.signer()?, "image/jpeg", &mut source, &mut dest);
+
+        if claim_version == Some(1) {
+            assert!(matches!(result, Err(Error::BadParam(_))));
+            assert!(dest.get_ref().is_empty());
+            continue;
+        }
+        result?;
+
+        dest.set_position(0);
+        let reader = Reader::from_shared_context(&context).with_stream("image/jpeg", &mut dest)?;
+        assert_eq!(reader.validation_state(), ValidationState::Trusted);
+        assert_eq!(reader.active_manifest().unwrap().claim_version(), Some(2));
+    }
+
+    Ok(())
+}
+
+// A v1 manifest cannot be converted to a Builder, since it could only be re-signed as v1.
+#[test]
+fn test_v1_manifest_into_builder_is_rejected() -> Result<()> {
+    let context = test_context().into_shared();
+    let mut source = Cursor::new(include_bytes!("fixtures/CA.jpg"));
+
+    let reader = Reader::from_shared_context(&context).with_stream("image/jpeg", &mut source)?;
+    assert_eq!(reader.active_manifest().unwrap().claim_version(), Some(1));
+
+    assert!(matches!(reader.into_builder(), Err(Error::BadParam(_))));
+
+    Ok(())
+}
+
+#[test]
 #[cfg(all(feature = "add_thumbnails", feature = "file_io"))]
 fn test_builder_ca_jpg() -> Result<()> {
     let context = test_context().into_shared();
@@ -75,7 +118,6 @@ fn test_builder_riff() -> Result<()> {
 
     let mut builder = Builder::from_shared_context(&context);
     builder.set_intent(BuilderIntent::Edit);
-    builder.definition.claim_version = Some(1); // use v1 for this test
     builder.no_embed = true;
     builder.sign(context.signer()?, format, &mut source, &mut io::empty())?;
 
@@ -868,25 +910,37 @@ fn test_builder_pdf() -> Result<()> {
     Ok(())
 }
 
-// A PDF that already has a manifest embedded must still sign cleanly: the
-// existing manifest is removed and replaced, not appended alongside it.
+// Edit adds a standard manifest, including when a PDF already has manifest history.
+// PDF update manifests are not covered: the C2PA spec assumes an update keeps the
+// store's offset, which a PDF incremental update cannot.
 #[test]
 #[cfg(feature = "pdf")]
 fn test_builder_pdf_resign_already_signed() -> Result<()> {
     let context = test_context().into_shared();
 
-    let mut source = Cursor::new(include_bytes!("fixtures/express-signed.pdf"));
+    let mut source = Cursor::new(include_bytes!("fixtures/express-signed.pdf").to_vec());
     let format = "application/pdf";
+    let reader = Reader::from_shared_context(&context).with_stream(format, &mut source)?;
+    let mut manifest_count = reader.manifests().len();
 
-    let mut builder = Builder::from_shared_context(&context);
-    builder.set_intent(BuilderIntent::Edit);
+    for _ in 0..2 {
+        let mut builder = Builder::from_shared_context(&context);
+        builder.set_intent(BuilderIntent::Edit);
 
-    let mut dest = Cursor::new(Vec::new());
-    builder.sign(context.signer()?, format, &mut source, &mut dest)?;
+        let mut dest = Cursor::new(Vec::new());
+        builder.sign(context.signer()?, format, &mut source, &mut dest)?;
 
-    dest.set_position(0);
-    let reader = Reader::from_shared_context(&context).with_stream(format, &mut dest)?;
-    assert_eq!(reader.validation_state(), ValidationState::Trusted);
+        if cfg!(feature = "unstable_asset_io") {
+            assert!(dest.get_ref().starts_with(source.get_ref()));
+        }
+
+        dest.set_position(0);
+        let reader = Reader::from_shared_context(&context).with_stream(format, &mut dest)?;
+        assert_eq!(reader.validation_state(), ValidationState::Trusted);
+        manifest_count += 1;
+        assert_eq!(reader.manifests().len(), manifest_count);
+        source = dest;
+    }
 
     Ok(())
 }
@@ -1031,6 +1085,85 @@ fn test_builder_compressed_manifests() -> Result<()> {
         reader.validation_status().is_none(),
         "Validation should succeed for compressed manifest"
     );
+
+    Ok(())
+}
+
+/// The SDK's signer excludes `/free` and `/skip` boxes from the BMFF hash by
+/// default (`builder.bmff_hash_exclude_free_and_skip_boxes`). Those padding
+/// boxes are not "additional" exclusions, so reading the signed asset must not
+/// report `assertion.bmffHash.additionalExclusionsPresent`.
+#[test]
+fn test_bmff_free_and_skip_exclusions_are_not_additional() -> Result<()> {
+    let context = test_context().into_shared();
+    let format = "video/mp4";
+    let mut source = Cursor::new(include_bytes!("fixtures/video1_no_manifest.mp4"));
+    let mut dest = Cursor::new(Vec::new());
+
+    let mut builder = Builder::from_shared_context(&context);
+    builder.set_intent(BuilderIntent::Edit);
+    builder.sign(context.signer()?, format, &mut source, &mut dest)?;
+
+    dest.set_position(0);
+    let reader = Reader::from_shared_context(&context).with_stream(format, &mut dest)?;
+
+    let bmff_hash = reader
+        .active_manifest()
+        .unwrap()
+        .assertions()
+        .iter()
+        .find(|a| a.label().starts_with("c2pa.hash.bmff"))
+        .expect("signed MP4 should carry a BMFF hash assertion")
+        .value()?
+        .to_string();
+    assert!(
+        bmff_hash.contains("\"/free\"") && bmff_hash.contains("\"/skip\""),
+        "default signing should exclude /free and /skip: {bmff_hash}"
+    );
+
+    let results = reader
+        .validation_results()
+        .unwrap()
+        .active_manifest()
+        .unwrap();
+    assert!(
+        !results
+            .informational()
+            .iter()
+            .any(|s| s.code() == validation_status::ASSERTION_BMFFHASH_ADDITIONAL_EXCLUSIONS),
+        "free/skip padding must not be reported as additional exclusions: {:?}",
+        results.informational()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_sign_zip_twice_with_parent() -> Result<()> {
+    let context = test_context().into_shared();
+
+    let mut source = Cursor::new(include_bytes!("fixtures/sample1.zip").to_vec());
+    for _ in 0..2 {
+        let mut builder = Builder::from_shared_context(&context);
+        builder.set_intent(BuilderIntent::Edit);
+
+        let mut dest = Cursor::new(Vec::new());
+        source.rewind()?;
+        builder.sign(context.signer()?, "zip", &mut source, &mut dest)?;
+
+        dest.rewind()?;
+        let reader = Reader::from_shared_context(&context).with_stream("zip", &mut dest)?;
+        assert_ne!(reader.validation_state(), ValidationState::Invalid);
+        assert!(reader.validation_status().is_none_or(|s| s.is_empty()));
+        assert_eq!(reader.active_manifest().unwrap().ingredients().len(), 1);
+
+        source = dest;
+    }
+
+    // the second manifest's parent is the first signed ZIP
+    source.rewind()?;
+    let reader = Reader::from_shared_context(&context).with_stream("zip", &mut source)?;
+    assert_eq!(reader.manifests().len(), 2);
 
     Ok(())
 }

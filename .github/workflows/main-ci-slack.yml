@@ -1,0 +1,25 @@
+name: Main CI Slack alerts
+
+on:
+  workflow_run:
+    workflows: ['*']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3,15 * * *' # 03:00 UTC and 15:00 UTC.
+
+permissions:
+  actions: read
+
+jobs:
+  notify:
+    uses: contentauth/ci-workflows/.github/workflows/ci-slack.yml@34de9b38c56a74b0508373d4e785fdc0c294b1a3
+    with:
+      branch: main
+      workflow-names: '["*"]'
+      caller-workflow-path: .github/workflows/main-ci-slack.yml
+      reminder-snoozes: ${{ vars.CI_SLACK_REMINDER_SNOOZES }}
+      test-delivery: ${{ github.event_name == 'workflow_dispatch' }}
+    secrets:
+      slack-webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}

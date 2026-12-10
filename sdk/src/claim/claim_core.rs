@@ -22,8 +22,8 @@ use uuid::Uuid;
 
 use crate::{
     assertion::{
-        cbor_to_crjson, get_thumbnail_image_type, get_thumbnail_instance, get_thumbnail_type,
-        Assertion, AssertionBase, AssertionData,
+        get_thumbnail_image_type, get_thumbnail_instance, get_thumbnail_type, Assertion,
+        AssertionBase, AssertionData,
     },
     assertions::{
         self,
@@ -49,7 +49,10 @@ use crate::{
     },
     salt::{DefaultSalt, SaltGenerator},
     settings::MAX_ASSERTIONS,
-    utils::hash_utils::{hash_by_alg, vec_compare},
+    utils::{
+        hash_utils::{hash_by_alg, vec_compare},
+        json_b64::cbor_to_json_b64,
+    },
     ClaimGeneratorInfo,
 };
 
@@ -1090,15 +1093,6 @@ impl Claim {
         }
     }
 
-    /// Deprecated in  C2PA 2.4 or greater compatible manifests. Replaced by equiveaent value in ClaimGeneratorInfo.
-    #[deprecated(
-        since = "0.91.0",
-        note = "The `specVersion` claim field is deprecated from C2PA spec version 2.4. Use `ClaimGeneratorInfo::set_spec_version` instead. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-    )]
-    pub fn set_spec_version(&mut self, spec_version: Option<String>) {
-        self.spec_version = spec_version;
-    }
-
     pub fn add_claim_generator_hint(&mut self, hint_key: &str, hint_value: Value) {
         if self.claim_generator_hints.is_none() {
             self.claim_generator_hints = Some(HashMap::new());
@@ -2091,7 +2085,7 @@ impl Claim {
                                 let cbor_value: c2pa_cbor::Value = c2pa_cbor::from_slice(x)
                                     .map_err(|err| Error::AssertionEncoding(err.to_string()))?;
 
-                                json_map.insert(label, cbor_to_crjson(&cbor_value));
+                                json_map.insert(label, cbor_to_json_b64(cbor_value));
                             }
                             AssertionData::Binary(x) => {
                                 // binary vecs
@@ -2172,7 +2166,7 @@ impl Claim {
                                 // some types are not translatable to json so explicitly convert
                                 let cbor_value: c2pa_cbor::Value = c2pa_cbor::from_slice(x)
                                     .map_err(|err| Error::AssertionEncoding(err.to_string()))?;
-                                let d = cbor_to_crjson(&cbor_value);
+                                let d = cbor_to_json_b64(cbor_value);
 
                                 let j = JsonOrderedAssertionData {
                                     label: claim_assertion.label().to_owned(),

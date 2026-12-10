@@ -48,7 +48,7 @@ use crate::{
     },
     log_item,
     manifest_store_report::ManifestStoreReport,
-    settings::{get_thread_local_settings, TrustListKind, MAX_ASSERTIONS},
+    settings::{TrustListKind, MAX_ASSERTIONS},
     status_tracker::{ErrorBehavior, StatusTracker},
     store::{InvalidClaimError, StoreValidationInfo},
     utils::is_zero,
@@ -60,8 +60,6 @@ use crate::{
 };
 
 pub(super) const MANIFEST_STORE_EXT: &str = "c2pa"; // file extension for external manifests
-#[cfg(feature = "fetch_remote_manifests")]
-pub(super) const DEFAULT_MANIFEST_RESPONSE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 
 /// Maximum depth of nested ingredient references allowed during validation.
 ///
@@ -128,6 +126,9 @@ impl Store {
 
         // use the incoming trust settings
         store.ctp.clear();
+        if settings.trust.use_default_ekus {
+            store.ctp.add_default_valid_ekus();
+        }
 
         // Add all of the trust anchors
         if let Some(anchors) = &settings.trust.anchors {
@@ -158,8 +159,13 @@ impl Store {
                     anchor.trust_config.clone(),
                 );
 
-                if let Some(al) = &anchor.allowed_list {
-                    let _v = store.add_trust_allowed_list(al.as_bytes());
+                // The allowed list is the private credential store, limited by C2PA 2.5 13.4.3  to signer credentials.
+                // CAWG identities read cawg entries' allowed lists in the identity assertion handlers.
+                // OCSP responder checks read this same list, so cawg and tsa allowed lists no longer authorize responders.
+                if anchor.trust_kind == TrustListKind::Manifest {
+                    if let Some(al) = &anchor.allowed_list {
+                        let _v = store.add_trust_allowed_list(al.as_bytes());
+                    }
                 }
             }
         }
@@ -969,16 +975,6 @@ impl Store {
     }
 
     #[inline]
-    pub fn from_jumbf(buffer: &[u8], validation_log: &mut StatusTracker) -> Result<Store> {
-        // Legacy path: no Context available; read thread-local settings for backward compatibility.
-        let max_manifest_size = get_thread_local_settings()
-            .core
-            .max_decompressed_manifest_size_in_mb
-            .saturating_mul(1024 * 1024);
-        Self::from_jumbf_impl(Store::new(), buffer, validation_log, max_manifest_size)
-    }
-
-    #[inline]
     pub fn from_jumbf_with_context(
         buffer: &[u8],
         validation_log: &mut StatusTracker,
@@ -1452,7 +1448,6 @@ impl Store {
         context: &Context,
         target_len: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let settings = context.settings();
         let signer = context.signer()?;
         let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
 
@@ -1503,10 +1498,10 @@ impl Store {
             // with the real assertions and cleared cached claim data, so the
             // claim must be re-fetched before signing.
             let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-            self.sign_claim(pc, signer, signer.reserve_size(), settings)?
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
         } else {
             // No dynamic assertions - sign directly using the claim fetched above.
-            self.sign_claim(pc, signer, signer.reserve_size(), settings)?
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
         };
 
         let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
@@ -1534,8 +1529,8 @@ impl Store {
         Ok(jumbf_bytes)
     }
 
-    /// Returns a finalized, signed manifest.  The client is required to have
-    /// included the necessary box hash assertion with the pregenerated hashes.
+    /// Returns a finalized, signed manifest with a precomputed box hash assertion.
+    #[allow(dead_code)]
     #[async_generic(async_signature(
         &mut self,
         signer: &dyn AsyncSigner,
@@ -1564,9 +1559,9 @@ impl Store {
 
         // sign contents
         let sig = if _sync {
-            self.sign_claim(pc, signer, signer.reserve_size(), context.settings())?
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
         } else {
-            self.sign_claim_async(pc, signer, signer.reserve_size(), context.settings())
+            self.sign_claim_async(pc, signer, signer.reserve_size(), context)
                 .await?
         };
 
@@ -1575,6 +1570,34 @@ impl Store {
         pc.set_signature_val(sig);
 
         self.to_jumbf_internal(signer.reserve_size())
+    }
+
+    /// CBOR placeholder of exactly `size` bytes. An indefinite-length array has
+    /// two framing bytes whatever its length, unlike a definite array whose
+    /// header grows at length boundaries and can make some sizes unreachable.
+    fn dynamic_assertion_placeholder(size: usize) -> Result<Vec<u8>> {
+        if size == 0 {
+            return Err(Error::BadParam(
+                "dynamic assertion reserve size must be at least one byte".into(),
+            ));
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|_| {
+            Error::BadParam(format!(
+                "dynamic assertion reserve size of {size} bytes is too large"
+            ))
+        })?;
+        let mut encoder = c2pa_cbor::Encoder::new(&mut data);
+        if size == 1 {
+            encoder.encode(&0u8)?;
+        } else {
+            encoder.write_array_indefinite()?;
+            for _ in 2..size {
+                encoder.encode(&0u8)?;
+            }
+            encoder.write_break()?;
+        }
+        Ok(data)
     }
 
     /// Inserts placeholders for dynamic assertions to be updated later.
@@ -1594,9 +1617,7 @@ impl Store {
         let mut assertions = Vec::new();
         for da in dyn_assertions.iter() {
             let reserve_size = da.reserve_size()?;
-            let data1 = c2pa_cbor::ser::to_vec_packed(&vec![0; reserve_size])?;
-            let cbor_delta = data1.len() - reserve_size;
-            let da_data = c2pa_cbor::ser::to_vec_packed(&vec![0; reserve_size - cbor_delta])?;
+            let da_data = Self::dynamic_assertion_placeholder(reserve_size)?;
             assertions.push(UserCbor::new(&da.label(), da_data));
         }
 

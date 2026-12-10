@@ -9,6 +9,14 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ## [Unreleased]
 
+### Removed
+
+* C2PA v1 claim signing was removed in 0.93.0: signing with `claim_version` set to
+  `1` now returns an error. Omit `claim_version` or set it to `2`. Reading and
+  validating existing v1 claims is unaffected. `Reader::into_builder()` and
+  `Builder::with_archive()` also return an error for v1 manifests and archives.
+  See the [migration guide](docs/c2pa-v1-signing-migration.md).
+
 ## [0.89.3](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.89.2...c2pa-v0.89.3)
 _13 July 2026_
 

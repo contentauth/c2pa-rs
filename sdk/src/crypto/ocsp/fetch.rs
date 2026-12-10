@@ -11,12 +11,14 @@
 // specific language governing permissions and limitations under
 // each license.
 
-use std::io::Read;
+use std::io::{self, Read};
 
 use async_generic::async_generic;
+use der::{
+    asn1::{Any, Int, ObjectIdentifier, OctetString},
+    Encode,
+};
 use http::header;
-use rasn::prelude::*;
-use rasn_pkix::Certificate;
 use x509_parser::{
     der_parser::{oid, Oid},
     extensions::ParsedExtension,
@@ -25,11 +27,52 @@ use x509_parser::{
 
 use crate::{
     context::{Context, ProgressPhase},
-    crypto::base64,
+    crypto::{
+        base64,
+        ocsp::asn1::{CertId, OcspRequest, Request, TbsRequest},
+    },
+    http::{HttpResolverError, MaxResponseBodySize},
 };
 
 const AD_OCSP_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .48 .1);
 const AUTHORITY_INFO_ACCESS_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .1 .1);
+
+// Preserve the existing fetch budget; verification-side budgets are tracked in #3026.
+const MAX_OCSP_RESPONSE_SIZE: usize = 1_000_000;
+const OCSP_READ_BUFFER_SIZE: usize = 8192;
+
+fn read_ocsp_response(body: impl Read) -> Result<Vec<u8>, HttpResolverError> {
+    let mut body = body.take(MAX_OCSP_RESPONSE_SIZE as u64 + 1);
+    let mut response = Vec::new();
+    let mut chunk = [0; OCSP_READ_BUFFER_SIZE];
+
+    loop {
+        let count = match body.read(&mut chunk) {
+            Ok(0) => return Ok(response),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+
+        let needed = response.len() + count;
+
+        if needed > MAX_OCSP_RESPONSE_SIZE {
+            return Err(HttpResolverError::ResponseTooLarge);
+        }
+
+        if needed > response.capacity() {
+            // Explicit growth avoids read_to_end's speculative allocation past the budget.
+            let capacity = response
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(MAX_OCSP_RESPONSE_SIZE);
+            response.reserve_exact(capacity - response.len());
+        }
+
+        response.extend_from_slice(&chunk[..count]);
+    }
+}
 
 // Common types and structures used across all targets
 struct OcspRequestData {
@@ -65,57 +108,54 @@ fn build_ocsp_request(
     issuer_der: &[u8],
     responder_url: &str,
 ) -> Option<OcspRequestData> {
-    let subject: Certificate = rasn::der::decode(subject_der).ok()?;
-    let issuer: Certificate = rasn::der::decode(issuer_der).ok()?;
+    let (subject_remaining, subject) = X509Certificate::from_der(subject_der).ok()?;
+    let (issuer_remaining, issuer) = X509Certificate::from_der(issuer_der).ok()?;
+    if !subject_remaining.is_empty() || !issuer_remaining.is_empty() {
+        return None;
+    }
 
-    let issuer_name_raw = rasn::der::encode(&issuer.tbs_certificate.subject).ok()?;
-    let issuer_key_raw = &issuer
-        .tbs_certificate
-        .subject_public_key_info
-        .subject_public_key
-        .as_raw_slice();
+    let issuer_name_raw =
+        crate::crypto::asn1::canonical_name_der(issuer.subject().as_raw()).ok()?;
+    let issuer_key_raw = &issuer.public_key().subject_public_key.data;
 
-    let issuer_name_hash = OctetString::from(crate::crypto::hash::sha1(&issuer_name_raw));
-    let issuer_key_hash = OctetString::from(crate::crypto::hash::sha1(issuer_key_raw));
-    let serial_number = subject.tbs_certificate.serial_number;
+    let issuer_name_hash = OctetString::new(crate::crypto::hash::sha1(&issuer_name_raw)).ok()?;
+    let issuer_key_hash = OctetString::new(crate::crypto::hash::sha1(issuer_key_raw)).ok()?;
+    let serial_number = Int::new(subject.raw_serial()).ok()?;
 
     // Build request structures
-    let sha1_oid = rasn::types::Oid::new(&[1, 3, 14, 3, 2, 26])?;
-    let alg = rasn::types::ObjectIdentifier::from(sha1_oid);
-
-    let sha1_ai = rasn_pkix::AlgorithmIdentifier {
-        algorithm: alg,
-        parameters: Some(Any::new(rasn::der::encode(&()).ok()?)),
+    let sha1_ai = spki::AlgorithmIdentifierOwned {
+        oid: ObjectIdentifier::new_unwrap("1.3.14.3.2.26"),
+        parameters: Some(Any::null()),
         // Many OCSP responders expect this to be NULL not None.
     };
 
-    let req_cert = rasn_ocsp::CertId {
+    let req_cert = CertId {
         hash_algorithm: sha1_ai,
         issuer_name_hash,
         issuer_key_hash,
         serial_number,
     };
 
-    let ocsp_req = rasn_ocsp::Request {
+    let ocsp_req = Request {
         req_cert,
         single_request_extensions: None,
     };
 
     let request_list = vec![ocsp_req];
 
-    let tbs_request = rasn_ocsp::TbsRequest {
-        version: rasn_ocsp::Version::from(0u8),
+    let tbs_request = TbsRequest {
+        version: None,
         requestor_name: None,
         request_list,
         request_extensions: None,
     };
 
-    let ocsp_request = rasn_ocsp::OcspRequest {
+    let ocsp_request = OcspRequest {
         tbs_request,
         optional_signature: None,
     };
 
-    let request_der = rasn::der::encode(&ocsp_request).ok()?;
+    let request_der = ocsp_request.to_der().ok()?;
     let request_str = base64::encode(&request_der);
     let url = url::Url::parse(responder_url).ok()?;
 
@@ -155,6 +195,12 @@ fn process_ocsp_responders(
 ///
 /// Checks for an OCSP responder in that certificate's AIA extension. If found,
 /// it will attempt to retrieve the raw DER-encoded OCSP response.
+///
+/// Both fetch APIs accept at most 1,000,000 body bytes, ignoring `Content-Length`.
+/// They consume at most one extra byte to detect overflow and try the next AIA
+/// responder on overflow. SDK response-vector capacity requests are bounded by
+/// that budget, plus an 8192-byte stack read buffer. This does not bound buffering
+/// performed by the HTTP resolver before it returns the body.
 #[async_generic]
 pub(crate) fn fetch_ocsp_response(
     certs: &[Vec<u8>],
@@ -175,34 +221,30 @@ pub(crate) fn fetch_ocsp_response(
             request = request.header(header::HOST, host.to_string());
         }
 
-        let request = request.body(Vec::new()).ok()?;
+        let request = request
+            .extension(MaxResponseBodySize(MAX_OCSP_RESPONSE_SIZE as u64))
+            .body(Vec::new())
+            .ok()?;
         let response = if _sync {
-            context.resolver().http_resolve(request).ok()?
+            context.resolver().http_resolve(request)
         } else {
-            context
-                .resolver_async()
-                .http_resolve_async(request)
-                .await
-                .ok()?
+            context.resolver_async().http_resolve_async(request).await
         };
 
-        if response.status() == 200 {
-            let len = response
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|content_length| content_length.to_str().ok())
-                .and_then(|content_length| content_length.parse().ok())
-                .unwrap_or(10000);
-
-            let mut ocsp_rsp: Vec<u8> = Vec::with_capacity(len);
-
-            response
-                .into_body()
-                .take(1000000)
-                .read_to_end(&mut ocsp_rsp)
-                .ok()?;
-
-            return Some(ocsp_rsp);
+        let body = match response {
+            Ok(response) if response.status() == 200 => read_ocsp_response(response.into_body()),
+            Ok(_) => continue,
+            Err(error) => Err(error),
+        };
+        match body {
+            Ok(response) => return Some(response),
+            Err(HttpResolverError::ResponseTooLarge) => {
+                log::warn!("OCSP response exceeds the {MAX_OCSP_RESPONSE_SIZE}-byte fetch limit");
+            }
+            Err(error) => {
+                log::debug!("Could not fetch OCSP response: {error}");
+                return None;
+            }
         }
     }
     None
@@ -212,8 +254,27 @@ pub(crate) fn fetch_ocsp_response(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::process_ocsp_responders;
-    use crate::crypto::cert_chain_pem_to_der;
+    use std::{
+        io::{self, Cursor, Read},
+        sync::{Arc, Mutex},
+    };
+
+    use http::{Request, Response};
+    use x509_cert::{
+        attr::AttributeTypeAndValue,
+        der::{
+            asn1::{Any, ObjectIdentifier, OctetString, Utf8StringRef},
+            Decode as DerDecode, Encode as DerEncode,
+        },
+        name::{RdnSequence, RelativeDistinguishedName},
+        Certificate,
+    };
+
+    use super::*;
+    use crate::{
+        crypto::cert_chain_pem_to_der,
+        http::{HttpResolverError, SyncHttpResolver},
+    };
 
     // [leaf(AIA=leaf-ocsp.test), issuing CA(AIA=ca-ocsp.test), root].
     fn ca_chain() -> Vec<Vec<u8>> {
@@ -242,5 +303,589 @@ mod tests {
         // the CA was never contacted, so a revoked CA went undetected).
         let ca_hosts = responder_hosts(&certs, 1);
         assert!(ca_hosts.iter().any(|h| h == "ca-ocsp.test"));
+    }
+
+    #[test]
+    fn request_encodes_subject_serial_issuer_hashes_and_null_sha1_parameters() {
+        let certs = ca_chain();
+        for index in [0, 1] {
+            let requests = process_ocsp_responders(&certs, index).unwrap();
+            let der = base64::decode(&requests[0].request_str).unwrap();
+            let request = <OcspRequest as der::Decode>::from_der(&der).unwrap();
+            assert!(request.optional_signature.is_none());
+            let tbs = request.tbs_request;
+            assert!(tbs.requestor_name.is_none());
+            assert!(tbs.request_extensions.is_none());
+            assert_eq!(tbs.request_list.len(), 1);
+            let id = &tbs.request_list[0].req_cert;
+            assert_eq!(id.hash_algorithm.oid.to_string(), "1.3.14.3.2.26");
+            assert_eq!(
+                id.hash_algorithm
+                    .parameters
+                    .as_ref()
+                    .unwrap()
+                    .to_der()
+                    .unwrap(),
+                &[0x05, 0x00]
+            );
+            assert!(super::super::cert_id_matches_signer(id, &certs[index..]));
+        }
+    }
+
+    #[test]
+    fn unsigned_request_der_matches_independent_openssl_encoding() {
+        let certs = ca_chain();
+
+        // openssl ocsp -issuer issuer.pem -cert subject.pem -no_nonce -reqout request.der
+        let expected = [
+            concat!(
+                "305530533051304f304d300906052b0e03021a05000414",
+                "1adbf26842b323e1a47e54068accff8b8d0e50d10414",
+                "fbddf2f8b40ccfce9a743619f0f318637677cf740214",
+                "3cd264ee6faa1d69820ac5fb7f6607b904e27249",
+            ),
+            concat!(
+                "305530533051304f304d300906052b0e03021a05000414",
+                "8ba2b4366103aec17ea3d433902bd6abd4561e290414",
+                "221792e79a56bb238d64812fc298e9eea607de1d0214",
+                "0e97769a0e2b98ab2d2a810b3a3313b5a2db7303",
+            ),
+        ];
+
+        for (index, expected) in expected.into_iter().enumerate() {
+            let requests = process_ocsp_responders(&certs, index).unwrap();
+            let actual = base64::decode(&requests[0].request_str).unwrap();
+
+            assert_eq!(hex::encode(actual), expected, "certificate {index}");
+        }
+    }
+
+    #[test]
+    fn issuer_name_hash_uses_reencoded_rdn_order_not_received_bytes() {
+        let certs = ca_chain();
+        let mut issuer = Certificate::from_der(&certs[1]).unwrap();
+        let attributes: Vec<_> = ["OCSP issuer A", "OCSP issuer BBB"]
+            .into_iter()
+            .map(|name| AttributeTypeAndValue {
+                oid: ObjectIdentifier::new_unwrap("2.5.4.3"),
+                value: Any::encode_from(&Utf8StringRef::new(name).unwrap()).unwrap(),
+            })
+            .collect();
+        let rdn = RelativeDistinguishedName::try_from(attributes).unwrap();
+        let reversed = rdn
+            .0
+            .iter()
+            .map(|attribute| attribute.to_der().unwrap())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .flatten()
+            .collect::<Vec<_>>();
+        issuer.tbs_certificate.subject = RdnSequence(vec![rdn]);
+
+        let canonical_name = issuer.tbs_certificate.subject.to_der().unwrap();
+        let reversed_set = crate::crypto::asn1::reconstruct_der_bytes(0x31, &reversed).unwrap();
+        let received_name =
+            crate::crypto::asn1::reconstruct_der_bytes(0x30, &reversed_set).unwrap();
+        assert_ne!(canonical_name, received_name);
+
+        let canonical_issuer = issuer.to_der().unwrap();
+        let mut received_issuer = canonical_issuer.clone();
+        let name_offset = received_issuer
+            .windows(canonical_name.len())
+            .position(|window| window == canonical_name)
+            .unwrap();
+        received_issuer[name_offset..name_offset + canonical_name.len()]
+            .copy_from_slice(&received_name);
+
+        let canonical =
+            build_ocsp_request(&certs[0], &canonical_issuer, "http://ocsp.test").unwrap();
+        let received = build_ocsp_request(&certs[0], &received_issuer, "http://ocsp.test").unwrap();
+        assert_eq!(received.request_str, canonical.request_str);
+
+        let encoded = base64::decode(&received.request_str).unwrap();
+        let request = <OcspRequest as der::Decode>::from_der(&encoded).unwrap();
+        assert!(super::super::cert_id_matches_signer(
+            &request.tbs_request.request_list[0].req_cert,
+            &[certs[0].clone(), received_issuer],
+        ));
+    }
+
+    #[test]
+    fn request_building_rejects_missing_invalid_certificates_and_urls() {
+        let certs = ca_chain();
+        for (subject, issuer, url) in [
+            (&[][..], certs[1].as_slice(), "http://ocsp.test"),
+            (certs[0].as_slice(), &[][..], "http://ocsp.test"),
+            (certs[0].as_slice(), certs[1].as_slice(), "not a URL"),
+        ] {
+            assert!(build_ocsp_request(subject, issuer, url).is_none());
+        }
+
+        assert!(process_ocsp_responders(&[], 0).is_none());
+        assert!(process_ocsp_responders(&certs, 2).is_none());
+        assert!(process_ocsp_responders(&certs, 3).is_none());
+        assert!(process_ocsp_responders(&[vec![0], certs[1].clone()], 0).is_none());
+        // The root has no OCSP AIA; supplying an issuer does not invent one.
+        assert!(process_ocsp_responders(&[certs[2].clone(), certs[2].clone()], 0).is_none());
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Bytes,
+        NoLength,
+        InvalidLength,
+        NonTextLength,
+        CombinedLength,
+        ConflictingLength,
+        ZeroLength,
+        ShortLength,
+        LongLength,
+        HugeLength,
+        Chunked,
+        NonSuccess,
+        TransportError,
+        ReadError,
+        AtLimit,
+        ChunkedAtLimit,
+        Oversize,
+        ChunkedOversize,
+        Infinite,
+    }
+
+    const REPLIES: &[Reply] = &[
+        Reply::Bytes,
+        Reply::NoLength,
+        Reply::InvalidLength,
+        Reply::NonTextLength,
+        Reply::CombinedLength,
+        Reply::ConflictingLength,
+        Reply::ZeroLength,
+        Reply::ShortLength,
+        Reply::LongLength,
+        Reply::HugeLength,
+        Reply::Chunked,
+        Reply::NonSuccess,
+        Reply::TransportError,
+        Reply::ReadError,
+        Reply::AtLimit,
+        Reply::ChunkedAtLimit,
+        Reply::Oversize,
+        Reply::ChunkedOversize,
+        Reply::Infinite,
+    ];
+
+    type RecordedRequests = Arc<Mutex<Vec<Request<Vec<u8>>>>>;
+
+    #[derive(Default)]
+    struct ReadStats {
+        bytes: usize,
+        calls: usize,
+        max_buffer: usize,
+    }
+
+    struct TestResolver {
+        reply: Reply,
+        requests: RecordedRequests,
+        reads: Arc<Mutex<ReadStats>>,
+        later_reply: Option<Reply>,
+    }
+
+    struct RecordingReader {
+        body: Box<dyn Read>,
+        reads: Arc<Mutex<ReadStats>>,
+        chunk_size: usize,
+        consumed: usize,
+    }
+
+    impl Read for RecordingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let mut reads = self.reads.lock().unwrap();
+            reads.calls += 1;
+            reads.max_buffer = reads.max_buffer.max(buffer.len());
+            assert!(buffer.len() <= OCSP_READ_BUFFER_SIZE);
+            let count = buffer.len().min(self.chunk_size);
+            let count = self.body.read(&mut buffer[..count])?;
+            reads.bytes += count;
+            self.consumed += count;
+            assert!(self.consumed <= MAX_OCSP_RESPONSE_SIZE + 1);
+            Ok(count)
+        }
+    }
+
+    struct BrokenReader;
+    impl Read for BrokenReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("fixture read failure"))
+        }
+    }
+
+    impl SyncHttpResolver for TestResolver {
+        fn http_resolve(
+            &self,
+            request: Request<Vec<u8>>,
+        ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+            let reply = {
+                let mut requests = self.requests.lock().unwrap();
+                let reply = if requests.is_empty() {
+                    self.reply
+                } else {
+                    self.later_reply.unwrap_or(self.reply)
+                };
+
+                requests.push(request);
+                reply
+            };
+
+            if matches!(reply, Reply::TransportError) {
+                return Err(HttpResolverError::Other("fixture transport failure".into()));
+            }
+
+            let mut response = Response::builder().status(if matches!(reply, Reply::NonSuccess) {
+                503
+            } else {
+                200
+            });
+            response = match reply {
+                Reply::Bytes => response.header(header::CONTENT_LENGTH, "3"),
+                Reply::InvalidLength => response.header(header::CONTENT_LENGTH, "not-a-number"),
+                Reply::NonTextLength => response.header(
+                    header::CONTENT_LENGTH,
+                    http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+                ),
+                Reply::CombinedLength => response.header(header::CONTENT_LENGTH, "3, 999999999"),
+                Reply::ConflictingLength => response
+                    .header(header::CONTENT_LENGTH, "3")
+                    .header(header::CONTENT_LENGTH, "999999999"),
+                Reply::ZeroLength => response.header(header::CONTENT_LENGTH, "0"),
+                Reply::ShortLength => response.header(header::CONTENT_LENGTH, "1"),
+                Reply::LongLength => response.header(header::CONTENT_LENGTH, "1000001"),
+                Reply::HugeLength => {
+                    response.header(header::CONTENT_LENGTH, "18446744073709551615")
+                }
+                Reply::Chunked | Reply::ChunkedAtLimit | Reply::ChunkedOversize => {
+                    response.header(header::TRANSFER_ENCODING, "chunked")
+                }
+                Reply::Oversize => response.header(header::CONTENT_LENGTH, "3"),
+                _ => response,
+            };
+
+            let body: Box<dyn Read> = match reply {
+                Reply::ReadError => Box::new(BrokenReader),
+                Reply::AtLimit | Reply::ChunkedAtLimit => {
+                    Box::new(io::repeat(42).take(MAX_OCSP_RESPONSE_SIZE as u64))
+                }
+                Reply::Oversize | Reply::ChunkedOversize => {
+                    Box::new(io::repeat(42).take(MAX_OCSP_RESPONSE_SIZE as u64 + 1))
+                }
+                Reply::Infinite => Box::new(io::repeat(42)),
+                _ => Box::new(Cursor::new(vec![1, 2, 3])),
+            };
+
+            let body: Box<dyn Read> = Box::new(RecordingReader {
+                body,
+                reads: self.reads.clone(),
+                chunk_size: match reply {
+                    Reply::Chunked => 1,
+                    Reply::ChunkedAtLimit | Reply::ChunkedOversize => 1023,
+                    _ => OCSP_READ_BUFFER_SIZE,
+                },
+                consumed: 0,
+            });
+
+            Ok(response.body(body).unwrap())
+        }
+    }
+
+    fn resolver(reply: Reply) -> (TestResolver, RecordedRequests) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        (
+            TestResolver {
+                reply,
+                requests: requests.clone(),
+                reads: Arc::new(Mutex::new(ReadStats::default())),
+                later_reply: None,
+            },
+            requests,
+        )
+    }
+
+    fn assert_fetch_result(reply: Reply, result: Option<Vec<u8>>, reads: &ReadStats) {
+        match reply {
+            Reply::NonSuccess | Reply::TransportError | Reply::ReadError => {
+                assert!(result.is_none());
+                assert_eq!(reads.bytes, 0);
+            }
+            Reply::Oversize | Reply::ChunkedOversize | Reply::Infinite => {
+                assert!(result.is_none());
+                assert_eq!(reads.bytes, MAX_OCSP_RESPONSE_SIZE + 1);
+            }
+            Reply::AtLimit | Reply::ChunkedAtLimit => {
+                let result = result.unwrap();
+                assert_eq!(result.len(), MAX_OCSP_RESPONSE_SIZE);
+                assert!(result.iter().all(|byte| *byte == 42));
+                assert!(result.capacity() <= MAX_OCSP_RESPONSE_SIZE);
+                assert_eq!(reads.bytes, MAX_OCSP_RESPONSE_SIZE);
+            }
+            _ => {
+                let result = result.unwrap();
+                assert_eq!(result, [1, 2, 3]);
+                assert!(result.capacity() <= OCSP_READ_BUFFER_SIZE);
+                assert_eq!(reads.bytes, 3);
+
+                if matches!(reply, Reply::Chunked) {
+                    assert_eq!(reads.calls, 4);
+                }
+            }
+        }
+
+        assert!(reads.max_buffer <= OCSP_READ_BUFFER_SIZE);
+    }
+
+    #[test]
+    fn fetch_transport_status_body_limits_and_request_shape() {
+        for &reply in REPLIES {
+            let (resolver, requests) = resolver(reply);
+            let reads = resolver.reads.clone();
+            let context = Context::new().with_resolver(resolver);
+            let result = fetch_ocsp_response(&ca_chain(), 0, &context);
+            assert_fetch_result(reply, result, &reads.lock().unwrap());
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method(), http::Method::GET);
+            assert_eq!(requests[0].headers()[header::HOST], "leaf-ocsp.test");
+            assert_eq!(
+                requests[0]
+                    .extensions()
+                    .get::<crate::http::RequestTimeout>(),
+                Some(&crate::http::RequestTimeout(
+                    std::time::Duration::from_secs(10)
+                ))
+            );
+            assert!(requests[0].body().is_empty());
+            let request_data = process_ocsp_responders(&ca_chain(), 0).unwrap();
+            assert_eq!(
+                requests[0].uri().to_string(),
+                request_data[0]
+                    .url
+                    .join(&request_data[0].request_str)
+                    .unwrap()
+                    .as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_progress_never_contacts_resolver() {
+        let (resolver, requests) = resolver(Reply::Bytes);
+        let context = Context::new()
+            .with_resolver(resolver)
+            .with_progress_callback(|phase, step, total| {
+                assert_eq!(phase, ProgressPhase::FetchingOCSP);
+                assert_eq!((step, total), (1, 1));
+                false
+            });
+        assert!(fetch_ocsp_response(&ca_chain(), 0, &context).is_none());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_trait::async_trait]
+    impl crate::http::AsyncHttpResolver for TestResolver {
+        async fn http_resolve_async(
+            &self,
+            request: Request<Vec<u8>>,
+        ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+            self.http_resolve(request)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn async_fetch_obeys_transport_failures_and_cancellation() {
+        for &reply in REPLIES {
+            let (resolver, requests) = resolver(reply);
+            let reads = resolver.reads.clone();
+            let context = Context::new().with_resolver_async(resolver);
+            let result = fetch_ocsp_response_async(&ca_chain(), 1, &context).await;
+            assert_fetch_result(reply, result, &reads.lock().unwrap());
+
+            assert_eq!(
+                requests.lock().unwrap()[0].headers()[header::HOST],
+                "ca-ocsp.test"
+            );
+        }
+
+        let (resolver, requests) = resolver(Reply::Bytes);
+        let context = Context::new()
+            .with_resolver_async(resolver)
+            .with_progress_callback(|_, _, _| false);
+        assert!(fetch_ocsp_response_async(&ca_chain(), 0, &context)
+            .await
+            .is_none());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    fn chain_with_two_responders() -> Vec<Vec<u8>> {
+        let mut certs = ca_chain();
+        let mut leaf = Certificate::from_der(&certs[0]).unwrap();
+        let extension = leaf
+            .tbs_certificate
+            .extensions
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|extension| extension.extn_id.to_string() == "1.3.6.1.5.5.7.1.1")
+            .unwrap();
+
+        // Fetching parses AIA without checking the certificate's signature.
+        let mut responders = Vec::<Any>::from_der(extension.extn_value.as_bytes()).unwrap();
+        responders.push(responders[0].clone());
+        extension.extn_value = OctetString::new(responders.to_der().unwrap()).unwrap();
+        certs[0] = leaf.to_der().unwrap();
+        assert_eq!(process_ocsp_responders(&certs, 0).unwrap().len(), 2);
+        certs
+    }
+
+    #[test]
+    fn oversize_response_falls_back_to_next_responder_and_honors_cancellation() {
+        let certs = chain_with_two_responders();
+
+        for cancel in [false, true] {
+            let (mut resolver, requests) = resolver(Reply::Oversize);
+            resolver.later_reply = Some(Reply::Bytes);
+            let context = Context::new()
+                .with_resolver(resolver)
+                .with_progress_callback(move |_, step, total| {
+                    assert_eq!(total, 2);
+                    !cancel || step == 1
+                });
+
+            let result = fetch_ocsp_response(&certs, 0, &context);
+            assert_eq!(result, if cancel { None } else { Some(vec![1, 2, 3]) });
+            assert_eq!(requests.lock().unwrap().len(), if cancel { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn first_usable_responder_keeps_precedence() {
+        let (mut resolver, requests) = resolver(Reply::Bytes);
+        resolver.later_reply = Some(Reply::Oversize);
+        let context = Context::new().with_resolver(resolver);
+        assert_eq!(
+            fetch_ocsp_response(&chain_with_two_responders(), 0, &context),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn scheduled_fetch_bounds_an_oversized_response_and_falls_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// The first responder streams a body far past the limit; the second answers.
+        struct Responders(AtomicUsize, Arc<AtomicUsize>);
+
+        struct Counted(io::Take<io::Repeat>, Arc<AtomicUsize>);
+
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        impl SyncHttpResolver for Responders {
+            fn http_resolve(
+                &self,
+                _request: Request<Vec<u8>>,
+            ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+                let body: Box<dyn Read> = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let oversized = io::repeat(42).take(16 * MAX_OCSP_RESPONSE_SIZE as u64);
+                    Box::new(Counted(oversized, Arc::clone(&self.1)))
+                } else {
+                    Box::new(Cursor::new(vec![1, 2, 3]))
+                };
+                Ok(Response::new(body))
+            }
+        }
+
+        let read = Arc::new(AtomicUsize::new(0));
+        let scheduler = crate::http::RequestScheduler::new(std::num::NonZeroUsize::MIN).unwrap();
+        let context = Context::new()
+            .with_resolver(Responders(AtomicUsize::new(0), Arc::clone(&read)))
+            .with_request_scheduler(scheduler);
+
+        let result = fetch_ocsp_response(&chain_with_two_responders(), 0, &context);
+        assert_eq!(result, Some(vec![1, 2, 3]));
+        assert_eq!(read.load(Ordering::SeqCst), MAX_OCSP_RESPONSE_SIZE + 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn async_oversize_response_falls_back_and_honors_cancellation() {
+        let certs = chain_with_two_responders();
+
+        for cancel in [false, true] {
+            let (mut resolver, requests) = resolver(Reply::Oversize);
+            resolver.later_reply = Some(Reply::Bytes);
+            let context = Context::new()
+                .with_resolver_async(resolver)
+                .with_progress_callback(move |_, step, total| {
+                    assert_eq!(total, 2);
+                    !cancel || step == 1
+                });
+
+            let result = fetch_ocsp_response_async(&certs, 0, &context).await;
+            assert_eq!(result, if cancel { None } else { Some(vec![1, 2, 3]) });
+            assert_eq!(requests.lock().unwrap().len(), if cancel { 1 } else { 2 });
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn async_first_usable_responder_keeps_precedence() {
+        let (mut resolver, requests) = resolver(Reply::Bytes);
+        resolver.later_reply = Some(Reply::Oversize);
+        let context = Context::new().with_resolver_async(resolver);
+        assert_eq!(
+            fetch_ocsp_response_async(&chain_with_two_responders(), 0, &context).await,
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bounded_reader_reports_typed_overflow_and_retries_interrupted_reads() {
+        assert_eq!(MAX_OCSP_RESPONSE_SIZE, 1_000_000);
+        assert_eq!(OCSP_READ_BUFFER_SIZE, 8192);
+        assert!(matches!(
+            read_ocsp_response(io::repeat(42)),
+            Err(HttpResolverError::ResponseTooLarge)
+        ));
+
+        struct InterruptedReader(bool);
+
+        impl Read for InterruptedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    io::empty().read(buffer)
+                }
+            }
+        }
+
+        assert!(read_ocsp_response(InterruptedReader(false))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            read_ocsp_response(BrokenReader),
+            Err(HttpResolverError::Io(_))
+        ));
     }
 }
