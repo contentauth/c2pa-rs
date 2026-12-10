@@ -250,6 +250,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use coset::{cbor::value::Value, HeaderBuilder, ProtectedHeader, TaggedCborSerializable};
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
     use crate::validation_status::CLAIM_SIGNATURE_MISMATCH;
