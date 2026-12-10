@@ -190,6 +190,13 @@ impl CertificateIdInputs {
             return Err(RequestError::MalformedIssuer);
         }
 
+        Self::from_certificates(&subject, &issuer)
+    }
+
+    fn from_certificates(
+        subject: &X509Certificate<'_>,
+        issuer: &X509Certificate<'_>,
+    ) -> Result<Self, RequestError> {
         Ok(Self {
             serial: subject.raw_serial().to_vec(),
             issuer_name: crate::asn1::canonical_name_der(issuer.subject().as_raw())
@@ -741,9 +748,13 @@ impl CertId {
         subject: &X509Certificate<'_>,
         issuer: &X509Certificate<'_>,
     ) -> bool {
+        let Ok(inputs) = CertificateIdInputs::from_certificates(subject, issuer) else {
+            return false;
+        };
+
         // serialNumber identifies the end-entity certificate.
         if x509_parser::num_bigint::BigInt::from_signed_bytes_be(self.serial_number.as_bytes())
-            != x509_parser::num_bigint::BigInt::from_signed_bytes_be(subject.raw_serial())
+            != x509_parser::num_bigint::BigInt::from_signed_bytes_be(&inputs.serial)
         {
             return false;
         }
@@ -751,18 +762,13 @@ impl CertId {
         // issuerNameHash and issuerKeyHash are computed over the issuer using the
         // hash algorithm named in the response's certId (this matches how the OCSP
         // request is constructed in `ocsp/fetch.rs`).
-        let Ok(issuer_name_raw) = crate::asn1::canonical_name_der(issuer.subject().as_raw()) else {
-            return false;
-        };
-
-        let issuer_key_raw = &issuer.public_key().subject_public_key.data;
-
-        let Some(expected_name_hash) = hash_by_oid(&self.hash_algorithm.oid, &issuer_name_raw)
+        let Some(expected_name_hash) = hash_by_oid(&self.hash_algorithm.oid, &inputs.issuer_name)
         else {
             return false;
         };
 
-        let Some(expected_key_hash) = hash_by_oid(&self.hash_algorithm.oid, issuer_key_raw) else {
+        let Some(expected_key_hash) = hash_by_oid(&self.hash_algorithm.oid, &inputs.issuer_key)
+        else {
             return false;
         };
 
@@ -947,6 +953,11 @@ mod tests {
         assert_eq!(id.serial_number, serial);
         assert_eq!(id.issuer_name_hash.as_bytes(), expected_name_hash);
         assert_eq!(id.issuer_key_hash.as_bytes(), expected_key_hash);
+
+        let (_, decoded_subject) = X509Certificate::from_der(&subject_der)?;
+
+        assert!(id.matches_certificates(&decoded_subject, &decoded_issuer));
+        assert!(id.matches_signer(&[subject_der.clone(), issuer_der.clone()]));
 
         assert_eq!(
             id.hash_algorithm

@@ -159,7 +159,8 @@ extensions and malformed AIA produce typed `DiscoveryError` failures.
 `ocsp::request_der` encodes one unsigned, nonce-free SHA-1 CertID request with
 explicit NULL algorithm parameters. It shares the response-binding core's
 certificate decoding, issuer-name re-encoding, key-bit hashing, and signed serial
-semantics; it does not enforce issuer linkage or certificate policy. Request
+semantics; parsed-chain binding reuses those inputs without DER reparsing.
+Request construction does not enforce issuer linkage or certificate policy. Request
 inputs must contain a complete certificate without trailing bytes, matching
 the pinned main migration; discovery retains the opaque certificate parser's
 trailing-byte compatibility through the explicit SDK certificate parsing bridge.
