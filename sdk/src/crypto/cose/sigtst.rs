@@ -288,19 +288,6 @@ fn make_cose_timestamp(ts_data: &[u8]) -> TstContainer {
     container
 }
 
-/// Return DER encoded TimeStampToken used by sigTst2 from TimeStampResponse.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use contentauth_pki::timestamp::verification::token_from_response instead. Scheduled for removal in 0.94.0 (mid-March)."
-)]
-#[allow(
-    dead_code,
-    reason = "Retained legacy wrapper in a crate-private module until 0.94.0."
-)]
-pub fn timestamptoken_from_timestamprsp(ts: &[u8]) -> Result<Vec<u8>> {
-    timestamp_token_from_response(ts)
-}
-
 pub(crate) fn timestamp_token_from_response(ts: &[u8]) -> Result<Vec<u8>> {
     contentauth_pki::timestamp::verification::token_from_response(ts).map_err(|error| {
         use contentauth_pki::timestamp::verification::VerificationErrorKind;

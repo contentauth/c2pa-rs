@@ -137,121 +137,6 @@ impl ParsedCoseSignature {
     }
 }
 
-/// Parse tagged COSE bytes and bind the supplied payload for SDK processing.
-///
-/// Logs parsing errors to `validation_log`. This does not verify the signature,
-/// authenticate headers, or apply certificate profile or trust policy.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use ParsedCoseSignature::from_tagged_slice instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
-)]
-pub fn parse_cose_sign1(
-    cose_bytes: &[u8],
-    data: &[u8],
-    validation_log: &mut StatusTracker,
-) -> Result<CoseSign1, CoseError> {
-    sign1::parse_cose_sign1(cose_bytes, data, validation_log)
-}
-
-/// Decode the protected algorithm without authenticating the signature.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use ParsedCoseSignature::signing_algorithm instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
-)]
-pub fn signing_alg_from_sign1(sign1: &CoseSign1) -> Result<SigningAlg, CoseError> {
-    sign1::signing_algorithm_from_sign1_for_sdk(sign1)
-}
-
-/// Extract unverified certificate bytes, preferring integer label 33 over "x5chain".
-#[deprecated(
-    since = "0.93.0",
-    note = "Use ParsedCoseSignature::certificate_chain instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
-)]
-pub fn cert_chain_from_sign1(sign1: &CoseSign1) -> Result<Vec<Vec<u8>>, CoseError> {
-    sign1::certificate_chain_from_sign1_for_sdk(sign1)
-}
-
-/// Return the signing time, which must not be used for certificate validation.
-#[async_generic]
-#[deprecated(
-    since = "0.93.0",
-    note = "Use ParsedCoseSignature::signing_time or signing_time_async instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
-)]
-pub fn signing_time_from_sign1(
-    sign1: &CoseSign1,
-    data: &[u8],
-    verify_trust: bool,
-) -> Option<time::OffsetDateTime> {
-    if _sync {
-        sign1::signing_time_from_sign1(sign1, data, verify_trust)
-    } else {
-        sign1::signing_time_from_sign1_async(sign1, data, verify_trust).await
-    }
-}
-
-/// Extract the first OCSP response from the unprotected "rVals" header.
-///
-/// The returned DER bytes are unverified metadata.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use ParsedCoseSignature::ocsp_response_der instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
-)]
-pub fn get_ocsp_der(sign1: &CoseSign1) -> Option<Vec<u8>> {
-    ocsp::get_ocsp_der(sign1)
-}
-
-/// Extract and validate OCSP status under the SDK's configured policy.
-#[async_generic(async_signature(
-    sign1: &CoseSign1,
-    data: &[u8],
-    fetch_policy: OcspFetchPolicy,
-    ctp: &CertificateTrustPolicy,
-    ocsp_responses: Option<&Vec<Vec<u8>>>,
-    tst_info: Option<&TstInfo>,
-    validation_log: &mut StatusTracker,
-    context: &Context,
-))]
-#[allow(clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.93.0",
-    note = "Use ParsedCoseSignature::check_ocsp_status or check_ocsp_status_async instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
-)]
-pub fn check_ocsp_status(
-    sign1: &CoseSign1,
-    data: &[u8],
-    fetch_policy: OcspFetchPolicy,
-    ctp: &CertificateTrustPolicy,
-    ocsp_responses: Option<&Vec<Vec<u8>>>,
-    tst_info: Option<&TstInfo>,
-    validation_log: &mut StatusTracker,
-    context: &Context,
-) -> Result<OcspResponse, CoseError> {
-    if _sync {
-        ocsp::check_ocsp_status(
-            sign1,
-            data,
-            fetch_policy,
-            ctp,
-            ocsp_responses,
-            tst_info,
-            validation_log,
-            context,
-        )
-    } else {
-        ocsp::check_ocsp_status_async(
-            sign1,
-            data,
-            fetch_policy,
-            ctp,
-            ocsp_responses,
-            tst_info,
-            validation_log,
-            context,
-        )
-        .await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -269,6 +154,11 @@ mod tests {
         reason = "Verify compatibility until the legacy API's scheduled removal."
     )]
     async fn opaque_api_preserves_bytes_metadata_and_missing_timestamp_behavior() {
+        use crate::crypto::cose::{
+            cert_chain_from_sign1, get_ocsp_der, parse_cose_sign1, signing_alg_from_sign1,
+            signing_time_from_sign1, signing_time_from_sign1_async,
+        };
+
         let protected = vec![0xa1, 0x18, 0x01, 0x38, 0x06];
         let inner = CoseSign1 {
             protected: ProtectedHeader {
