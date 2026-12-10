@@ -123,52 +123,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(
-        deprecated,
-        reason = "Exercise the retained public compatibility wrappers."
-    )]
-    fn deprecated_mechanics_preserve_results_and_typed_failures() {
-        use crate::crypto::cose::{cert_chain_from_sign1, signing_alg_from_sign1};
-
-        let mut sign1 = CoseSign1::default();
-        sign1.protected.header.alg = Some(RegisteredLabelWithPrivate::Assigned(Algorithm::ES256));
-        sign1
-            .unprotected
-            .rest
-            .push((Label::Int(33), Value::Bytes(b"leaf".to_vec())));
-
-        assert_eq!(signing_alg_from_sign1(&sign1).unwrap(), SigningAlg::Es256);
-        assert_eq!(
-            cert_chain_from_sign1(&sign1).unwrap(),
-            vec![b"leaf".to_vec()]
-        );
-
-        // Legacy helpers inspect caller-supplied headers without reparsing them.
-        sign1.unprotected.rest.push((Label::Int(33), Value::Null));
-
-        assert_eq!(
-            cert_chain_from_sign1(&sign1).unwrap(),
-            vec![b"leaf".to_vec()]
-        );
-
-        sign1.protected.header.alg = None;
-        sign1
-            .protected
-            .header
-            .rest
-            .push((Label::Int(33), Value::Null));
-
-        assert!(matches!(
-            signing_alg_from_sign1(&sign1),
-            Err(CoseError::UnsupportedSigningAlgorithm)
-        ));
-        assert!(matches!(
-            cert_chain_from_sign1(&sign1),
-            Err(CoseError::MultipleSigningCertificateChains)
-        ));
-    }
-
-    #[test]
     fn algorithms_accept_assigned_and_legacy_private_labels_only() {
         for (assigned, private, expected) in [
             (Algorithm::PS512, -39, SigningAlg::Ps512),

@@ -447,14 +447,6 @@ mod tests {
             .await,
             Err(CoseError::TimeStampError(TimeStampError::DecodeError(_)))
         ));
-        #[expect(
-            deprecated,
-            reason = "Exercise the legacy token-extraction API until its removal."
-        )]
-        let legacy_result =
-            crate::crypto::cose::timestamptoken_from_timestamprsp(&[0x30, 5, 0x30, 3, 2, 1, 0]);
-
-        assert!(legacy_result.is_err());
     }
 
     #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]

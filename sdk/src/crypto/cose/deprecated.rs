@@ -200,12 +200,73 @@ pub fn timestamptoken_from_timestamprsp(ts: &[u8]) -> crate::Result<Vec<u8>> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use coset::{cbor::value::Value, HeaderBuilder, ProtectedHeader, TaggedCborSerializable};
+    use coset::{
+        cbor::value::Value, iana::Algorithm, HeaderBuilder, Label, ProtectedHeader,
+        RegisteredLabelWithPrivate, TaggedCborSerializable,
+    };
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
     use crate::validation_status::CLAIM_SIGNATURE_MISMATCH;
+
+    #[test]
+    #[allow(
+        deprecated,
+        reason = "Exercise the retained public compatibility wrappers."
+    )]
+    fn deprecated_mechanics_preserve_results_and_typed_failures() {
+        use crate::crypto::cose::{cert_chain_from_sign1, signing_alg_from_sign1};
+
+        let mut sign1 = CoseSign1::default();
+        sign1.protected.header.alg = Some(RegisteredLabelWithPrivate::Assigned(Algorithm::ES256));
+        sign1
+            .unprotected
+            .rest
+            .push((Label::Int(33), Value::Bytes(b"leaf".to_vec())));
+
+        assert_eq!(signing_alg_from_sign1(&sign1).unwrap(), SigningAlg::Es256);
+        assert_eq!(
+            cert_chain_from_sign1(&sign1).unwrap(),
+            vec![b"leaf".to_vec()]
+        );
+
+        // Legacy helpers inspect caller-supplied headers without reparsing them.
+        sign1.unprotected.rest.push((Label::Int(33), Value::Null));
+
+        assert_eq!(
+            cert_chain_from_sign1(&sign1).unwrap(),
+            vec![b"leaf".to_vec()]
+        );
+
+        sign1.protected.header.alg = None;
+        sign1
+            .protected
+            .header
+            .rest
+            .push((Label::Int(33), Value::Null));
+
+        assert!(matches!(
+            signing_alg_from_sign1(&sign1),
+            Err(CoseError::UnsupportedSigningAlgorithm)
+        ));
+        assert!(matches!(
+            cert_chain_from_sign1(&sign1),
+            Err(CoseError::MultipleSigningCertificateChains)
+        ));
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn legacy_token_extraction_rejects_response_without_token() {
+        #[expect(
+            deprecated,
+            reason = "Exercise the legacy token-extraction API until its removal."
+        )]
+        let legacy_result =
+            crate::crypto::cose::timestamptoken_from_timestamprsp(&[0x30, 5, 0x30, 3, 2, 1, 0]);
+
+        assert!(legacy_result.is_err());
+    }
 
     #[c2pa_macros::c2pa_test_async]
     #[allow(
