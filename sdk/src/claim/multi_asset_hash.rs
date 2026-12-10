@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     assertion::{Assertion, AssertionBase, AssertionCbor, AssertionData},
     assertions::{labels, DataHash},
-    claim::{claim_verify::data_hash_exclusions_match_manifest, Claim, ClaimAssetData},
+    claim::{
+        claim_verify::data_hash_exclusions_match_manifest, Claim, ClaimAssertionType,
+        ClaimAssetData,
+    },
     context::{Context, ProgressPhase},
     error::{Error, Result},
     hashed_uri::HashedUri,
@@ -94,18 +97,14 @@ impl Claim {
         svi: &StoreValidationInfo,
         validation_log: &mut StatusTracker,
         context: &Context,
-        binding_error: &Error,
     ) -> Result<bool> {
-        if !matches!(binding_error, Error::HashMismatch(_)) {
-            return Ok(false);
-        }
-
         let prototype = Assertion::new(
             labels::MULTI_ASSET_HASH,
             None,
             AssertionData::Cbor(Vec::new()),
         );
-        let assertions = claim.assertions_by_type(&prototype, None);
+        let assertion_type = (claim.version() >= 2).then_some(ClaimAssertionType::Created);
+        let assertions = claim.assertions_by_type(&prototype, assertion_type);
 
         if assertions.is_empty() {
             return Ok(false);
@@ -115,38 +114,24 @@ impl Claim {
             Err(malformed())
         } else {
             let assertion = assertions[0];
-            // Only a signed assertion can authorize ignoring a failed whole-file hash.
-            let signed = claim.assertions().iter().any(|reference| {
-                to_absolute_uri(claim.label(), &reference.url())
-                    == claim.assertion_uri(&assertion.label())
-                    && vec_compare(&reference.hash(), assertion.hash())
-            });
-
-            if !signed {
-                Err(malformed())
-            } else {
-                MultiAssetHash::from_assertion(assertion.assertion())
-                    .map_err(|_| malformed())
-                    .and_then(|multipart| match asset_data {
-                        #[cfg(feature = "file_io")]
-                        ClaimAssetData::Path(path) => multipart.verify_stream(
-                            &mut std::fs::File::open(path)?,
-                            claim,
-                            svi,
-                            context,
-                        ),
-                        ClaimAssetData::Bytes(bytes, _) => multipart.verify_stream(
-                            &mut io::Cursor::new(*bytes),
-                            claim,
-                            svi,
-                            context,
-                        ),
-                        ClaimAssetData::Stream(stream, _) => {
-                            multipart.verify_stream(*stream, claim, svi, context)
-                        }
-                        _ => Err(Error::UnsupportedType),
-                    })
-            }
+            MultiAssetHash::from_assertion(assertion.assertion())
+                .map_err(|_| malformed())
+                .and_then(|multipart| match asset_data {
+                    #[cfg(feature = "file_io")]
+                    ClaimAssetData::Path(path) => multipart.verify_stream(
+                        &mut std::fs::File::open(path)?,
+                        claim,
+                        svi,
+                        context,
+                    ),
+                    ClaimAssetData::Bytes(bytes, _) => {
+                        multipart.verify_stream(&mut io::Cursor::new(*bytes), claim, svi, context)
+                    }
+                    ClaimAssetData::Stream(stream, _) => {
+                        multipart.verify_stream(*stream, claim, svi, context)
+                    }
+                    _ => Err(Error::UnsupportedType),
+                })
         };
 
         match result {
@@ -160,6 +145,7 @@ impl Claim {
                 .success(validation_log);
             }
             Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
+            Err(Error::UnsupportedType) | Err(Error::IoError(_)) => return Ok(false),
             Err(error) => {
                 let code = match &error {
                     Error::C2PAValidation(code) if code == ASSERTION_MULTI_ASSET_HASH_MALFORMED => {
@@ -209,6 +195,7 @@ impl MultiAssetHash {
                 .checked_add(part.location.length)
                 .ok_or_else(malformed)?;
 
+            // C2PA 18.9 requires the `parts` array to be listed in file order.
             if start != declared_end {
                 return Err(malformed());
             }
@@ -253,6 +240,8 @@ impl MultiAssetHash {
                 ));
             }
 
+            // If part bytes start before EOF but do not reach `length`, this is truncated
+            // content, which maps to `assertion.multiAssetHash.mismatch` per C2PA 15.12.4.
             if end > asset_length {
                 return Err(mismatch());
             }
@@ -385,14 +374,14 @@ mod tests {
         let mut claim = Claim::new("multipart test", None, 2);
         let mut whole = DataHash::new("whole asset", "sha256");
         whole.set_hash(hash_by_alg("sha256", ASSET, None));
-        claim.add_assertion(&whole).unwrap();
+        claim.add_created_assertion(&whole).unwrap();
 
         let mut parts = Vec::new();
 
         for (start, length, optional) in [(0, 8, false), (8, 8, true), (16, 5, true)] {
             let mut hash = DataHash::new("part", "sha256");
             hash.set_hash(hash_by_alg("sha256", &ASSET[start..start + length], None));
-            let hash_assertion = claim.add_assertion(&PartHash(hash)).unwrap();
+            let hash_assertion = claim.add_created_assertion(&PartHash(hash)).unwrap();
             parts.push(Part {
                 location: ByteRange {
                     byte_offset: start as u64,
@@ -411,6 +400,10 @@ mod tests {
             binding_claim: claim.label().to_owned(),
             ..Default::default()
         };
+        verify_with_svi(claim, asset, svi)
+    }
+
+    fn verify_with_svi(claim: &Claim, asset: &[u8], svi: StoreValidationInfo) -> StatusTracker {
         let mut log = StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
         Claim::verify_hash_binding(
             claim,
@@ -426,7 +419,7 @@ mod tests {
     fn assert_fallback_failure(mutate: impl FnOnce(&mut MultiAssetHash), asset: &[u8], code: &str) {
         let (mut claim, mut multipart) = multipart_claim();
         mutate(&mut multipart);
-        claim.add_assertion(&multipart).unwrap();
+        claim.add_created_assertion(&multipart).unwrap();
         let log = verify(&claim, asset);
         assert!(log.has_status(code), "{log:?}");
         assert!(!log.has_status(ASSERTION_MULTI_ASSET_HASH_MATCH));
@@ -435,7 +428,7 @@ mod tests {
     #[test]
     fn multipart_optional_tails_validate_without_whole_asset_mismatch() {
         let (mut claim, multipart) = multipart_claim();
-        claim.add_assertion(&multipart).unwrap();
+        claim.add_created_assertion(&multipart).unwrap();
 
         for end in [8, 16, ASSET.len()] {
             let log = verify(&claim, &ASSET[..end]);
@@ -497,8 +490,8 @@ mod tests {
         );
 
         let (mut claim, multipart) = multipart_claim();
-        claim.add_assertion(&multipart).unwrap();
-        claim.add_assertion(&multipart).unwrap();
+        claim.add_created_assertion(&multipart).unwrap();
+        claim.add_created_assertion(&multipart).unwrap();
         assert!(verify(&claim, &ASSET[..16]).has_status(ASSERTION_MULTI_ASSET_HASH_MALFORMED));
     }
 
@@ -547,7 +540,7 @@ mod tests {
 
         let (_, multipart) = multipart_claim();
         let mut claim = Claim::new("multipart test", None, 2);
-        claim.add_assertion(&multipart).unwrap();
+        claim.add_created_assertion(&multipart).unwrap();
         let log = verify(&claim, &ASSET[..16]);
         assert!(log.has_status(crate::validation_status::HARD_BINDINGS_MISSING));
         assert!(!log.has_status(ASSERTION_MULTI_ASSET_HASH_MATCH));
@@ -564,8 +557,8 @@ mod tests {
             Some(exclusions.clone()),
         ));
         hash.exclusions = Some(exclusions);
-        multipart.parts[1].hash_assertion = claim.add_assertion(&PartHash(hash)).unwrap();
-        claim.add_assertion(&multipart).unwrap();
+        multipart.parts[1].hash_assertion = claim.add_created_assertion(&PartHash(hash)).unwrap();
+        claim.add_created_assertion(&multipart).unwrap();
 
         let context = Context::new();
         let mut log = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
@@ -607,7 +600,7 @@ mod tests {
         .unwrap();
         multipart.parts[0].hash_assertion =
             HashedUri::new(reference.url(), Some("sha384".into()), &digest);
-        claim.add_assertion(&multipart).unwrap();
+        claim.add_created_assertion(&multipart).unwrap();
         assert!(verify(&claim, &ASSET[..16]).has_status(ASSERTION_MULTI_ASSET_HASH_MATCH));
 
         let context = Context::new();
@@ -618,9 +611,34 @@ mod tests {
             &StoreValidationInfo::default(),
             &mut StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible),
             &context,
-            &Error::HashMismatch("whole-asset hash mismatch".into()),
         );
         assert!(matches!(result, Err(Error::OperationCancelled)));
+    }
+
+    #[test]
+    fn multipart_ignores_gathered_assertions_for_v2_claims() {
+        let (mut claim, multipart) = multipart_claim();
+        claim.add_assertion(&multipart).unwrap();
+        let log = verify(&claim, &ASSET[..16]);
+        assert!(log.has_status(ASSERTION_DATAHASH_MISMATCH), "{log:?}");
+        assert!(!log.has_status(ASSERTION_MULTI_ASSET_HASH_MATCH), "{log:?}");
+    }
+
+    #[test]
+    fn multipart_success_suppresses_prehash_hard_binding_failures() {
+        let (mut claim, multipart) = multipart_claim();
+        claim.add_created_assertion(&multipart).unwrap();
+        let log = verify_with_svi(
+            &claim,
+            &ASSET[..16],
+            StoreValidationInfo {
+                binding_claim: claim.label().to_owned(),
+                manifest_store_range: Some(HashRange::new(0, 1)),
+                ..Default::default()
+            },
+        );
+        assert!(log.has_status(ASSERTION_MULTI_ASSET_HASH_MATCH), "{log:?}");
+        assert!(!log.has_status(ASSERTION_DATAHASH_MISMATCH), "{log:?}");
     }
 
     #[test]

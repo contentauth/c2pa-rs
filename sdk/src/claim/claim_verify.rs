@@ -1213,6 +1213,7 @@ impl Claim {
                     }
 
                     if !dh.is_remote_hash() {
+                        let mut exclusion_mismatch: Option<(String, Error)> = None;
                         if let Some(exclusions) = &dh.exclusions {
                             if !data_hash_exclusions_match_manifest(
                                 exclusions,
@@ -1224,19 +1225,13 @@ impl Claim {
                                     ),
                                     None => "data hash exclusion does not match the manifest location in the asset".to_string(),
                                 };
-                                log_item!(
-                                    claim.assertion_uri(&hash_binding_assertion.label()),
+                                exclusion_mismatch = Some((
                                     description,
-                                    "verify_internal"
-                                )
-                                .validation_status(validation_status::ASSERTION_DATAHASH_MISMATCH)
-                                .failure(
-                                    validation_log,
                                     Error::HashMismatch(
                                         "data hash exclusion does not match manifest location"
                                             .to_string(),
                                     ),
-                                )?;
+                                ));
                             }
 
                             // there are extra exclusion then log the information code about extra exclusion
@@ -1286,13 +1281,25 @@ impl Claim {
 
                         match hash_result {
                             Ok(_a) => {
-                                log_item!(
-                                    claim.assertion_uri(&hash_binding_assertion.label()),
-                                    "data hash valid",
-                                    "verify_internal"
-                                )
-                                .validation_status(validation_status::ASSERTION_DATAHASH_MATCH)
-                                .success(validation_log);
+                                if let Some((description, error)) = exclusion_mismatch {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        description,
+                                        "verify_internal"
+                                    )
+                                    .validation_status(
+                                        validation_status::ASSERTION_DATAHASH_MISMATCH,
+                                    )
+                                    .failure(validation_log, error)?;
+                                } else {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        "data hash valid",
+                                        "verify_internal"
+                                    )
+                                    .validation_status(validation_status::ASSERTION_DATAHASH_MATCH)
+                                    .success(validation_log);
+                                }
 
                                 continue;
                             }
@@ -1303,9 +1310,20 @@ impl Claim {
                                     svi,
                                     validation_log,
                                     context,
-                                    &e,
                                 )? {
                                     continue;
+                                }
+
+                                if let Some((description, error)) = exclusion_mismatch {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        description,
+                                        "verify_internal"
+                                    )
+                                    .validation_status(
+                                        validation_status::ASSERTION_DATAHASH_MISMATCH,
+                                    )
+                                    .failure(validation_log, error)?;
                                 }
 
                                 log_item!(
@@ -1432,23 +1450,24 @@ impl Claim {
                             continue;
                         }
                         Err(e) => {
-                            if Self::verify_multi_asset_hash(
-                                claim,
-                                asset_data,
-                                svi,
-                                validation_log,
-                                context,
-                                &e,
-                            )? {
-                                continue;
-                            }
-
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
                                 validation_status::ASSERTION_BMFFHASH_MALFORMED,
                                 None,
                                 validation_status::ASSERTION_BMFFHASH_MISMATCH,
                             );
+
+                            if err_str == validation_status::ASSERTION_BMFFHASH_MISMATCH
+                                && Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )?
+                            {
+                                continue;
+                            }
 
                             log_item!(
                                 claim.assertion_uri(&hash_binding_assertion.label()),
@@ -1554,23 +1573,24 @@ impl Claim {
                             continue;
                         }
                         Err(e) => {
-                            if Self::verify_multi_asset_hash(
-                                claim,
-                                asset_data,
-                                svi,
-                                validation_log,
-                                context,
-                                &e,
-                            )? {
-                                continue;
-                            }
-
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
                                 validation_status::ASSERTION_BOXESHASH_MALFORMED,
                                 Some(validation_status::ASSERTION_BOXHASH_UNKNOWN_BOX),
                                 validation_status::ASSERTION_BOXHASH_MISMATCH,
                             );
+
+                            if err_str == validation_status::ASSERTION_BOXHASH_MISMATCH
+                                && Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )?
+                            {
+                                continue;
+                            }
 
                             log_item!(
                                 claim.assertion_uri(&hash_binding_assertion.label()),
