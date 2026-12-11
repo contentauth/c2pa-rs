@@ -105,7 +105,10 @@ pub(crate) const ALLOWED_UPDATE_MANIFEST_ACTIONS: [&str; 4] = [
 /// covers exactly it. A mismatch means the exclusion covers non-manifest bytes -- a
 /// detached manifest applied to an unrelated asset, or content injected into the
 /// space freed by shrinking the manifest.
-fn data_hash_exclusions_match_manifest(
+///
+/// This fails closed: an exclusion that cannot be checked against a manifest found
+/// in the asset (none there, or the lookup failed) does not match.
+pub(super) fn data_hash_exclusions_match_manifest(
     exclusions: &[HashRange],
     manifest_store_range: Option<&HashRange>,
     is_embedded: bool,
@@ -1214,25 +1217,26 @@ impl Claim {
                     }
 
                     if !dh.is_remote_hash() {
+                        let mut exclusion_mismatch: Option<(String, Error)> = None;
                         if let Some(exclusions) = &dh.exclusions {
                             if !data_hash_exclusions_match_manifest(
                                 exclusions,
                                 svi.manifest_store_range.as_ref(),
                                 svi.is_embedded,
                             ) {
-                                log_item!(
-                                    claim.assertion_uri(&hash_binding_assertion.label()),
-                                    "data hash exclusion does not match the manifest location in the asset",
-                                    "verify_internal"
-                                )
-                                .validation_status(validation_status::ASSERTION_DATAHASH_MISMATCH)
-                                .failure(
-                                    validation_log,
+                                let description = match &svi.manifest_location_error {
+                                    Some(error) => format!(
+                                        "data hash exclusion cannot be checked: the manifest location in the asset could not be determined ({error})"
+                                    ),
+                                    None => "data hash exclusion does not match the manifest location in the asset".to_string(),
+                                };
+                                exclusion_mismatch = Some((
+                                    description,
                                     Error::HashMismatch(
                                         "data hash exclusion does not match manifest location"
                                             .to_string(),
                                     ),
-                                )?;
+                                ));
                             }
 
                             // there are extra exclusion then log the information code about extra exclusion
@@ -1282,17 +1286,51 @@ impl Claim {
 
                         match hash_result {
                             Ok(_a) => {
-                                log_item!(
-                                    claim.assertion_uri(&hash_binding_assertion.label()),
-                                    "data hash valid",
-                                    "verify_internal"
-                                )
-                                .validation_status(validation_status::ASSERTION_DATAHASH_MATCH)
-                                .success(validation_log);
+                                if let Some((description, error)) = exclusion_mismatch {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        description,
+                                        "verify_internal"
+                                    )
+                                    .validation_status(
+                                        validation_status::ASSERTION_DATAHASH_MISMATCH,
+                                    )
+                                    .failure(validation_log, error)?;
+                                } else {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        "data hash valid",
+                                        "verify_internal"
+                                    )
+                                    .validation_status(validation_status::ASSERTION_DATAHASH_MATCH)
+                                    .success(validation_log);
+                                }
 
                                 continue;
                             }
                             Err(e) => {
+                                if Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )? {
+                                    continue;
+                                }
+
+                                if let Some((description, error)) = exclusion_mismatch {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        description,
+                                        "verify_internal"
+                                    )
+                                    .validation_status(
+                                        validation_status::ASSERTION_DATAHASH_MISMATCH,
+                                    )
+                                    .failure(validation_log, error)?;
+                                }
+
                                 log_item!(
                                     claim.assertion_uri(&hash_binding_assertion.label()),
                                     format!("asset hash error, name: {name}, error: {e}"),
@@ -1424,6 +1462,18 @@ impl Claim {
                                 validation_status::ASSERTION_BMFFHASH_MISMATCH,
                             );
 
+                            if err_str == validation_status::ASSERTION_BMFFHASH_MISMATCH
+                                && Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )?
+                            {
+                                continue;
+                            }
+
                             log_item!(
                                 claim.assertion_uri(&hash_binding_assertion.label()),
                                 format!("asset hash error, name: {name}, error: {e}"),
@@ -1534,6 +1584,18 @@ impl Claim {
                                 Some(validation_status::ASSERTION_BOXHASH_UNKNOWN_BOX),
                                 validation_status::ASSERTION_BOXHASH_MISMATCH,
                             );
+
+                            if err_str == validation_status::ASSERTION_BOXHASH_MISMATCH
+                                && Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )?
+                            {
+                                continue;
+                            }
 
                             log_item!(
                                 claim.assertion_uri(&hash_binding_assertion.label()),
