@@ -21,6 +21,7 @@ asn1-rs = "0.7.2"
 bcder = "0.7.6"
 bytes = "1.11.1"
 c2pa_raw_crypto = { version = "0.3.0", default-features = false }
+c2pa_cbor = "0.78.0"
 cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
 contentauth-sans-io-core = "0.2.0"
 coset = "0.4.2"
