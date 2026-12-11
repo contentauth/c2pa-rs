@@ -262,13 +262,12 @@ impl MultiAssetHash {
                     exclusions,
                     manifest_range.as_ref(),
                     svi.is_embedded,
-                )
-                    || exclusions.iter().any(|range| {
-                        range
-                            .start()
-                            .checked_add(range.length())
-                            .is_none_or(|end| end > part.location.length)
-                    })
+                ) || exclusions.iter().any(|range| {
+                    range
+                        .start()
+                        .checked_add(range.length())
+                        .is_none_or(|end| end > part.location.length)
+                })
             }) {
                 return Err(mismatch());
             }

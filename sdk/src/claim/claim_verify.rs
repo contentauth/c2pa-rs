@@ -105,13 +105,10 @@ pub(crate) const ALLOWED_UPDATE_MANIFEST_ACTIONS: [&str; 4] = [
 /// covers exactly it. A mismatch means the exclusion covers non-manifest bytes -- a
 /// detached manifest applied to an unrelated asset, or content injected into the
 /// space freed by shrinking the manifest.
-///
-/// This fails closed: an exclusion that cannot be checked against a manifest found
-/// in the asset (none there, or the lookup failed) does not match.
 pub(super) fn data_hash_exclusions_match_manifest(
     exclusions: &[HashRange],
     manifest_store_range: Option<&HashRange>,
-    _is_embedded: bool,
+    is_embedded: bool,
 ) -> bool {
     // Remote/sidecar manifests carry a placeholder exclusion that excludes no
     // bytes; the whole asset is hashed, so there is nothing to police.
@@ -119,10 +116,13 @@ pub(super) fn data_hash_exclusions_match_manifest(
         return true;
     }
 
-    // An exclusion must cover exactly the manifest found in this asset. With none
-    // found, nothing may be excluded: a detached manifest on an unrelated asset
-    // (#2643), or one whose location could not be determined.
-    manifest_store_range.is_some_and(|range| exclusions.contains(range))
+    match manifest_store_range {
+        // Manifest present in this asset: an exclusion must cover exactly it.
+        Some(range) => exclusions.contains(range),
+        // Manifest not in this asset: allow only if it was read from here
+        // (embedded); a detached manifest on an unrelated asset is rejected (#2643).
+        None => is_embedded,
+    }
 }
 
 impl Claim {
