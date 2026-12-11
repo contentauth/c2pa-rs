@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 As of December 2025 and until the 1.0.0 version is released, the CAI team will only make minor version changes (incrementing the `x` in `0.x.0`) if breaking changes are made. Features will now result in a patch version change (incrementing the `y` in `0.x.y`). This brings us into closer compliance with typical SemVer practice (and follows the default behavior of [`release-plz`](https://release-plz.dev/docs/config#the-features_always_increment_minor-field).
 
+## [0.92.8](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.7...c2pa-v0.92.8)
+_11 December 2026_
+
+### Fixed
+
+* Backport multipart hash fallback to stable (backport #3183) ([#3194](https://github.com/contentauth/c2pa-rs/pull/3194))
+
 ## [0.92.7](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.6...c2pa-v0.92.7)
 _10 December 2026_
 
