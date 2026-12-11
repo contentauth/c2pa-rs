@@ -68,9 +68,9 @@ pub enum DiscoveryError {
 impl ParsedCertificate<'_> {
     /// Return OCSP URI facts in certificate order, preserving duplicates.
     ///
-    /// Missing AIA or AIA without OCSP URIs returns an empty vector. URI syntax,
-    /// schemes, responder selection, and transport remain host decisions. Discovery
-    /// establishes no certificate authenticity, responder authority, or trust.
+    /// Missing or empty AIA, or AIA without OCSP URIs, returns an empty vector.
+    /// URI syntax, schemes, responder selection, and transport remain host decisions.
+    /// Discovery establishes no certificate authenticity, responder authority, or trust.
     pub fn ocsp_responder_uris(&self) -> Result<Vec<String>, DiscoveryError> {
         let extensions = self
             .parsed()
@@ -555,15 +555,9 @@ impl<'response_der> SignatureVerifiedOcspResponse<'response_der> {
         &'response self,
         signing_chain: &'response [Vec<u8>],
     ) -> impl Iterator<Item = CertificateBoundResponse<'response>> {
-        self.parsed
-            .basic
-            .tbs_response_data
-            .responses
-            .iter()
-            .filter(move |response| response.cert_id.matches_signer(signing_chain))
-            .map(|response| CertificateBoundResponse {
-                claim: SingleResponse { response },
-            })
+        self.responses_with_inputs(move || {
+            CertificateIdInputs::from_der(signing_chain.first()?, signing_chain.get(1)?).ok()
+        })
     }
 
     /// Authenticated claims bound to the leaf and issuer of a parsed chain.
@@ -576,23 +570,36 @@ impl<'response_der> SignatureVerifiedOcspResponse<'response_der> {
         signing_chain: &'response ParsedChain<'chain_der>,
     ) -> impl Iterator<Item = CertificateBoundResponse<'response>>
            + use<'response, 'chain_der, 'response_der> {
+        self.responses_with_inputs(move || {
+            let issuer = signing_chain.parsed_certificate(1).ok()?;
+            let leaf = signing_chain.leaf();
+
+            if leaf.parsed().as_ref().len() != leaf.certificate_der().len()
+                || issuer.parsed().as_ref().len() != issuer.certificate_der().len()
+            {
+                return None;
+            }
+
+            CertificateIdInputs::from_certificates(leaf.parsed(), issuer.parsed()).ok()
+        })
+    }
+
+    fn responses_with_inputs<'response>(
+        &'response self,
+        mut prepare: impl FnMut() -> Option<CertificateIdInputs> + 'response,
+    ) -> impl Iterator<Item = CertificateBoundResponse<'response>> + 'response {
+        let mut inputs = None;
+
         self.parsed
             .basic
             .tbs_response_data
             .responses
             .iter()
             .filter(move |response| {
-                let Ok(issuer) = signing_chain.parsed_certificate(1) else {
-                    return false;
-                };
-
-                let leaf = signing_chain.leaf();
-
-                leaf.parsed().as_ref().len() == leaf.certificate_der().len()
-                    && issuer.parsed().as_ref().len() == issuer.certificate_der().len()
-                    && response
-                        .cert_id
-                        .matches_certificates(leaf.parsed(), issuer.parsed())
+                inputs
+                    .get_or_insert_with(&mut prepare)
+                    .as_ref()
+                    .is_some_and(|inputs| response.cert_id.matches_inputs(inputs))
             })
             .map(|response| CertificateBoundResponse {
                 claim: SingleResponse { response },
@@ -714,38 +721,7 @@ fn responder_id_matches(id: &ResponderId, cert: &X509Certificate<'_>) -> bool {
 }
 
 impl CertId {
-    fn matches_signer(&self, signing_cert_chain: &[Vec<u8>]) -> bool {
-        // Both the end-entity certificate and its issuer are required to
-        // reconstruct the certId: the serial number comes from the end-entity
-        // certificate, and the issuer hashes come from the issuer certificate.
-        let (Some(subject_der), Some(issuer_der)) =
-            (signing_cert_chain.first(), signing_cert_chain.get(1))
-        else {
-            return false;
-        };
-
-        let Ok((subject_remaining, subject)) = X509Certificate::from_der(subject_der) else {
-            return false;
-        };
-
-        let Ok((issuer_remaining, issuer)) = X509Certificate::from_der(issuer_der) else {
-            return false;
-        };
-
-        subject_remaining.is_empty()
-            && issuer_remaining.is_empty()
-            && self.matches_certificates(&subject, &issuer)
-    }
-
-    fn matches_certificates(
-        &self,
-        subject: &X509Certificate<'_>,
-        issuer: &X509Certificate<'_>,
-    ) -> bool {
-        let Ok(inputs) = CertificateIdInputs::from_certificates(subject, issuer) else {
-            return false;
-        };
-
+    fn matches_inputs(&self, inputs: &CertificateIdInputs) -> bool {
         // serialNumber identifies the end-entity certificate.
         if x509_parser::num_bigint::BigInt::from_signed_bytes_be(self.serial_number.as_bytes())
             != x509_parser::num_bigint::BigInt::from_signed_bytes_be(&inputs.serial)
@@ -945,8 +921,11 @@ mod tests {
 
         let (_, decoded_subject) = X509Certificate::from_der(&subject_der)?;
 
-        assert!(id.matches_certificates(&decoded_subject, &decoded_issuer));
-        assert!(id.matches_signer(&[subject_der.clone(), issuer_der.clone()]));
+        assert!(id.matches_inputs(&CertificateIdInputs::from_certificates(
+            &decoded_subject,
+            &decoded_issuer,
+        )?));
+        assert!(id.matches_inputs(&CertificateIdInputs::from_der(&subject_der, &issuer_der)?));
 
         assert_eq!(
             id.hash_algorithm
@@ -1096,6 +1075,65 @@ mod tests {
     }
 
     #[test]
+    fn response_iterators_prepare_binding_inputs_lazily_once() -> TestResult {
+        let chain = chain()?;
+        let context = ParsedChain::from_der(&chain[0], &chain[1..])?;
+        let mut verified = ParsedOcspResponse::from_der(GOOD)?.verify_signature(&context)?;
+        let original = verified.parsed.basic.tbs_response_data.responses[0].clone();
+        let inputs = CertificateIdInputs::from_der(&chain[0], &chain[1])?;
+        let mut sha256 = original.clone();
+        sha256.cert_id.hash_algorithm.oid = ObjectIdentifier::new(SHA256_OID)?;
+        sha256.cert_id.issuer_name_hash =
+            OctetString::new(sha2::Sha256::digest(&inputs.issuer_name).to_vec())?;
+        sha256.cert_id.issuer_key_hash =
+            OctetString::new(sha2::Sha256::digest(&inputs.issuer_key).to_vec())?;
+
+        let mut unsupported = original.clone();
+        unsupported.cert_id.hash_algorithm.oid = ObjectIdentifier::new("1.2.3.4")?;
+        let mut wrong_serial = original.clone();
+        wrong_serial.cert_id.serial_number = Int::new(&[0])?;
+        verified.parsed.basic.tbs_response_data.responses = vec![
+            unsupported,
+            original.clone(),
+            wrong_serial,
+            sha256,
+            original,
+        ];
+
+        assert_eq!(verified.responses_for_certificate(&chain).count(), 3);
+        assert_eq!(verified.responses_for_chain(&context).count(), 3);
+
+        for valid_inputs in [true, false] {
+            let preparations = std::cell::Cell::new(0);
+
+            let responses = verified.responses_with_inputs(|| {
+                preparations.set(preparations.get() + 1);
+
+                valid_inputs
+                    .then(|| CertificateIdInputs::from_der(&chain[0], &chain[1]).ok())
+                    .flatten()
+            });
+
+            assert_eq!(preparations.get(), 0);
+            assert_eq!(responses.count(), if valid_inputs { 3 } else { 0 });
+            assert_eq!(preparations.get(), 1);
+        }
+
+        verified.parsed.basic.tbs_response_data.responses.clear();
+        let preparations = std::cell::Cell::new(0);
+
+        let mut responses = verified.responses_with_inputs(|| {
+            preparations.set(preparations.get() + 1);
+            None
+        });
+
+        assert!(responses.next().is_none());
+        assert_eq!(preparations.get(), 0);
+
+        Ok(())
+    }
+
+    #[test]
     #[cfg(feature = "sdk-compat")]
     fn raw_chain_compatibility_does_not_eagerly_parse_unused_certificates() -> TestResult {
         let chain = chain()?;
@@ -1138,7 +1176,11 @@ mod tests {
         let parsed = ParsedOcspResponse::from_der(GOOD)?;
         let original = parsed.basic.tbs_response_data.responses[0].cert_id.clone();
 
-        assert!(original.matches_signer(&chain));
+        let inputs = CertificateIdInputs::from_der(&chain[0], &chain[1])?;
+
+        assert!(original.matches_inputs(&inputs));
+
+        let verified = ParsedOcspResponse::from_der(GOOD)?.verify_signature_legacy(&chain)?;
 
         for invalid_chain in [
             vec![],
@@ -1146,7 +1188,10 @@ mod tests {
             vec![vec![0], chain[1].clone()],
             vec![chain[0].clone(), vec![0]],
         ] {
-            assert!(!original.matches_signer(&invalid_chain));
+            assert_eq!(
+                verified.responses_for_certificate(&invalid_chain).count(),
+                0
+            );
         }
 
         let mut wrong_serial = original.clone();
@@ -1162,7 +1207,7 @@ mod tests {
         unsupported.hash_algorithm.oid = ObjectIdentifier::new("1.2.3.4")?;
 
         for invalid in [wrong_serial, wrong_name, wrong_key, unsupported] {
-            assert!(!invalid.matches_signer(&chain));
+            assert!(!invalid.matches_inputs(&inputs));
         }
 
         let (_, issuer) = X509Certificate::from_der(&chain[1])?;
@@ -1177,7 +1222,7 @@ mod tests {
             sha2::Sha256::digest(&issuer.public_key().subject_public_key.data).to_vec(),
         )?;
 
-        assert!(sha256.matches_signer(&chain));
+        assert!(sha256.matches_inputs(&inputs));
 
         Ok(())
     }

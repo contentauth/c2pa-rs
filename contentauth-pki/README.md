@@ -154,12 +154,14 @@ codes.
 
 `x509::ParsedCertificate::ocsp_responder_uris` returns
 ordered OCSP URI facts, including duplicates and syntactically invalid URLs.
-Missing AIA or no OCSP URI produces an empty vector; duplicate certificate
-extensions and malformed AIA produce typed `DiscoveryError` failures.
+Missing or empty AIA, or no OCSP URI, produces an empty vector; duplicate
+certificate extensions and malformed AIA produce typed `DiscoveryError` failures.
 `ocsp::request_der` encodes one unsigned, nonce-free SHA-1 CertID request with
 explicit NULL algorithm parameters. It shares the response-binding core's
 certificate decoding, issuer-name re-encoding, key-bit hashing, and signed serial
 semantics; parsed-chain binding reuses those inputs without DER reparsing.
+Both response-binding iterators prepare certificate inputs lazily once per
+iterator, rather than rebuilding them for each response's CertID.
 Request construction does not enforce issuer linkage or certificate policy. Request
 inputs must contain a complete certificate without trailing bytes, matching
 the pinned main migration; discovery retains the opaque certificate parser's
