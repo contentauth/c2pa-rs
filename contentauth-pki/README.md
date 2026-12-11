@@ -465,6 +465,14 @@ primitives; no browser executor or clock is introduced.
 
 ## COSE verification boundary
 
+SDK validation preserves existing acceptance and reporting, but direct users of
+the SDK's codec-exposing APIs have an explicit deprecation transition described
+below. This unpublished crate's provisional API covers certificate-backed Sign1
+verification, not general-purpose COSE signing or key management. No public SDK
+parsed-signature wrapper is introduced. Future codec changes should remain
+internal to the opaque independent API rather than expose replacement codec
+types to callers.
+
 `cose::ParsedSign1::from_tagged_slice` decodes tagged Sign1 without authenticating
 its payload or headers. The opaque parser retains the original protected-header
 bytes, including accepted noncanonical encodings. Algorithm decoding accepts the
@@ -519,6 +527,11 @@ The legacy shims live together in the SDK's private `crypto/cose/deprecated.rs`
 module and retain their existing public re-exports. They therefore remain
 temporarily visible, not immediately source-breaking. SDK-internal consumers use
 private helpers with unchanged typed errors and owned chain bytes.
+The SDK verifier reuses its decoded Sign1 for encoding and signature checks
+through the existing provisional compatibility bridge instead of decoding the
+same bytes into a second representation. The independent opaque API remains
+available without exposing codec types; migrating SDK-internal representation
+does not require another public SDK wrapper.
 `Verifier` and other codec-independent trust/status orchestration are not
 deprecated. Previous error/status mappings and check ordering remain in the SDK
 adapter.
@@ -528,6 +541,9 @@ The ICA `From<coset::CoseError>` conversion for
 0.93.0 for removal in 0.94.0 (mid-March 2027). Rust does not support compiler
 deprecation of trait implementations. Construct the existing string-carrying
 `SignatureError(IcaValidationError::CoseDecodeError(message))` explicitly instead.
+This conversion is unlikely to be useful outside the SDK. Its migration notice
+also appears on the public `IcaValidationError` type and in the changelog because
+the implementation-level comment alone is easy to miss.
 
 We intend to replace the internal `coset` codec with the optional COSE module in
 `c2pa_cbor`. Its current strict parsing applies header-policy rejections before

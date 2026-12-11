@@ -23,6 +23,22 @@ use crate::identity::{
 ///
 /// Intended to be used as a subtype for [`ValidationError`].
 ///
+/// # Migrating the legacy COSE error conversion
+///
+/// The `From<coset::CoseError>` conversion into `ValidationError<IcaValidationError>`
+/// is deprecated since SDK 0.93.0 and will be removed in 0.94.0 (scheduled for
+/// mid-March 2027). Rust cannot emit a deprecation warning for this trait
+/// implementation. The conversion is unlikely to be useful outside the SDK;
+/// callers that use it should explicitly construct the existing error instead:
+///
+/// ```
+/// use c2pa::identity::{claim_aggregation::IcaValidationError, ValidationError};
+///
+/// let error = ValidationError::SignatureError(IcaValidationError::CoseDecodeError(
+///     "invalid COSE credential".to_owned(),
+/// ));
+/// ```
+///
 /// [`ValidationError`]: crate::identity::ValidationError
 #[derive(Clone, Debug, Eq, thiserror::Error, PartialEq)]
 pub enum IcaValidationError {
@@ -99,6 +115,8 @@ pub enum IcaValidationError {
 /// warning. New code should construct
 /// `ValidationError::SignatureError(IcaValidationError::CoseDecodeError(message))`
 /// without exposing the codec's error type.
+/// This conversion is unlikely to be useful outside the SDK; see
+/// [`IcaValidationError`] for migration guidance.
 impl From<coset::CoseError> for ValidationError<IcaValidationError> {
     fn from(err: coset::CoseError) -> Self {
         // We capture the string error because `coset::CoseError` doesn't implement Eq

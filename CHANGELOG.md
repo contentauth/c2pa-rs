@@ -19,6 +19,18 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ### Deprecated
 
+* SDK APIs exposing `coset` types, including the legacy COSE parsing, metadata,
+  timestamp, and OCSP helpers and `X509SignatureInfo::cose_sign1`, are deprecated
+  in 0.93.0 for removal in 0.94.0 (scheduled for mid-March 2027). Existing
+  signatures remain available during this transition. See the
+  [COSE migration guidance](contentauth-pki/README.md#cose-verification-boundary).
+* The `From<coset::CoseError>` conversion into
+  `ValidationError<IcaValidationError>` follows the same 0.93.0/0.94.0 schedule,
+  but Rust cannot emit a deprecation warning for a trait implementation. This
+  conversion is unlikely to be useful outside the SDK. Replace
+  `ValidationError::<IcaValidationError>::from(error)` with
+  `ValidationError::SignatureError(IcaValidationError::CoseDecodeError(error.to_string()))`.
+  The public `IcaValidationError` documentation includes a construction example.
 * The hidden SDK `check_certificate_profile`,
   `check_end_entity_certificate_profile`, and `tsa_signer_cert_der_from_token`
   compatibility APIs are deprecated in 0.93.0 and will be removed in 0.94.0,

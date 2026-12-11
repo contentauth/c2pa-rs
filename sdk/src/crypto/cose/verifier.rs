@@ -16,7 +16,7 @@ use std::{borrow::Cow, io::Write};
 use async_generic::async_generic;
 use c2pa_raw_crypto::RawSignatureValidationError;
 use contentauth_pki::{
-    cose::{CertificateHeaderPolicy, ParsedSign1, VerificationError},
+    cose::{CertificateHeaderPolicy, VerificationError},
     sdk_compat::cose as pki_cose,
 };
 use coset::CoseSign1;
@@ -150,9 +150,13 @@ impl Verifier<'_> {
             return Err(CoseError::UnsupportedSigningAlgorithm);
         };
 
-        let parsed = ParsedSign1::from_tagged_slice(cose_sign1)?;
+        #[expect(
+            deprecated,
+            reason = "Reuse the SDK's decoded headers until the legacy codec bridge is removed."
+        )]
+        let encoding = pki_cose::check_signature_encoding(&sign1, alg);
 
-        if pki_cose::check_parsed_signature_encoding(&parsed, alg).is_err() {
+        if encoding.is_err() {
             // Should have been in P1363 format, not DER.
             log_item!(
                 "Cose_Sign1",
@@ -211,8 +215,12 @@ impl Verifier<'_> {
         }
 
         let certs = certificate_chain_from_sign1_for_sdk(&sign1)?;
-        let verified = pki_cose::verify_parsed_signature(
-            &parsed,
+        #[expect(
+            deprecated,
+            reason = "Reuse the SDK's decoded headers until the legacy codec bridge is removed."
+        )]
+        let verified = pki_cose::verify_signature(
+            &sign1,
             data,
             additional_data,
             CertificateHeaderPolicy::C2pa,
