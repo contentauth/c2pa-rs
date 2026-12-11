@@ -264,13 +264,6 @@ impl Store {
         }
     }
 
-    // remove a claim from the store
-    #[allow(dead_code)]
-    pub(crate) fn remove_claim(&mut self, label: &str) -> Option<Claim> {
-        self.claims.retain(|l| l != label);
-        self.claims_map.remove(label)
-    }
-
     /// Add a new Claim to this Store. The function
     /// will return the label of the claim.
     pub fn commit_claim(&mut self, mut claim: Claim) -> Result<String> {
