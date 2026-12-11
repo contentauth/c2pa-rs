@@ -13,7 +13,7 @@
 
 use asn1_rs::FromDer;
 use async_generic::async_generic;
-use coset::{cbor::value::Value, CoseSign1, Label};
+use coset::CoseSign1;
 use x509_parser::prelude::X509Certificate;
 
 use crate::{
@@ -866,33 +866,7 @@ fn validate_fetched_ocsp(
 
 /// Returns the DER-encoded OCSP response from the "rVals" unprotected header in a COSE_Sign1 message.
 pub(crate) fn get_ocsp_der(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
-    let der = sign1
-        .unprotected
-        .rest
-        .iter()
-        .find_map(|x: &(Label, Value)| {
-            if x.0 == Label::Text("rVals".to_string()) {
-                Some(x.1.clone())
-            } else {
-                None
-            }
-        })?;
-
-    let Value::Map(rvals_map) = der else {
-        return None;
-    };
-
-    // Find OCSP value if available.
-    rvals_map.iter().find_map(|x: &(Value, Value)| {
-        if x.0 == Value::Text("ocspVals".to_string()) {
-            x.1.as_array()
-                .and_then(|ocsp_rsp_val| ocsp_rsp_val.first())
-                .and_then(Value::as_bytes)
-                .cloned()
-        } else {
-            None
-        }
-    })
+    contentauth_pki::sdk_compat::cose::ocsp_response(sign1).map(<[u8]>::to_vec)
 }
 
 #[cfg(test)]
