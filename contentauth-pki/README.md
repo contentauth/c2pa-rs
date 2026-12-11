@@ -34,6 +34,12 @@ stapled bytes. The SDK retains first-header/version selection, single-token
 acceptance, `sigTst` response versus `sigTst2` token selection, OCSP fetch
 precedence, and diagnostics. Narrow `sdk-compat` bridges operate directly on
 mutable legacy decoded headers without reparsing an envelope.
+Plain timestamp and OCSP CBOR encoding uses `c2pa_cbor`, with differential
+tests against the legacy encoder across byte-string length boundaries.
+Timestamp decoding retains the legacy codec: `c2pa_cbor` currently differs
+on sequence-shaped structs, text token values, trailing-byte acceptance, and
+diagnostic strings.
+Tests pin those differences rather than silently changing SDK acceptance.
 These operations are pure deterministic encoding/conversion, not a new
 host-driven async workflow: there is no private callback state machine or
 executor. Existing timestamp acquisition continues to use

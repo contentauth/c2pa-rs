@@ -133,7 +133,7 @@ pub mod cose {
     /// This does not impose the SDK validation path's single-token restriction.
     pub fn timestamp_token(value: &coset::cbor::value::Value) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
-        coset::cbor::into_writer(value, &mut bytes).ok()?;
+        c2pa_cbor::to_writer(&mut bytes, value).ok()?;
         let container = crate::cose::headers::TimestampContainer::from_cbor(&bytes).ok()?;
         let token = container.tokens().next()?.to_vec();
         Some(token)
