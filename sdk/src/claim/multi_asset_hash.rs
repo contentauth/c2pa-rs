@@ -258,7 +258,11 @@ impl MultiAssetHash {
             });
 
             if hash.exclusions.as_ref().is_some_and(|exclusions| {
-                !data_hash_exclusions_match_manifest(exclusions, manifest_range.as_ref())
+                !data_hash_exclusions_match_manifest(
+                    exclusions,
+                    manifest_range.as_ref(),
+                    svi.is_embedded,
+                )
                     || exclusions.iter().any(|range| {
                         range
                             .start()

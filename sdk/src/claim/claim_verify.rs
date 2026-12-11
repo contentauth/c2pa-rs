@@ -111,7 +111,7 @@ pub(crate) const ALLOWED_UPDATE_MANIFEST_ACTIONS: [&str; 4] = [
 pub(super) fn data_hash_exclusions_match_manifest(
     exclusions: &[HashRange],
     manifest_store_range: Option<&HashRange>,
-    is_embedded: bool,
+    _is_embedded: bool,
 ) -> bool {
     // Remote/sidecar manifests carry a placeholder exclusion that excludes no
     // bytes; the whole asset is hashed, so there is nothing to police.
@@ -119,13 +119,10 @@ pub(super) fn data_hash_exclusions_match_manifest(
         return true;
     }
 
-    match manifest_store_range {
-        // Manifest present in this asset: an exclusion must cover exactly it.
-        Some(range) => exclusions.contains(range),
-        // Manifest not in this asset: allow only if it was read from here
-        // (embedded); a detached manifest on an unrelated asset is rejected (#2643).
-        None => is_embedded,
-    }
+    // An exclusion must cover exactly the manifest found in this asset. With none
+    // found, nothing may be excluded: a detached manifest on an unrelated asset
+    // (#2643), or one whose location could not be determined.
+    manifest_store_range.is_some_and(|range| exclusions.contains(range))
 }
 
 impl Claim {
@@ -1224,14 +1221,8 @@ impl Claim {
                                 svi.manifest_store_range.as_ref(),
                                 svi.is_embedded,
                             ) {
-                                let description = match &svi.manifest_location_error {
-                                    Some(error) => format!(
-                                        "data hash exclusion cannot be checked: the manifest location in the asset could not be determined ({error})"
-                                    ),
-                                    None => "data hash exclusion does not match the manifest location in the asset".to_string(),
-                                };
                                 exclusion_mismatch = Some((
-                                    description,
+                                    "data hash exclusion does not match the manifest location in the asset".to_string(),
                                     Error::HashMismatch(
                                         "data hash exclusion does not match manifest location"
                                             .to_string(),
