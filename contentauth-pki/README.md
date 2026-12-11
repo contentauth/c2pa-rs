@@ -3,8 +3,9 @@
 `contentauth-pki` is an **unpublished, provisional**
 workspace crate. The acquisition foundation implements host-driven RFC 3161
 timestamp acquisition. Subsequent layers add deterministic timestamp
-cryptographic verification, X.509 certificate/profile/chain mechanics, and
-deterministic OCSP parsing and signature/CertID verification. Application roles,
+cryptographic verification, X.509 certificate/profile/chain mechanics,
+deterministic OCSP parsing and signature/CertID verification, and certificate-backed
+COSE Sign1 verification. Application roles,
 profile policy selection, trust, OCSP acquisition and acceptance, and COSE
 orchestration remain in the C2PA SDK.
 
@@ -453,14 +454,117 @@ cryptography alone never enables trusted CAWG signing-time association.
 `signer_certificate_from_token` is explicitly **unverified** certificate lookup.
 `token_from_response` only extracts/re-encodes a bare token for `sigTst2`; legacy
 `sigTst` keeps the original response bytes. Both packaging and validation reuse
-the relocated private codecs. RFC 3161 uses CMS, so verification adds no COSE
-dependency or public X.509 codec API.
+the relocated private codecs. RFC 3161 uses CMS; its verifier does not call COSE
+verification or expose a public X.509 codec API.
 
 The independent crate defaults to `rust_native_crypto`. Hosts may instead use
 `default-features = false` with `openssl`; the SDK forwards its selected backend
 without enabling the independent crate's defaults. Both sync/async SDK adapters
 use the same deterministic verifier. Browser verification uses Rust-native
 primitives; no browser executor or clock is introduced.
+
+## COSE verification boundary
+
+SDK validation preserves existing acceptance and reporting, but direct users of
+the SDK's codec-exposing APIs have an explicit deprecation transition described
+below. This unpublished crate's provisional API covers certificate-backed Sign1
+verification, not general-purpose COSE signing or key management. No public SDK
+parsed-signature wrapper is introduced. Future codec changes should remain
+internal to the opaque independent API rather than expose replacement codec
+types to callers.
+
+`cose::ParsedSign1::from_tagged_slice` decodes tagged Sign1 without authenticating
+its payload or headers. The opaque parser retains the original protected-header
+bytes, including accepted noncanonical encodings. Algorithm decoding accepts the
+same ES256/384/512, PS256/384/512, and Ed25519 labels as the SDK, including its
+legacy private-label representation; unprotected algorithms are not selected.
+
+The host must explicitly select `CertificateHeaderPolicy::C2pa`. This preserves
+integer label 33 over text `x5chain` in either header; duplicate same labels across
+protected/unprotected headers are rejected before value decoding, even when
+malformed. A single certificate byte string (including a legacy empty byte string)
+or nonempty array of byte strings is decoded without skipping malformed members.
+Certificate decoding and signature verification are subsequent, separate checks.
+No new header/profile acceptance rules are introduced.
+
+`verify_signature` selects `Payload::Embedded` or `Payload::Detached(bytes)` and
+external AAD, constructs the exact Sign1 signature input, checks the leaf key's
+algorithm/EC curve, and invokes the existing raw verifier. Detached bytes override
+any encoded payload, preserving SDK behavior. ECDSA remains P1363, not DER;
+algorithm, certificate, encoding, and raw-verifier failures remain distinct.
+`SignatureVerifiedPayload` exposes the exact verified payload, algorithm, and
+parsed certificate whose key verified it. This is **not** certificate issuance,
+chain/profile validity, trust, revocation, or application acceptance.
+
+The independent verifier uses strict certificate DER parsing. The provisional
+SDK bridge explicitly preserves legacy certificate parsing, including tolerated
+trailing certificate bytes; it does not switch SDK acceptance to the strict
+host API. Certificate-key checks run on the parsed certificate, and raw
+validators retain their existing locking boundaries. No native OpenSSL object
+or guard is retained by COSE verification.
+
+Unprotected headers are not authenticated, even after payload verification.
+Timestamps and OCSP claims still require their own checks. The SDK retains role/
+EKU selection, trust/profile/time policy, CAWG acceptance, timestamp and OCSP
+orchestration, settings/context, I/O, and C2PA/CAWG status reporting.
+The SDK does not add a public parsed-signature wrapper or raw-signature accessor.
+Independent COSE consumers use this crate's `ParsedSign1`; SDK consumers use
+high-level validation and its certificate, timestamp, and revocation reporting.
+
+Existing public APIs that expose `coset` retain their signatures for compatibility:
+`parse_cose_sign1`, `signing_alg_from_sign1`, `cert_chain_from_sign1`,
+`signing_time_from_sign1` and its async counterpart, `get_ocsp_der`,
+`check_ocsp_status` and its async counterpart, and
+`X509SignatureInfo::cose_sign1`. All are deprecated since 0.93.0 and will be
+removed in 0.94.0 (scheduled for mid-March 2027). Parse original tagged bytes with
+`ParsedSign1::from_tagged_slice` for independent mechanics, then use
+`signing_algorithm` or `certificate_chain` with `CertificateHeaderPolicy::C2pa`;
+decoded values remain unverified. Hosts manage payload binding and reporting.
+Use high-level SDK validation for timestamp and OCSP policy, and
+`X509SignatureInfo::cert_info` for certificate and signature reporting.
+Raw signature and OCSP-header access have no replacement SDK API.
+The legacy shims live together in the SDK's private `crypto/cose/deprecated.rs`
+module and retain their existing public re-exports. They therefore remain
+temporarily visible, not immediately source-breaking. SDK-internal consumers use
+private helpers with unchanged typed errors and owned chain bytes.
+The SDK verifier reuses its decoded Sign1 for encoding and signature checks
+through the existing provisional compatibility bridge instead of decoding the
+same bytes into a second representation. The independent opaque API remains
+available without exposing codec types; migrating SDK-internal representation
+does not require another public SDK wrapper.
+`Verifier` and other codec-independent trust/status orchestration are not
+deprecated. Previous error/status mappings and check ordering remain in the SDK
+adapter.
+
+The ICA `From<coset::CoseError>` conversion for
+`ValidationError<IcaValidationError>` is also documented as deprecated since
+0.93.0 for removal in 0.94.0 (mid-March 2027). Rust does not support compiler
+deprecation of trait implementations. Construct the existing string-carrying
+`SignatureError(IcaValidationError::CoseDecodeError(message))` explicitly instead.
+This conversion is unlikely to be useful outside the SDK. Its migration notice
+also appears on the public `IcaValidationError` type and in the changelog because
+the implementation-level comment alone is easy to miss.
+
+We intend to replace the internal `coset` codec with the optional COSE module in
+`c2pa_cbor`. Its current strict parsing applies header-policy rejections before
+the SDK's diagnostic stages, and its string-based COSE errors cannot preserve
+typed SDK mappings without duplicating logic. Upstream requests
+[contentauth/c2pa-cbor#44](https://github.com/contentauth/c2pa-cbor/issues/44) and
+[contentauth/c2pa-cbor#45](https://github.com/contentauth/c2pa-cbor/issues/45)
+track structural/host-policy separation and typed diagnostics. Migration also
+requires both-backend acceptance, signing-input, timestamp, and error-ordering
+regressions; this layer does not switch dependencies.
+
+COSE verification errors are non-exhaustive: downstream matches must retain an
+unknown-error arm. The SDK preserves every known category and reports future
+unmapped categories as internal errors rather than accepting verification.
+The SDK's existing `CoseError` is also non-exhaustive; downstream exhaustive
+matches require an additional arm.
+
+See the `cose` module's host-independent example. The embedded unit tests reuse
+existing signing fixtures for every supported algorithm and independently encode
+a noncanonical protected-header signature input; SDK claim, CAWG, profile, and
+reporting regressions continue to run on both backends.
 
 ## Private codecs and compatibility
 
@@ -490,7 +594,15 @@ consumers and acquisition adapters. It retains the foundation's opaque-certifica
 CMS models for SDK acceptance-regression fixtures, not as a supported codec API.
 Response wrappers and legacy token/response codecs are no longer exported.
 `verified_timestamp_info` adapts a `VerifiedTimestamp` to the existing SDK
-`TstInfo` contract; it does not validate trust. Legacy CMS decoding is
+`TstInfo` contract; it does not validate trust.
+Its `cose` module offers `check_parsed_signature_encoding` and
+`verify_parsed_signature` over the opaque `ParsedSign1`; the latter narrowly
+preserves the SDK's legacy certificate-parsing behavior. The five original
+codec-taking/returning bridge functions retain their signatures but are deprecated
+on the same SDK 0.93.0/0.94.0 schedule. The independent COSE API and all new bridge
+functions keep the mutable parser representation private. SDK-internal
+unprotected metadata remains unverified.
+The bridge is provisional, not a supported codec API. Legacy CMS decoding is
 compiled only for codec tests. Original MPL-2.0 source notices are retained
 in the codec files; surrounding code uses the repository's MIT/Apache licensing.
 Unsupported legacy attribute-certificate and revocation choices remain explicit
@@ -502,11 +614,13 @@ crate. SDK packaging/publication is intentionally unsupported on this branch.
 No release automation, crate publication, or repository move is authorized.
 The crate's name, API, and compatibility feature are experimental.
 
-**Source-breaking SDK change:** `TimeStampError` is now `#[non_exhaustive]`,
-as is the new crate's `AcquisitionError`. Downstream exhaustive matches on
-`TimeStampError` must add a wildcard arm. Existing variants and their typed
-mappings remain unchanged; an unknown future acquisition failure is surfaced
-as an SDK internal error with its diagnostic, not treated as success.
+**Source-breaking SDK changes:** `TimeStampError` and `CoseError` are now
+`#[non_exhaustive]`, as are the new crate's public error enums. Downstream
+exhaustive matches must add a wildcard arm. Existing variants and their typed
+mappings remain unchanged; unknown future failures are surfaced as SDK errors
+with their diagnostics, not treated as success. Constructible public error
+structs (`timestamp::verification::VerificationError`, `x509::profile::ProfileError`,
+and `ocsp::InvalidStatusTime`) retain their existing fields and construction syntax.
 
 ## Subsequent bounded layers
 
@@ -514,8 +628,9 @@ as an SDK internal error with its diagnostic, not treated as success.
    Preserve issuer-signed responses, authoritative
    status reporting, and bounded reads. #3026 verification-resource budgets remain
    unresolved; this layer neither invents budgets nor claims they are solved.
-2. Move COSE verification/signing orchestration atop those primitives while the
-   SDK retains C2PA/CAWG mapping, settings, resolver wiring, and SDK policy.
+2. Consider bounded COSE signing/assembly extraction separately. Verification
+   orchestration, C2PA/CAWG mapping, settings, resolver wiring, application roles,
+   and SDK acceptance policy remain host-side; no generic signing API is added.
 
 Each layer depends on the shared codec/fact boundary below it and should carry
 its own focused host-independent and SDK parity regressions. C API suspension/

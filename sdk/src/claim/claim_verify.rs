@@ -30,7 +30,9 @@ use crate::{
         check_ocsp_status, check_ocsp_status_async, get_signing_cert_serial_num, verify_cose,
         verify_cose_async,
     },
-    crypto::cose::{parse_cose_sign1, CertificateInfo, CertificateTrustPolicy},
+    crypto::cose::{
+        parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateInfo, CertificateTrustPolicy,
+    },
     error::{Error, Result},
     jumbf,
     jumbf::labels::{

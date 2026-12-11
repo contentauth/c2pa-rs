@@ -125,44 +125,6 @@ fn check_claim_signing_eku<'a>(
     result
 }
 
-/// Check the end-entity profile with SDK-selected policy, time, and reporting.
-///
-/// Use [`ProfilePolicy::check_certificate`] with an explicit
-/// [`ProfilePolicy`] whose `end_entity` field is `true`. Select role/EKU policy
-/// and validation time in the host, parse with [`ParsedCertificate::from_der`],
-/// and map parsing/profile failures to host reporting.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use `contentauth_pki::x509::profile::ProfilePolicy::check_certificate()` instead (end_entity = true), with host-selected validation time/reporting. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
-)]
-pub fn check_end_entity_certificate_profile(
-    certificate_der: &[u8],
-    ctp: &CertificateTrustPolicy,
-    validation_log: &mut StatusTracker,
-    timestamp: Option<&TstInfo>,
-) -> Result<(), CertificateProfileError> {
-    ctp.check_profile(certificate_der, validation_log, timestamp, true, None)
-}
-
-/// Check the certificate profile with SDK-selected policy, time, and reporting.
-///
-/// Use [`ProfilePolicy::check_certificate`] with an explicit
-/// [`ProfilePolicy`] whose `end_entity` field is `false`. Select role/EKU policy
-/// and validation time in the host, parse with [`ParsedCertificate::from_der`],
-/// and map parsing/profile failures to host reporting.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use `contentauth_pki::x509::profile::ProfilePolicy::check_certificate()` instead (end_entity = false), with host-selected validation time/reporting. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
-)]
-pub fn check_certificate_profile(
-    certificate_der: &[u8],
-    ctp: &CertificateTrustPolicy,
-    validation_log: &mut StatusTracker,
-    timestamp: Option<&TstInfo>,
-) -> Result<(), CertificateProfileError> {
-    ctp.check_profile(certificate_der, validation_log, timestamp, false, None)
-}
-
 impl CertificateTrustPolicy {
     pub(crate) fn check_profile(
         &self,

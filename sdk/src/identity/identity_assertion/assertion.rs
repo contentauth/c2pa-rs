@@ -25,7 +25,8 @@ use serde_bytes::ByteBuf;
 use crate::{
     context::Context,
     crypto::cose::{
-        parse_cose_sign1, CertificateTrustPolicy, CoseError, TrustAnchorType, Verifier,
+        parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateTrustPolicy, CoseError,
+        TrustAnchorType, Verifier,
     },
     dynamic_assertion::PartialClaim,
     identity::{
@@ -420,11 +421,7 @@ impl IdentityAssertion {
             .validation_status(CAWG_X509_SIGNATURE_VALIDATED)
             .success(status_tracker);
 
-            let info = X509SignatureInfo {
-                signer_payload: self.signer_payload.clone(),
-                cose_sign1,
-                cert_info,
-            };
+            let info = X509SignatureInfo::new(self.signer_payload.clone(), cose_sign1, cert_info);
             let result = info.to_summary();
 
             log_current_item!(

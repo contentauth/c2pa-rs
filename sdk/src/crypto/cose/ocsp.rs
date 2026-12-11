@@ -21,8 +21,9 @@ use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{
-            cert_chain_from_sign1, validate_cose_tst_info, validate_cose_tst_info_async,
-            CertificateTrustError, CertificateTrustPolicy, CoseError, TrustAnchorType,
+            certificate_chain_from_sign1_for_sdk, validate_cose_tst_info,
+            validate_cose_tst_info_async, CertificateTrustError, CertificateTrustPolicy, CoseError,
+            TrustAnchorType,
         },
         internal,
         ocsp::OcspResponse,
@@ -49,7 +50,7 @@ use crate::{
     context: &Context,
 ))]
 #[allow(clippy::too_many_arguments)]
-pub fn check_ocsp_status(
+pub(crate) fn check_ocsp_status(
     sign1: &CoseSign1,
     data: &[u8],
     fetch_policy: OcspFetchPolicy,
@@ -486,7 +487,7 @@ fn check_stapled_ocsp_response(
 
     // The OCSP response must pertain to the certificate that signed this
     // manifest, so bind it to that signer's certificate chain.
-    let signing_cert_chain = cert_chain_from_sign1(sign1)?;
+    let signing_cert_chain = certificate_chain_from_sign1_for_sdk(sign1)?;
     // Ensure the issuing CA is present (§14.5 lets the x5chain omit it).
     let signing_cert_chain = ocsp_signing_chain(&signing_cert_chain, ctp);
 
@@ -696,7 +697,7 @@ pub(crate) fn fetch_and_check_ocsp_response(
     validation_log: &mut StatusTracker,
     context: &crate::context::Context,
 ) -> Result<OcspResponse, CoseError> {
-    let certs = cert_chain_from_sign1(sign1)?;
+    let certs = certificate_chain_from_sign1_for_sdk(sign1)?;
     // Ensure the issuing CA is present (§14.5 lets the x5chain omit it).
     let certs = ocsp_signing_chain(&certs, ctp);
 
@@ -864,7 +865,7 @@ fn validate_fetched_ocsp(
 }
 
 /// Returns the DER-encoded OCSP response from the "rVals" unprotected header in a COSE_Sign1 message.
-pub fn get_ocsp_der(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
+pub(crate) fn get_ocsp_der(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
     let der = sign1
         .unprotected
         .rest
@@ -932,7 +933,10 @@ mod tests {
         crypto::{
             asn1::{rfc3161::MessageImprint, AlgorithmIdentifier, GeneralizedTime},
             cert_chain_pem_to_der,
-            cose::{parse_cose_sign1, CertificateTrustPolicy, TrustAnchorType},
+            cose::{
+                parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateTrustPolicy,
+                TrustAnchorType,
+            },
             ocsp::{
                 test_responder::{
                     encode_response, good_basic_response, ocsp_time, IssuerResponder,
@@ -2687,7 +2691,7 @@ mod tests {
             }
 
             issuer_signed_count += 1;
-            let chain = cert_chain_from_sign1(&sign1).unwrap();
+            let chain = certificate_chain_from_sign1_for_sdk(&sign1).unwrap();
             assert!(matches!(
                 basic.tbs_response_data.responder_id,
                 crate::crypto::ocsp::asn1::ResponderId::ByKey(_)

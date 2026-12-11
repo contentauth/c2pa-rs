@@ -28,8 +28,10 @@ use crate::{
     crypto::{
         base64,
         cose::{
-            cert_chain_from_sign1, parse_cose_sign1, signing_alg_from_sign1,
-            signing_time_from_sign1, timestamp_token_bytes_from_sign1,
+            certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
+            signing_algorithm_from_sign1_for_sdk,
+            signing_time_from_sign1_for_sdk as signing_time_from_sign1,
+            timestamp_token_bytes_from_sign1,
         },
         internal,
         time_stamp::tsa_signer_certificate_from_token,
@@ -482,13 +484,18 @@ impl<'a> CrJsonExporter<'a> {
             Err(_) => return Ok(CrJsonSignature::default()),
         };
 
-        let algorithm = signing_alg_from_sign1(&sign1).map(|a| a.to_string()).ok();
+        let algorithm = signing_algorithm_from_sign1_for_sdk(&sign1)
+            .map(|a| a.to_string())
+            .ok();
 
-        let certificate_info = cert_chain_from_sign1(&sign1).ok().and_then(|chain| {
-            chain
-                .first()
-                .and_then(|der| parse_certificate_from_der(der).ok().flatten())
-        });
+        let certificate_info =
+            certificate_chain_from_sign1_for_sdk(&sign1)
+                .ok()
+                .and_then(|chain| {
+                    chain
+                        .first()
+                        .and_then(|der| parse_certificate_from_der(der).ok().flatten())
+                });
 
         let ts_time = signing_time_from_sign1(&sign1, data.as_ref(), false)
             .map(internal::time::format_with_offset);
@@ -811,18 +818,20 @@ fn extract_dn_components(name: &x509_parser::x509::X509Name) -> Result<Map<Strin
 fn decode_cawg_signature(signature_bytes: &[u8]) -> Result<Value> {
     use coset::{CoseSign1, TaggedCborSerializable};
 
-    use crate::crypto::cose::{cert_chain_from_sign1, signing_alg_from_sign1};
+    use crate::crypto::cose::{
+        certificate_chain_from_sign1_for_sdk, signing_algorithm_from_sign1_for_sdk,
+    };
 
     let sign1 = <CoseSign1 as TaggedCborSerializable>::from_tagged_slice(signature_bytes)
         .map_err(|_| Error::CoseSignature)?;
 
     let mut signature_obj = Map::new();
 
-    if let Ok(alg) = signing_alg_from_sign1(&sign1) {
+    if let Ok(alg) = signing_algorithm_from_sign1_for_sdk(&sign1) {
         signature_obj.insert("algorithm".to_string(), json!(alg.to_string()));
     }
 
-    if let Ok(cert_chain) = cert_chain_from_sign1(&sign1) {
+    if let Ok(cert_chain) = certificate_chain_from_sign1_for_sdk(&sign1) {
         if let Some(cert_info) = cert_chain
             .first()
             .and_then(|der| parse_certificate_from_der(der).ok().flatten())

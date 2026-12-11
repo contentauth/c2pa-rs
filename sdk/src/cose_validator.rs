@@ -24,10 +24,12 @@ use crate::{
         asn1::rfc3161::TstInfo,
         base64,
         cose::{
-            cert_chain_from_sign1, parse_cose_sign1, signing_alg_from_sign1,
-            signing_time_from_sign1, signing_time_from_sign1_async, validate_cose_tst_info,
-            validate_cose_tst_info_async, CertificateInfo, CertificateTrustPolicy, OcspFetchPolicy,
-            Verifier,
+            certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
+            signing_algorithm_from_sign1_for_sdk,
+            signing_time_from_sign1_for_sdk as signing_time_from_sign1,
+            signing_time_from_sign1_for_sdk_async as signing_time_from_sign1_async,
+            validate_cose_tst_info, validate_cose_tst_info_async, CertificateInfo,
+            CertificateTrustPolicy, OcspFetchPolicy, Verifier,
         },
         ocsp::OcspResponse,
     },
@@ -56,7 +58,7 @@ pub(crate) fn check_ocsp_status(
     };
 
     if _sync {
-        Ok(crate::crypto::cose::check_ocsp_status(
+        Ok(crate::crypto::cose::check_ocsp_status_for_sdk(
             sign1,
             data,
             fetch_policy,
@@ -67,7 +69,7 @@ pub(crate) fn check_ocsp_status(
             context,
         )?)
     } else {
-        Ok(crate::crypto::cose::check_ocsp_status_async(
+        Ok(crate::crypto::cose::check_ocsp_status_for_sdk_async(
             sign1,
             data,
             fetch_policy,
@@ -83,7 +85,7 @@ pub(crate) fn check_ocsp_status(
 
 fn get_sign_cert(sign1: &coset::CoseSign1) -> Result<Vec<u8>> {
     // element 0 is the signing cert
-    let certs = cert_chain_from_sign1(sign1)?;
+    let certs = certificate_chain_from_sign1_for_sdk(sign1)?;
     Ok(certs[0].clone())
 }
 
@@ -266,7 +268,7 @@ pub(crate) fn get_signing_info(
                         issuer_org = extract_subject_from_cert(&signcert);
                         cert_serial_number = Some(extract_serial_from_cert(&signcert));
                         common_name = extract_common_name_from_cert(&signcert);
-                        if let Ok(a) = signing_alg_from_sign1(&sign1) {
+                        if let Ok(a) = signing_algorithm_from_sign1_for_sdk(&sign1) {
                             alg = Some(a);
                         }
                     };
@@ -280,7 +282,7 @@ pub(crate) fn get_signing_info(
     };
 
     let certs = match sign1 {
-        Ok(s) => match cert_chain_from_sign1(&s) {
+        Ok(s) => match certificate_chain_from_sign1_for_sdk(&s) {
             Ok(c) => dump_cert_chain(&c).unwrap_or_default(),
             Err(_) => Vec::new(),
         },

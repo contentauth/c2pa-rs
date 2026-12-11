@@ -288,19 +288,6 @@ fn make_cose_timestamp(ts_data: &[u8]) -> TstContainer {
     container
 }
 
-/// Return DER encoded TimeStampToken used by sigTst2 from TimeStampResponse.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use contentauth_pki::timestamp::verification::token_from_response instead. Scheduled for removal in 0.94.0 (mid-March)."
-)]
-#[allow(
-    dead_code,
-    reason = "Retained legacy wrapper in a crate-private module until 0.94.0."
-)]
-pub fn timestamptoken_from_timestamprsp(ts: &[u8]) -> Result<Vec<u8>> {
-    timestamp_token_from_response(ts)
-}
-
 pub(crate) fn timestamp_token_from_response(ts: &[u8]) -> Result<Vec<u8>> {
     contentauth_pki::timestamp::verification::token_from_response(ts).map_err(|error| {
         use contentauth_pki::timestamp::verification::VerificationErrorKind;
@@ -460,14 +447,6 @@ mod tests {
             .await,
             Err(CoseError::TimeStampError(TimeStampError::DecodeError(_)))
         ));
-        #[expect(
-            deprecated,
-            reason = "Exercise the legacy token-extraction API until its removal."
-        )]
-        let legacy_result =
-            crate::crypto::cose::timestamptoken_from_timestamprsp(&[0x30, 5, 0x30, 3, 2, 1, 0]);
-
-        assert!(legacy_result.is_err());
     }
 
     #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
@@ -476,7 +455,10 @@ mod tests {
         use openssl::hash::MessageDigest;
 
         use crate::crypto::{
-            cose::{signing_time_from_sign1, signing_time_from_sign1_async},
+            cose::{
+                signing_time_from_sign1_for_sdk as signing_time_from_sign1,
+                signing_time_from_sign1_for_sdk_async as signing_time_from_sign1_async,
+            },
             time_stamp::verify::message_imprint_regression::{build_token, OID_SHA256},
         };
 

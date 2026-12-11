@@ -17,7 +17,10 @@ use coset::CoseSign1;
 use crate::{
     claim::Claim,
     cose_validator::{get_signing_info, get_signing_info_async},
-    crypto::cose::{get_ocsp_der, parse_cose_sign1, CertificateInfo},
+    crypto::cose::{
+        get_ocsp_der_for_sdk as get_ocsp_der, parse_cose_sign1_for_sdk as parse_cose_sign1,
+        CertificateInfo,
+    },
     error::Result,
     settings::Settings,
     status_tracker::{ErrorBehavior, StatusTracker},
@@ -25,7 +28,7 @@ use crate::{
 
 impl Claim {
     /// Returns the `COSE_Sign1_Tagged` structure found in the claim signature box.
-    pub fn cose_sign1(&self) -> Result<CoseSign1> {
+    pub(crate) fn cose_sign1(&self) -> Result<CoseSign1> {
         let sig = self.signature_val();
         let data = self.data()?;
         let mut validation_log =

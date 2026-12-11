@@ -11,7 +11,7 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Provisional compatibility bridges for deferred SDK policy consumers.
+//! Provisional bridges for deferred SDK policy and legacy COSE consumers.
 //!
 //! Enabled only by `sdk-compat`. Parsing establishes no verification, profile
 //! validity, or trust. Verification bridges establish only their documented
@@ -95,4 +95,99 @@ pub fn check_chain_at_legacy_time(
     seconds: i64,
 ) -> Result<(), crate::x509::chain::ChainFailure> {
     context.check_anchor_association(anchors, seconds)
+}
+
+/// COSE mechanics needed to preserve legacy SDK orchestration.
+///
+/// This bridge carries parsed, **unverified** headers, including timestamp and
+/// OCSP metadata. Signature verification does not authenticate unprotected
+/// headers or establish profile/trust. New entry points use opaque `ParsedSign1`;
+/// codec-exposing legacy entry points remain deprecated until SDK 0.94.0.
+pub mod cose {
+    use c2pa_raw_crypto::SigningAlg;
+    use coset::CoseSign1;
+
+    use crate::cose::{
+        CertificateHeaderPolicy, ParsedSign1, SignatureVerifiedPayload, VerificationError,
+    };
+
+    /// Parse tagged Sign1 into the legacy SDK structural representation.
+    #[deprecated(
+        since = "0.93.0",
+        note = "Use contentauth_pki::cose::ParsedSign1::from_tagged_slice instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    pub fn parse_tagged(bytes: &[u8]) -> Result<CoseSign1, VerificationError> {
+        ParsedSign1::from_tagged_slice(bytes).map(|parsed| parsed.sign1)
+    }
+
+    /// Decode the protected algorithm without authenticating it.
+    #[deprecated(
+        since = "0.93.0",
+        note = "Use contentauth_pki::cose::ParsedSign1::signing_algorithm instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    pub fn signing_algorithm(sign1: &CoseSign1) -> Result<SigningAlg, VerificationError> {
+        crate::cose::signing_algorithm(sign1)
+    }
+
+    /// Borrow unverified certificate bytes under an explicit host-selected policy.
+    #[deprecated(
+        since = "0.93.0",
+        note = "Use contentauth_pki::cose::ParsedSign1::certificate_chain instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    pub fn certificate_chain(
+        sign1: &CoseSign1,
+        policy: CertificateHeaderPolicy,
+    ) -> Result<Vec<&[u8]>, VerificationError> {
+        crate::cose::certificate_chain(sign1, policy)
+    }
+
+    /// Check signature encoding before the SDK performs profile/trust reporting.
+    #[deprecated(
+        since = "0.93.0",
+        note = "Use check_parsed_signature_encoding instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    pub fn check_signature_encoding(
+        sign1: &CoseSign1,
+        algorithm: SigningAlg,
+    ) -> Result<(), VerificationError> {
+        crate::cose::check_signature_encoding(sign1, algorithm)
+    }
+
+    /// Check signature encoding without exposing the underlying codec's types.
+    pub fn check_parsed_signature_encoding(
+        sign1: &ParsedSign1,
+        algorithm: SigningAlg,
+    ) -> Result<(), VerificationError> {
+        crate::cose::check_signature_encoding(&sign1.sign1, algorithm)
+    }
+
+    /// Verify the SDK's supplied payload, overriding any encoded payload.
+    ///
+    /// Retains the SDK's legacy certificate parsing, including trailing bytes.
+    /// The independent COSE API uses strict certificate parsing instead.
+    #[deprecated(
+        since = "0.93.0",
+        note = "Use verify_parsed_signature instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    pub fn verify_signature<'verified>(
+        sign1: &'verified CoseSign1,
+        payload: &'verified [u8],
+        external_aad: &[u8],
+        policy: CertificateHeaderPolicy,
+    ) -> Result<SignatureVerifiedPayload<'verified>, VerificationError> {
+        crate::cose::verify_signature(sign1, payload, external_aad, policy, true)
+    }
+
+    /// Verify the supplied payload, overriding any encoded payload.
+    ///
+    /// Preserves legacy SDK certificate parsing, including trailing bytes.
+    /// The independent COSE API uses strict certificate parsing instead.
+    pub fn verify_parsed_signature<'verified>(
+        sign1: &'verified ParsedSign1,
+        payload: &'verified [u8],
+        external_aad: &[u8],
+        policy: CertificateHeaderPolicy,
+    ) -> Result<SignatureVerifiedPayload<'verified>, VerificationError> {
+        crate::cose::verify_signature(&sign1.sign1, payload, external_aad, policy, true)
+    }
 }
