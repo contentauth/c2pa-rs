@@ -311,13 +311,7 @@ impl Verifier<'_> {
     }
 
     /// Verify certificate profile if so configured.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Retain the standalone COSE compatibility wrapper."
-        )
-    )]
+    #[cfg(test)]
     #[async_generic]
     pub(crate) fn verify_profile(
         &self,
@@ -361,13 +355,7 @@ impl Verifier<'_> {
     }
 
     /// Verify certificate trust if so configured.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Retain the standalone COSE compatibility wrapper."
-        )
-    )]
+    #[cfg(test)]
     #[async_generic]
     pub(crate) fn verify_trust(
         &self,
