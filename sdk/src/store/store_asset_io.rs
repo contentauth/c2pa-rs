@@ -1403,8 +1403,13 @@ mod tests {
             let mut claim = Claim::new("direct asset-io", Some("update_manifest"), 1);
             let (jumbf, _) =
                 Store::load_jumbf_from_stream(format, &mut Cursor::new(&signed), &context).unwrap();
-            let mut update =
-                Store::load_ingredient_to_claim(&mut claim, &jumbf, None, &context).unwrap();
+            Store::load_ingredient_to_claim(&mut claim, &jumbf, None, &context).unwrap();
+            let mut update = Store::from_jumbf_with_context(
+                &jumbf,
+                &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
+                &context,
+            )
+            .unwrap();
             let hashes = update.get_manifest_box_hashes(parent);
             let parent_uri = HashedUri::new(
                 signed_store.provenance_path().unwrap(),

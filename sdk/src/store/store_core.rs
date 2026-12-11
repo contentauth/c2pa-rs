@@ -264,12 +264,6 @@ impl Store {
         }
     }
 
-    // remove a claim from the store
-    pub(crate) fn remove_claim(&mut self, label: &str) -> Option<Claim> {
-        self.claims.retain(|l| l != label);
-        self.claims_map.remove(label)
-    }
-
     /// Add a new Claim to this Store. The function
     /// will return the label of the claim.
     pub fn commit_claim(&mut self, mut claim: Claim) -> Result<String> {
@@ -1931,16 +1925,16 @@ impl Store {
 
     /// Load Store from memory and add its content as a claim ingredient
     /// claim: claim to add an ingredient
-    /// provenance_label: label of the provenance claim used as key into ingredient map
     /// data: jumbf data block
-    /// returns new Store with ingredients loaded, claim is modified to include resolved
-    /// ingredients conflicts
+    /// returns the label the ingredient's active manifest is stored under in `claim`. It
+    /// differs from the manifest's own label when it conflicted with an existing manifest
+    /// and was relabeled. `claim` is modified to include the resolved ingredients conflicts
     pub fn load_ingredient_to_claim(
         claim: &mut Claim,
         data: &[u8],
         redactions: Option<Vec<String>>,
         context: &Context,
-    ) -> Result<Store> {
+    ) -> Result<String> {
         // constants for ingredient conflict reasons
         const CONFLICTING_MANIFEST: usize = 1; // Conflicts with another C2PA Manifest
 
@@ -1959,6 +1953,8 @@ impl Store {
         if claim.version() < ingredient_pc.version() {
             return Err(Error::OtherError("ingredient version too new".into()));
         }
+
+        let mut new_ingredient_active_manifest_label = ingredient_pc.label().to_owned();
 
         // get list of referenced manifests and redactions from ingredient provenance claim
         let mut validation_log = StatusTracker::default();
@@ -2080,6 +2076,14 @@ impl Store {
                                 None,
                                 &svi.ingredient_references,
                             )?;
+
+                            // the relabeled copy replaces the incoming one, so the incoming
+                            // manifest must not overwrite the existing one under the old label
+                            to_remove_from_incoming.push(conflict_label.clone());
+
+                            if conflict_label == ingredient_pc.label() {
+                                new_ingredient_active_manifest_label = new_label;
+                            }
                         }
                     }
                 }
@@ -2087,7 +2091,6 @@ impl Store {
         }
 
         // make necessary changes to the incoming store
-        let mut i_store_mut = Store::from_jumbf_with_context(data, &mut report, context)?;
         let mut final_redactions = HashSet::new();
         if let Some(redactions) = redactions {
             for r in redactions {
@@ -2153,11 +2156,6 @@ impl Store {
             }
         }
 
-        // remove the claims from the incoming store as to not overwrite the current claim
-        for label in to_remove_from_incoming {
-            i_store_mut.remove_claim(&label);
-        }
-
         // if there are redactions in both apply the current redaction to incoming claim
         if !to_both.is_empty() {
             for r in to_both.iter() {
@@ -2168,13 +2166,20 @@ impl Store {
             final_redactions.retain(|f| !svi.redactions.contains(f));
         }
 
-        let claims_to_add: Vec<Claim> = i_store_mut.claims().into_iter().cloned().collect();
+        // skip the claims that must not overwrite the current claim
+        let claims_to_add: Vec<Claim> = i_store
+            .claims()
+            .into_iter()
+            .filter(|c| !to_remove_from_incoming.iter().any(|l| l == c.label()))
+            .cloned()
+            .collect();
         claim.add_ingredient_data(
             claims_to_add,
             Some(final_redactions.into_iter().collect()),
             &svi.ingredient_references,
         )?;
-        Ok(i_store)
+
+        Ok(new_ingredient_active_manifest_label)
     }
 }
 
