@@ -119,6 +119,11 @@ impl Store {
         }
     }
 
+    /// The configured time of validation (seconds since the Unix epoch), if any.
+    pub(crate) fn validation_time(&self) -> Option<i64> {
+        self.ctp.validation_time()
+    }
+
     /// Create a new, empty claims store with the specified settings.
     pub fn from_context(context: &Context) -> Self {
         let mut store = Store::new();
@@ -173,6 +178,10 @@ impl Store {
         if let Some(tc) = &settings.trust.trust_config {
             let _v = store.add_trust_config(tc.as_bytes());
         }
+
+        store
+            .ctp
+            .set_validation_time(settings.verify.validation_time_epoch());
 
         store
     }

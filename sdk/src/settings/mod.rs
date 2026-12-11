@@ -756,6 +756,24 @@ pub struct Verify {
     ///
     /// The default value is false.
     pub strict_v1_validation: bool,
+    /// The time of validation, as an RFC 3339 date and time (for example
+    /// `"2026-06-01T00:00:00Z"`), used in place of the current time.
+    ///
+    /// It applies wherever validation would otherwise read the clock: whether the
+    /// signing certificate and its chain were valid when no trusted time-stamp
+    /// gives the signing time, whether an OCSP response is current, and the
+    /// `validationTime` reported in the results. A trusted time-stamp still
+    /// takes precedence for certificate validity, as it does without this
+    /// setting.
+    ///
+    /// The default value is `None`: validate at the current time.
+    ///
+    /// This is for reproducible validation, such as conformance test harnesses
+    /// that supply a fixed time. A [`Builder`] refuses to sign while it is set, so
+    /// it cannot be used to accept an ingredient that would fail validation now.
+    ///
+    /// [`Builder`]: crate::Builder
+    pub validation_time: Option<String>,
 }
 
 impl Default for Verify {
@@ -772,6 +790,7 @@ impl Default for Verify {
             max_manifest_response_size: DEFAULT_MAX_MANIFEST_RESPONSE_SIZE,
             skip_ingredient_conflict_resolution: false,
             strict_v1_validation: false,
+            validation_time: None,
         }
     }
 }
@@ -786,7 +805,29 @@ impl SettingsValidate for Verify {
                 isize::MAX
             )));
         }
+        if let Some(t) = &self.validation_time {
+            if time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+                .is_err()
+            {
+                return Err(Error::BadParam(format!(
+                    "verify.validation_time must be an RFC 3339 date and time, not {t:?}"
+                )));
+            }
+        }
         Ok(())
+    }
+}
+
+impl Verify {
+    /// [`Verify::validation_time`] as seconds since the Unix epoch, if it is set
+    /// and valid.
+    pub(crate) fn validation_time_epoch(&self) -> Option<i64> {
+        self.validation_time
+            .as_deref()
+            .and_then(|t| {
+                time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+            })
+            .map(|t| t.unix_timestamp())
     }
 }
 

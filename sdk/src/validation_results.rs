@@ -366,8 +366,12 @@ impl ValidationResults {
                 results.add_status(status);
             }
         }
-        results.validation_time =
-            Some(internal::time::format_with_offset(internal::time::utc_now()));
+        // The configured time of validation, if any (`verify.validation_time`), else now.
+        let at = store
+            .validation_time()
+            .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+            .unwrap_or_else(internal::time::utc_now);
+        results.validation_time = Some(internal::time::format_with_offset(at));
         results
     }
 

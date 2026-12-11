@@ -87,6 +87,10 @@ pub struct CertificateTrustPolicy {
 
     /// passthrough mode
     passthrough: bool,
+
+    /// Time of validation (seconds since the Unix epoch) to use in place of the
+    /// current time; `None` uses the current time.
+    validation_time: Option<i64>,
 }
 
 impl Default for CertificateTrustPolicy {
@@ -97,6 +101,7 @@ impl Default for CertificateTrustPolicy {
             additional_ekus: HashSet::default(),
             mandatory_ekus: HashSet::default(),
             passthrough: false,
+            validation_time: None,
         };
 
         this.add_valid_ekus(include_bytes!("./valid_eku_oids.cfg"));
@@ -132,6 +137,7 @@ impl CertificateTrustPolicy {
             additional_ekus: HashSet::default(),
             mandatory_ekus: HashSet::default(),
             passthrough: false,
+            validation_time: None,
         }
     }
 
@@ -143,6 +149,7 @@ impl CertificateTrustPolicy {
             additional_ekus: HashSet::default(),
             mandatory_ekus: HashSet::default(),
             passthrough: true,
+            validation_time: None,
         }
     }
 
@@ -224,6 +231,9 @@ impl CertificateTrustPolicy {
         end_entity_cert_der: &[u8],
         signing_time_epoch: Option<i64>,
     ) -> Result<(TrustAnchorType, String), CertificateTrustError> {
+        // Without a signing time, the chain is checked at the time of validation.
+        let signing_time_epoch = signing_time_epoch.or(self.validation_time);
+
         if self.passthrough {
             return Ok((TrustAnchorType::NoCheck, String::new()));
         }
@@ -487,6 +497,26 @@ impl CertificateTrustPolicy {
 
     /// Remove all trust anchors, private credentials, and EKUs previously
     /// configured.
+    /// Validate at this time (seconds since the Unix epoch) instead of the
+    /// current time; `None` returns to the current time. See
+    /// [`Verify::validation_time`](crate::settings::Verify::validation_time).
+    pub fn set_validation_time(&mut self, epoch_seconds: Option<i64>) {
+        self.validation_time = epoch_seconds;
+    }
+
+    /// The time of validation set by
+    /// [`set_validation_time`](Self::set_validation_time), if any.
+    pub fn validation_time(&self) -> Option<i64> {
+        self.validation_time
+    }
+
+    /// The time of validation: the configured time if set, otherwise now.
+    pub(crate) fn validation_now(&self) -> time::OffsetDateTime {
+        self.validation_time
+            .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+            .unwrap_or_else(crate::crypto::internal::time::utc_now)
+    }
+
     pub fn clear(&mut self) {
         self.trust_anchors.clear();
         self.end_entity_cert_set.clear();
