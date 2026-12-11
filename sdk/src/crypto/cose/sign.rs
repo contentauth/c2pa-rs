@@ -11,24 +11,18 @@
 // specific language governing permissions and limitations under
 // each license.
 
-use asn1_rs::FromDer;
 use async_generic::async_generic;
-use c2pa_raw_crypto::{
-    ec_utils::{der_to_p1363, ec_curve_from_public_key_der, parse_ec_der_sig},
-    SigningAlg,
-};
+use c2pa_raw_crypto::SigningAlg;
+use contentauth_pki::cose::{ContentType as SigningContentType, SigningHeader};
 use coset::{
-    cbor::value::Value,
-    iana::{self, EnumI64},
-    ContentType, CoseSign1, CoseSign1Builder, Header, HeaderBuilder, Label, ProtectedHeader,
-    RegisteredLabel, TaggedCborSerializable,
+    cbor::value::Value, iana::EnumI64, CborSerializable, ContentType, Header, HeaderBuilder, Label,
+    ProtectedHeader, RegisteredLabel,
 };
 use serde_bytes::ByteBuf;
-use x509_parser::prelude::X509Certificate;
 
 use crate::crypto::cose::{
-    add_sigtst_header, add_sigtst_header_async, certificate_chain_from_sign1_for_sdk,
-    AsyncCoseSigner, CoseError, CoseSigner, TimeStampStorage,
+    add_sigtst_header, add_sigtst_header_async, AsyncCoseSigner, CoseError, CoseSigner,
+    TimeStampStorage,
 };
 
 /// Given an arbitrary block of data and a [`CoseSigner`] or [`AsyncCoseSigner`]
@@ -135,26 +129,13 @@ pub(crate) fn sign_v1(
     let aad: &[u8; 0] = b"";
 
     // V1: Generate time stamp then sign.
-    let unprotected_header = if _sync {
+    let mut unprotected_header = if _sync {
         build_unprotected_header(signer, data, &protected_header, tss, context)?
     } else {
         build_unprotected_header_async(signer, data, &protected_header, tss, context).await?
     };
 
-    let sign1_builder = CoseSign1Builder::new()
-        .protected(protected_header.header.clone())
-        .unprotected(unprotected_header)
-        .payload(data.to_vec());
-
-    let mut sign1 = sign1_builder.build();
-
-    let tbs = coset::sig_structure_data(
-        coset::SignatureContext::CoseSign1,
-        sign1.protected.clone(),
-        None,
-        aad,
-        sign1.payload.as_ref().unwrap_or(&vec![]),
-    );
+    let tbs = protected_header.signing_input(data, aad);
 
     let signature = if _sync {
         signer.sign(&tbs)?
@@ -162,40 +143,17 @@ pub(crate) fn sign_v1(
         signer.sign(tbs).await?
     };
 
-    // Fix up signatures that may be in the wrong format.
-    sign1.signature = match alg {
-        SigningAlg::Es256 | SigningAlg::Es384 | SigningAlg::Es512 => {
-            if parse_ec_der_sig(&signature).is_some() {
-                // Fix up DER signature to be in P1363 format.
-                let certs = certificate_chain_from_sign1_for_sdk(&sign1)?;
-
-                let signing_cert = certs.first().ok_or(CoseError::CborGenerationError(
-                    "bad certificate chain".to_string(),
-                ))?;
-
-                let (_, cert) = X509Certificate::from_der(signing_cert).map_err(|_e| {
-                    CoseError::CborGenerationError("incorrect EC signature format".to_string())
-                })?;
-
-                let certificate_public_key = cert.public_key();
-
-                let curve = ec_curve_from_public_key_der(certificate_public_key.raw).ok_or(
-                    CoseError::CborGenerationError("incorrect EC signature format".to_string()),
-                )?;
-
-                der_to_p1363(&signature, curve.p1363_sig_len())?
-            } else {
-                signature
-            }
-        }
-        _ => signature,
-    };
+    let signature = protected_header.normalize_signature(signature)?;
 
     // The payload is provided elsewhere, so we don't need to repeat it in the
     // `Cose_Sign1` structure.
-    sign1.payload = None;
-
-    pad_cose_sig(&mut sign1, box_size)
+    pad_cose_sig(
+        &protected_header,
+        &signature,
+        None,
+        &mut unprotected_header,
+        box_size,
+    )
 }
 
 #[async_generic(async_signature(
@@ -335,19 +293,7 @@ pub(crate) fn sign_v2_embedded(
     let aad: &[u8; 0] = b"";
 
     // V2: Sign then generate time stamp.
-    let sign1_builder = CoseSign1Builder::new()
-        .protected(protected_header.header.clone())
-        .payload(data.to_vec());
-
-    let mut sign1 = sign1_builder.build();
-
-    let tbs = coset::sig_structure_data(
-        coset::SignatureContext::CoseSign1,
-        sign1.protected.clone(),
-        None,
-        aad,
-        sign1.payload.as_ref().unwrap_or(&vec![]),
-    );
+    let tbs = protected_header.signing_input(data, aad);
 
     let signature = if _sync {
         signer.sign(&tbs)?
@@ -355,57 +301,32 @@ pub(crate) fn sign_v2_embedded(
         signer.sign(tbs).await?
     };
 
-    // Fix up signatures that may be in the wrong format.
-    sign1.signature = match alg {
-        SigningAlg::Es256 | SigningAlg::Es384 | SigningAlg::Es512 => {
-            if parse_ec_der_sig(&signature).is_some() {
-                // Fix up DER signature to be in P1363 format.
-                let certs = certificate_chain_from_sign1_for_sdk(&sign1)?;
-
-                let signing_cert = certs.first().ok_or(CoseError::CborGenerationError(
-                    "bad certificate chain".to_string(),
-                ))?;
-
-                let (_, cert) = X509Certificate::from_der(signing_cert).map_err(|_e| {
-                    CoseError::CborGenerationError("incorrect EC signature format".to_string())
-                })?;
-
-                let certificate_public_key = cert.public_key();
-
-                let curve = ec_curve_from_public_key_der(certificate_public_key.raw).ok_or(
-                    CoseError::CborGenerationError("incorrect EC signature format".to_string()),
-                )?;
-
-                der_to_p1363(&signature, curve.p1363_sig_len())?
-            } else {
-                signature
-            }
-        }
-        _ => signature,
-    };
+    let signature = protected_header.normalize_signature(signature)?;
 
     // If the payload is provided elsewhere, we don't need to repeat it in the
     // `Cose_Sign1` structure.
-    if payload == CosePayload::Detached {
-        sign1.payload = None;
-    }
+    let payload = (payload == CosePayload::Embedded).then_some(data);
 
-    let sig_data = ByteBuf::from(sign1.signature.clone());
+    let sig_data = ByteBuf::from(signature.clone());
     let mut sig_data_cbor: Vec<u8> = vec![];
     coset::cbor::into_writer(&sig_data, &mut sig_data_cbor)
         .map_err(|e| CoseError::CborGenerationError(e.to_string()))?;
 
     // Fill in the unprotected header with time stamp data.
-    let unprotected_header = if _sync {
+    let mut unprotected_header = if _sync {
         build_unprotected_header(signer, &sig_data_cbor, &protected_header, tss, context)?
     } else {
         build_unprotected_header_async(signer, &sig_data_cbor, &protected_header, tss, context)
             .await?
     };
 
-    sign1.unprotected = unprotected_header;
-
-    pad_cose_sig(&mut sign1, box_size)
+    pad_cose_sig(
+        &protected_header,
+        &signature,
+        payload,
+        &mut unprotected_header,
+        box_size,
+    )
 }
 
 #[async_generic(async_signature(signer: &dyn AsyncCoseSigner, alg: SigningAlg, content_type: Option<ContentType>))]
@@ -413,71 +334,60 @@ fn build_protected_header(
     signer: &dyn CoseSigner,
     alg: SigningAlg,
     content_type: Option<ContentType>,
-) -> Result<ProtectedHeader, CoseError> {
-    let mut protected_h = match alg {
-        SigningAlg::Ps256 => HeaderBuilder::new().algorithm(iana::Algorithm::PS256),
-        SigningAlg::Ps384 => HeaderBuilder::new().algorithm(iana::Algorithm::PS384),
-        SigningAlg::Ps512 => HeaderBuilder::new().algorithm(iana::Algorithm::PS512),
-        SigningAlg::Es256 => HeaderBuilder::new().algorithm(iana::Algorithm::ES256),
-        SigningAlg::Es384 => HeaderBuilder::new().algorithm(iana::Algorithm::ES384),
-        SigningAlg::Es512 => HeaderBuilder::new().algorithm(iana::Algorithm::ES512),
-        SigningAlg::Ed25519 => HeaderBuilder::new().algorithm(iana::Algorithm::EdDSA),
-        _ => return Err(CoseError::UnsupportedSigningAlgorithm),
-    };
+) -> Result<SigningHeader, CoseError> {
+    // Reject unsupported algorithms before invoking the certificate provider.
+    if !matches!(
+        alg,
+        SigningAlg::Ps256
+            | SigningAlg::Ps384
+            | SigningAlg::Ps512
+            | SigningAlg::Es256
+            | SigningAlg::Es384
+            | SigningAlg::Es512
+            | SigningAlg::Ed25519
+    ) {
+        return Err(CoseError::UnsupportedSigningAlgorithm);
+    }
 
     let certs = signer.cert_chain()?;
 
-    let sc_der_array_or_bytes = match certs.len() {
-        1 => Value::Bytes(certs[0].clone()),
-        _ => Value::Array(certs.into_iter().map(Value::Bytes).collect()),
+    let content_type = match content_type {
+        Some(RegisteredLabel::Assigned(number)) => Some(SigningContentType::Coap(
+            number
+                .to_i64()
+                .try_into()
+                .map_err(|error: std::num::TryFromIntError| {
+                    CoseError::CborGenerationError(error.to_string())
+                })?,
+        )),
+
+        Some(RegisteredLabel::Text(text)) => Some(SigningContentType::Text(text)),
+        None => None,
     };
 
-    // Add certs to protected header.
-    protected_h = protected_h.value(
-        iana::HeaderParameter::X5Chain.to_i64(),
-        sc_der_array_or_bytes.clone(),
-    );
-
-    // Add content type to protected header.
-    match content_type {
-        Some(RegisteredLabel::Assigned(n)) => {
-            protected_h = protected_h.content_format(n);
-        }
-
-        Some(RegisteredLabel::Text(t)) => {
-            protected_h = protected_h.content_type(t);
-        }
-
-        None => {}
-    }
-
-    let protected_header = protected_h.build();
-    let ph2 = ProtectedHeader {
-        original_data: None,
-        header: protected_header.clone(),
-    };
-
-    Ok(ph2)
+    Ok(SigningHeader::new(alg, certs, content_type)?)
 }
 
-#[async_generic(async_signature(signer: &dyn AsyncCoseSigner, data: &[u8], p_header: &ProtectedHeader, tss: TimeStampStorage, context: &crate::Context,))]
+#[async_generic(async_signature(signer: &dyn AsyncCoseSigner, data: &[u8], p_header: &SigningHeader, tss: TimeStampStorage, context: &crate::Context,))]
 fn build_unprotected_header(
     signer: &dyn CoseSigner,
     data: &[u8],
-    p_header: &ProtectedHeader,
+    p_header: &SigningHeader,
     tss: TimeStampStorage,
     context: &crate::Context,
 ) -> Result<Header, CoseError> {
-    // signed_data_from_time_stamp_response
-
-    // TO DO: Continue with diff here ... (let maybe_cts etc)
+    let p_header = ProtectedHeader {
+        original_data: None,
+        header: Header::from_slice(&p_header.protected_header_bytes()?)
+            .map_err(|error| CoseError::CborGenerationError(error.to_string()))?,
+    };
 
     let unprotected_h = HeaderBuilder::new();
 
     let mut unprotected_h = if _sync {
-        add_sigtst_header(signer, data, p_header, unprotected_h, tss, context)?
+        add_sigtst_header(signer, data, &p_header, unprotected_h, tss, context)?
     } else {
-        add_sigtst_header_async(signer, data, p_header, unprotected_h, tss, context).await?
+        add_sigtst_header_async(signer, data, &p_header, unprotected_h, tss, context).await?
     };
 
     // Set the OCSP responder responses if available.
@@ -539,13 +449,22 @@ pub(crate) fn cose_reserve_size(
 /// when that happens a second padding is added to change the remaining needed
 /// padding. The default initial guess works for almost all sizes, without the
 /// need for additional loops.
-fn pad_cose_sig(sign1: &mut CoseSign1, end_size: Option<usize>) -> Result<Vec<u8>, CoseError> {
-    let mut sign1_clone = sign1.clone();
+fn pad_cose_sig(
+    protected: &SigningHeader,
+    signature: &[u8],
+    payload: Option<&[u8]>,
+    unprotected: &mut Header,
+    end_size: Option<usize>,
+) -> Result<Vec<u8>, CoseError> {
+    let serialize = |header: Header| -> Result<Vec<u8>, CoseError> {
+        let header = header
+            .to_vec()
+            .map_err(|error| CoseError::CborGenerationError(error.to_string()))?;
 
-    let cur_vec = sign1_clone
-        .to_tagged_vec()
-        .map_err(|e| CoseError::CborGenerationError(e.to_string()))?;
+        Ok(protected.to_tagged_vec(&header, payload, signature)?)
+    };
 
+    let cur_vec = serialize(unprotected.clone())?;
     let Some(end_size) = end_size else {
         return Ok(cur_vec);
     };
@@ -566,10 +485,10 @@ fn pad_cose_sig(sign1: &mut CoseSign1, end_size: Option<usize>) -> Result<Vec<u8
     let mut target_guess = end_size - cur_size - PAD_OFFSET;
 
     loop {
-        sign1_clone = sign1.clone();
+        let mut header = unprotected.clone();
 
         // Replace padding with new estimate.
-        for header_pair in &mut sign1_clone.unprotected.rest {
+        for header_pair in &mut header.rest {
             if header_pair.0 == Label::Text("pad".to_string()) {
                 if let Value::Bytes(b) = &header_pair.1 {
                     last_pad = b.len();
@@ -582,17 +501,15 @@ fn pad_cose_sig(sign1: &mut CoseSign1, end_size: Option<usize>) -> Result<Vec<u8
 
         // If there was no padding, add it and try again.
         if !padding_found {
-            sign1_clone.unprotected.rest.push((
+            header.rest.push((
                 Label::Text(PAD.to_string()),
                 Value::Bytes(vec![0u8; target_guess]),
             ));
-            return pad_cose_sig(&mut sign1_clone, Some(end_size));
+            return pad_cose_sig(protected, signature, payload, &mut header, Some(end_size));
         }
 
         // Get current CBOR vec to see if we reached target size.
-        let new_cbor = sign1_clone
-            .to_tagged_vec()
-            .map_err(|e| CoseError::CborGenerationError(e.to_string()))?;
+        let new_cbor = serialize(header)?;
 
         match new_cbor.len() < end_size {
             true => target_guess += 1,
@@ -603,12 +520,12 @@ fn pad_cose_sig(sign1: &mut CoseSign1, end_size: Option<usize>) -> Result<Vec<u8
     }
 
     // If we reach here, we need a new second padding object to hit exact size.
-    sign1.unprotected.rest.push((
+    unprotected.rest.push((
         Label::Text(PAD2.to_string()),
         Value::Bytes(vec![0u8; last_pad - 10]),
     ));
 
-    pad_cose_sig(sign1, Some(end_size))
+    pad_cose_sig(protected, signature, payload, unprotected, Some(end_size))
 }
 
 #[cfg(test)]
@@ -616,19 +533,179 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     #![allow(clippy::panic)]
 
+    use coset::{iana, CoseSign1, TaggedCborSerializable};
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
     use crate::{
-        crypto::cose::{
-            cose_signer::tests::TestSigner, get_ocsp_der_for_sdk as get_ocsp_der,
-            signing_algorithm_from_sign1_for_sdk, Verifier,
+        crypto::{
+            cose::{
+                certificate_chain_from_sign1_for_sdk, cose_signer::tests::TestSigner,
+                get_ocsp_der_for_sdk as get_ocsp_der, signing_algorithm_from_sign1_for_sdk,
+                sigtst::cose_countersign_data, Verifier,
+            },
+            time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
         },
         status_tracker::StatusTracker,
     };
 
     const DATA: &[u8] = b"COSE extraction characterization";
+
+    struct RecordingSigner {
+        inner: TestSigner,
+        calls: std::sync::Mutex<Vec<(&'static str, Vec<u8>)>>,
+    }
+
+    impl CoseSigner for RecordingSigner {
+        fn sign(&self, data: &[u8]) -> Result<Vec<u8>, c2pa_raw_crypto::RawSignerError> {
+            self.calls.lock().unwrap().push(("sign", data.to_vec()));
+            CoseSigner::sign(&self.inner, data)
+        }
+
+        fn alg(&self) -> SigningAlg {
+            self.inner.alg
+        }
+
+        fn cert_chain(&self) -> Result<Vec<Vec<u8>>, c2pa_raw_crypto::RawSignerError> {
+            self.calls.lock().unwrap().push(("certs", vec![]));
+            CoseSigner::cert_chain(&self.inner)
+        }
+
+        fn ocsp_responses(&self) -> Vec<Vec<u8>> {
+            self.calls.lock().unwrap().push(("ocsp", vec![]));
+            CoseSigner::ocsp_responses(&self.inner)
+        }
+    }
+
+    impl TimeStampProvider for RecordingSigner {
+        fn send_time_stamp_request(
+            &self,
+            message: &[u8],
+            _context: &crate::Context,
+        ) -> Option<Result<Vec<u8>, TimeStampError>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("timestamp", message.to_vec()));
+            None
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    impl AsyncCoseSigner for RecordingSigner {
+        async fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, c2pa_raw_crypto::RawSignerError> {
+            CoseSigner::sign(self, &data)
+        }
+
+        fn alg(&self) -> SigningAlg {
+            CoseSigner::alg(self)
+        }
+
+        fn cert_chain(&self) -> Result<Vec<Vec<u8>>, c2pa_raw_crypto::RawSignerError> {
+            CoseSigner::cert_chain(self)
+        }
+
+        async fn ocsp_responses(&self) -> Vec<Vec<u8>> {
+            CoseSigner::ocsp_responses(self)
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    impl AsyncTimeStampProvider for RecordingSigner {
+        async fn send_time_stamp_request(
+            &self,
+            message: &[u8],
+            context: &crate::Context,
+        ) -> Option<Result<Vec<u8>, TimeStampError>> {
+            TimeStampProvider::send_time_stamp_request(self, message, context)
+        }
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn host_effect_order_and_timestamp_inputs_are_preserved() {
+        for storage in [
+            TimeStampStorage::V1_sigTst,
+            TimeStampStorage::V2_sigTst2_CTT,
+        ] {
+            for bad_certificate in [false, true] {
+                for asynchronous in [false, true] {
+                    let mut inner = TestSigner::new(SigningAlg::Es256);
+                    inner.signature = Some(vec![0x30, 6, 2, 1, 1, 2, 1, 2]);
+
+                    if bad_certificate {
+                        inner.certs = vec![vec![0]];
+                    }
+
+                    let signer = RecordingSigner {
+                        inner,
+                        calls: Default::default(),
+                    };
+
+                    let context = crate::Context::new();
+                    let result = if asynchronous {
+                        sign_async(&signer, DATA, None, storage, &context).await
+                    } else {
+                        sign(&signer, DATA, None, storage, &context)
+                    };
+
+                    let calls = signer.calls.lock().unwrap();
+                    let names: Vec<_> = calls.iter().map(|(name, _)| *name).collect();
+                    let expected = match (storage, bad_certificate) {
+                        (TimeStampStorage::V1_sigTst, _) => {
+                            vec!["certs", "timestamp", "ocsp", "sign"]
+                        }
+
+                        (TimeStampStorage::V2_sigTst2_CTT, false) => {
+                            vec!["certs", "sign", "timestamp", "ocsp"]
+                        }
+
+                        (TimeStampStorage::V2_sigTst2_CTT, true) => vec!["certs", "sign"],
+                    };
+
+                    assert_eq!(names, expected);
+
+                    if bad_certificate {
+                        assert!(matches!(
+                            result,
+                            Err(CoseError::CborGenerationError(message))
+                                if message == "incorrect EC signature format"
+                        ));
+                        continue;
+                    }
+
+                    let mut sign1 = CoseSign1::from_tagged_slice(&result.unwrap()).unwrap();
+                    sign1.payload = Some(DATA.to_vec());
+
+                    let (_, signed) = calls.iter().find(|(name, _)| *name == "sign").unwrap();
+                    assert_eq!(signed, &sign1.tbs_data(b""));
+
+                    let timestamp_payload = match storage {
+                        TimeStampStorage::V1_sigTst => DATA.to_vec(),
+                        TimeStampStorage::V2_sigTst2_CTT => {
+                            let mut bytes = vec![];
+                            coset::cbor::into_writer(
+                                &ByteBuf::from(sign1.signature.clone()),
+                                &mut bytes,
+                            )
+                            .unwrap();
+                            bytes
+                        }
+                    };
+
+                    let (_, timestamped) =
+                        calls.iter().find(|(name, _)| *name == "timestamp").unwrap();
+
+                    assert_eq!(
+                        timestamped,
+                        &cose_countersign_data(&timestamp_payload, &sign1.protected)
+                    );
+                }
+            }
+        }
+    }
 
     fn assert_signature(encoded: &[u8], alg: SigningAlg, certs: &[Vec<u8>], embedded: bool) {
         let sign1 = CoseSign1::from_tagged_slice(encoded).unwrap();
@@ -786,15 +863,30 @@ mod tests {
 
     #[test]
     fn padding_hits_exact_sizes_across_cbor_length_boundaries() {
+        let protected = SigningHeader::new(SigningAlg::Es256, vec![], None).unwrap();
         let original = CoseSign1 {
+            protected: ProtectedHeader {
+                original_data: None,
+                header: Header::from_slice(&protected.protected_header_bytes().unwrap()).unwrap(),
+            },
             signature: vec![1; 64],
             ..Default::default()
         };
 
+        let pad = |sign1: &mut CoseSign1, size| {
+            pad_cose_sig(
+                &protected,
+                &sign1.signature,
+                sign1.payload.as_deref(),
+                &mut sign1.unprotected,
+                size,
+            )
+        };
+
         let unpadded = original.clone().to_tagged_vec().unwrap();
-        assert_eq!(pad_cose_sig(&mut original.clone(), None).unwrap(), unpadded);
+        assert_eq!(pad(&mut original.clone(), None).unwrap(), unpadded);
         assert_eq!(
-            pad_cose_sig(&mut original.clone(), Some(unpadded.len())).unwrap(),
+            pad(&mut original.clone(), Some(unpadded.len())).unwrap(),
             unpadded
         );
         // The existing implementation cannot fill the short-padding interval:
@@ -802,7 +894,7 @@ mod tests {
         for size in 0..unpadded.len() + PAD_OFFSET + 256 {
             if size != unpadded.len() {
                 assert!(matches!(
-                    pad_cose_sig(&mut original.clone(), Some(size)),
+                    pad(&mut original.clone(), Some(size)),
                     Err(CoseError::BoxSizeTooSmall)
                 ));
             }
@@ -817,7 +909,7 @@ mod tests {
             // latter currently rejects a first guess above the 16-bit boundary.
             if size >= unpadded.len() + PAD_OFFSET + 65536 {
                 assert!(matches!(
-                    pad_cose_sig(&mut input, Some(size)),
+                    pad(&mut input, Some(size)),
                     Err(CoseError::BoxSizeTooSmall)
                 ));
                 input
@@ -826,7 +918,7 @@ mod tests {
                     .push((Label::Text(PAD.into()), Value::Bytes(vec![0; 20])));
             }
 
-            let encoded = pad_cose_sig(&mut input, Some(size))
+            let encoded = pad(&mut input, Some(size))
                 .unwrap_or_else(|error| panic!("padding size {size}: {error}"));
             assert_eq!(encoded.len(), size);
             let decoded = CoseSign1::from_tagged_slice(&encoded).unwrap();

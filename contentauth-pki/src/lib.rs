@@ -34,9 +34,10 @@
 //! - **[OCSP mechanics](ocsp):** parse unverified claims, authenticate responder
 //!   signatures, and bind claims to a host-supplied leaf and issuer. Responder
 //!   authorization, freshness, signing-time policy, and acceptance remain host-side.
-//! - **[COSE verification](cose):** parse tagged Sign1, decode a host-selected
-//!   certificate header, and verify a payload using the signing certificate's key.
-//!   Parsing, signature validity, profile validity, and trust are distinct.
+//! - **[COSE mechanics](cose):** construct certificate-backed signing headers,
+//!   encode signing inputs/envelopes, normalize host-produced signatures, and
+//!   verify a payload using the signing certificate's key. Signer invocation
+//!   remains host-side; signature validity, profile validity, and trust are distinct.
 //!
 //! # Driving a workflow
 //!
@@ -56,7 +57,7 @@
 //!
 //! This crate is an unpublished experiment. Timestamp acquisition, cryptographic
 //! verification, X.509 mechanics, deterministic OCSP checks, and certificate-backed
-//! COSE verification are provided.
+//! COSE signing mechanics and verification are provided.
 //! Application role/policy selection, trust reporting, OCSP acquisition and
 //! acceptance, and COSE orchestration remain host-side.
 //! COSE is supporting machinery, not a general-purpose COSE environment.
