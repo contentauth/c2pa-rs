@@ -18,9 +18,10 @@ name = "c2pa_c"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["c2pa/openssl", "http", "add_thumbnails"]
+default = ["c2pa/openssl", "http", "add_thumbnails", "unstable_asset_io"]
 file_io = ["c2pa/file_io"]
 rust_native_crypto = ["c2pa/rust_native_crypto"]
+unstable_asset_io = ["c2pa/unstable_asset_io"]
 # HTTP and thumbnails: not enabled by default because reqwest pulls in wasm-bindgen-futures
 # (incompatible with -Z build-std=panic_abort on wasm32-unknown-emscripten).
 # Enable for native builds when you need HTTP or thumbnails.

@@ -21,7 +21,7 @@ At startup, each handler is instantiated, asked for its `supported_types()` (e.g
 
 ### Experimental asset-io adapter
 
-The `unstable_asset_io` feature routes BMFF, JPEG, PNG, SVG, RIFF, TIFF/DNG, MP3, FLAC,
+The default-enabled `unstable_asset_io` feature routes BMFF, JPEG, PNG, SVG, RIFF, TIFF/DNG, MP3, FLAC,
 GIF and standalone C2PA manifest formats through
 [`AssetIoAdapter`](./asset_io_adapter.rs); PDF uses it when `pdf` is also enabled.
 Other formats keep their built-in handlers. `TiffIO` still reads ARW and NEF, which

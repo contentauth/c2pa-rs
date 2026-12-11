@@ -608,6 +608,9 @@ mod tests {
 
     use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    use wasm_bindgen_test::wasm_bindgen_test;
+
     use super::open_structure;
     use crate::{
         assertion::AssertionBase,

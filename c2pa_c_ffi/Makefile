@@ -20,8 +20,8 @@ TARGET_DIR ?= ../target
 # Newer nightlies hit an async-drop query cycle in rasn. Keep the CI pins in sync.
 EMSCRIPTEN_TOOLCHAIN ?= nightly-2026-10-30
 
-CARGO_BUILD_FLAGS_EMSCRIPTEN = --release -p c2pa-c-ffi --no-default-features --features "rust_native_crypto,file_io"
-CARGO_BUILD_FLAGS = --release -p c2pa-c-ffi --no-default-features --features "rust_native_crypto, add_thumbnails, http, file_io"
+CARGO_BUILD_FLAGS_EMSCRIPTEN = --release -p c2pa-c-ffi --no-default-features --features "rust_native_crypto,file_io,unstable_asset_io"
+CARGO_BUILD_FLAGS = --release -p c2pa-c-ffi --no-default-features --features "rust_native_crypto, add_thumbnails, http, file_io, unstable_asset_io"
 
 IPHONEOS_DEPLOYMENT_TARGET ?= 15.0
 

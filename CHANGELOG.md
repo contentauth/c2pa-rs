@@ -9,6 +9,12 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ## [Unreleased]
 
+### Changed
+
+* The SDK and C FFI enable the `unstable_asset_io` handlers by default. C FFI
+  release builds and the repository's Wasm/WASI test configurations also enable
+  them. To retain the legacy handlers, see the [asset-io opt-out](docs/asset-io.md).
+
 ### Removed
 
 * C2PA v1 claim signing was removed in 0.93.0: signing with `claim_version` set to
