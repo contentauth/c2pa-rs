@@ -398,10 +398,10 @@ fn build_unprotected_header(
     };
 
     if !ocsp_vals.is_empty() {
-        let ocsp_vec = ocsp_vals.into_iter().map(Value::Bytes).collect();
-        let r_vals = vec![(Value::Text("ocspVals".to_string()), Value::Array(ocsp_vec))];
-
-        unprotected_h = unprotected_h.text_value("rVals".to_string(), Value::Map(r_vals));
+        unprotected_h = unprotected_h.text_value(
+            "rVals".to_string(),
+            contentauth_pki::sdk_compat::cose::ocsp_header(ocsp_vals),
+        );
     }
 
     // Build complete header.

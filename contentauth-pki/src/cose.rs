@@ -63,6 +63,7 @@ use x509_parser::{der_parser::oid, oid_registry::Oid, x509::AlgorithmIdentifier}
 
 use crate::x509::certificate::ParsedCertificate;
 
+pub mod headers;
 mod signing;
 
 pub use signing::{ContentType, SigningError, SigningHeader};
@@ -163,6 +164,14 @@ impl ParsedSign1 {
     /// Decoded embedded payload, without any authenticity guarantee.
     pub fn embedded_payload(&self) -> Option<&[u8]> {
         self.sign1.payload.as_deref()
+    }
+
+    /// Borrow the first response in the first `rVals` header, without validation.
+    ///
+    /// A malformed first header shadows later headers. Within its map, malformed
+    /// `ocspVals` entries are skipped; only each array's first value is considered.
+    pub fn ocsp_response(&self) -> Option<&[u8]> {
+        headers::ocsp_response(&self.sign1)
     }
 
     /// Decode the protected algorithm, including the SDK's accepted legacy labels.

@@ -25,8 +25,15 @@ The host supplies an encoded unprotected COSE header map to `to_tagged_vec`;
 structural decoding does not interpret timestamps, OCSP, or padding policy.
 The SDK retains signer/custom-provider invocation, sync/async v1/v2
 sequencing, timestamp acquisition, `Context`, JUMBF reservation estimates, and
-`pad`/`pad2` policy. Timestamp and OCSP COSE-header codecs remain SDK-side.
-The byte-oriented map boundary is provisional until those codecs move.
+`pad`/`pad2` policy. `cose::headers::TimestampContainer` encodes and decodes
+opaque timestamp tokens without enforcing token counts or interpreting DER.
+`cose::headers::countersignature_input` preserves exact protected bytes and
+byte-string payload encoding; `encode_ocsp_responses` preserves response order,
+duplicates, and empty values. `ParsedSign1::ocsp_response` borrows unverified
+stapled bytes. The SDK retains first-header/version selection, single-token
+acceptance, `sigTst` response versus `sigTst2` token selection, OCSP fetch
+precedence, and diagnostics. Narrow `sdk-compat` bridges operate directly on
+mutable legacy decoded headers without reparsing an envelope.
 These operations are pure deterministic encoding/conversion, not a new
 host-driven async workflow: there is no private callback state machine or
 executor. Existing timestamp acquisition continues to use
