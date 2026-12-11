@@ -542,8 +542,7 @@ mod tests {
         crypto::{
             cose::{
                 certificate_chain_from_sign1_for_sdk, cose_signer::tests::TestSigner,
-                get_ocsp_der_for_sdk as get_ocsp_der, signing_algorithm_from_sign1_for_sdk,
-                sigtst::cose_countersign_data, Verifier,
+                signing_algorithm_from_sign1_for_sdk, Verifier,
             },
             time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
         },
@@ -700,7 +699,10 @@ mod tests {
 
                     assert_eq!(
                         timestamped,
-                        &cose_countersign_data(&timestamp_payload, &sign1.protected)
+                        &contentauth_pki::sdk_compat::cose::countersignature_input(
+                            &sign1.protected,
+                            &timestamp_payload,
+                        )
                     );
                 }
             }
@@ -789,7 +791,10 @@ mod tests {
                 assert_signature(&encoded, signer.alg, &signer.certs, true);
                 let sign1 = CoseSign1::from_tagged_slice(&encoded).unwrap();
                 assert_eq!(sign1.protected.header.content_type, content_type);
-                assert_eq!(get_ocsp_der(&sign1), signer.ocsp);
+                assert_eq!(
+                    contentauth_pki::sdk_compat::cose::ocsp_response(&sign1),
+                    signer.ocsp.as_deref()
+                );
                 assert!(matches!(sign1.protected.header.rest[0].1, Value::Bytes(_)));
             }
         }

@@ -12,7 +12,9 @@
 // each license.
 
 use async_generic::async_generic;
-use contentauth_pki::cose::headers::TimestampContainer;
+use contentauth_pki::{
+    cose::headers::TimestampContainer, sdk_compat::cose::countersignature_input,
+};
 use coset::{cbor::value::Value, HeaderBuilder, Label, ProtectedHeader};
 use serde_bytes::ByteBuf;
 
@@ -149,7 +151,7 @@ pub(crate) fn parse_and_validate_sigtst(
     }
 
     for token in tst_container.tokens() {
-        let tbs = cose_countersign_data(data, p_header);
+        let tbs = countersignature_input(p_header, data);
 
         let tst_info_res = if _sync {
             verify_time_stamp(token, &tbs, ctp, validation_log, verify_trust)
@@ -167,12 +169,6 @@ pub(crate) fn parse_and_validate_sigtst(
     } else {
         Ok(tstinfos)
     }
-}
-
-/// Given an arbitrary message and a COSE protected header, generate the binary
-/// blob to be signed as part of the COSE signature.
-pub fn cose_countersign_data(data: &[u8], p_header: &ProtectedHeader) -> Vec<u8> {
-    contentauth_pki::sdk_compat::cose::countersignature_input(p_header, data)
 }
 
 /// Given a COSE [`ProtectedHeader`] and an arbitrary block of data, use the
@@ -198,7 +194,7 @@ pub(crate) fn add_sigtst_header(
     tss: TimeStampStorage,
     context: &crate::Context,
 ) -> Result<HeaderBuilder, CoseError> {
-    let sd = cose_countersign_data(data, p_header);
+    let sd = countersignature_input(p_header, data);
 
     let maybe_cts = if _sync {
         ts_provider.send_time_stamp_request(&sd, context)
@@ -459,7 +455,7 @@ mod tests {
             let token = build_token(
                 OID_SHA256,
                 MessageDigest::sha256(),
-                &cose_countersign_data(data, &protected),
+                &countersignature_input(&protected, data),
             );
             signer.timestamp = Some(crate::crypto::time_stamp::response_der(0, Some(&token)));
             assert_eq!(

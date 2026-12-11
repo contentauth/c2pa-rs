@@ -12,15 +12,13 @@
 // each license.
 
 use async_generic::async_generic;
+use contentauth_pki::sdk_compat::cose::ocsp_response;
 use coset::CoseSign1;
 
 use crate::{
     claim::Claim,
     cose_validator::{get_signing_info, get_signing_info_async},
-    crypto::cose::{
-        get_ocsp_der_for_sdk as get_ocsp_der, parse_cose_sign1_for_sdk as parse_cose_sign1,
-        CertificateInfo,
-    },
+    crypto::cose::{parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateInfo},
     error::Result,
     settings::Settings,
     status_tracker::{ErrorBehavior, StatusTracker},
@@ -89,6 +87,6 @@ impl Claim {
             Err(_) => return false,
         };
 
-        get_ocsp_der(&sign1).is_some()
+        ocsp_response(&sign1).is_some()
     }
 }

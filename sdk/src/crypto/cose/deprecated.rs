@@ -128,7 +128,7 @@ pub fn signing_time_from_sign1(
     note = "Use high-level SDK validation for revocation reporting; raw OCSP-header extraction has no replacement SDK API. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
 pub fn get_ocsp_der(sign1: &CoseSign1) -> Option<Vec<u8>> {
-    ocsp::get_ocsp_der(sign1)
+    contentauth_pki::sdk_compat::cose::ocsp_response(sign1).map(<[u8]>::to_vec)
 }
 
 /// Extract and validate OCSP status under the SDK's configured policy.
