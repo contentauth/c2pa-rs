@@ -855,6 +855,9 @@ pub mod validation_codes {
     /// Any corresponding URL should point to a C2PA assertion.
     pub const ASSERTION_COLLECTIONHASH_MATCH: &str = "assertion.collectionHash.match";
 
+    /// Every located part of a multi-part asset matches its referenced hash assertion.
+    pub const ASSERTION_MULTI_ASSET_HASH_MATCH: &str = "assertion.multiAssetHash.match";
+
     /// A non-embedded (remote) assertion was accessible at the time of
     /// validation.
     ///
@@ -1443,6 +1446,16 @@ pub mod validation_codes {
     /// Any corresponding URL should point to a C2PA assertion box.
     pub const ASSERTION_COLLECTIONHASH_MALFORMED: &str = "assertion.collectionHash.malformed";
 
+    /// A multi-asset hash assertion or its part locators are malformed.
+    pub const ASSERTION_MULTI_ASSET_HASH_MALFORMED: &str = "assertion.multiAssetHash.malformed";
+
+    /// A required part of a multi-part asset cannot be located.
+    pub const ASSERTION_MULTI_ASSET_HASH_MISSING_PART: &str =
+        "assertion.multiAssetHash.missingPart";
+
+    /// A located part is truncated or does not match its referenced hash assertion.
+    pub const ASSERTION_MULTI_ASSET_HASH_MISMATCH: &str = "assertion.multiAssetHash.mismatch";
+
     /// The ingredient assertion was incomplete.
     ///
     /// Any corresponding URL should point to a C2PA assertion box.
@@ -1527,6 +1540,7 @@ pub mod validation_codes {
             | ASSERTION_ACCESSIBLE
             | ASSERTION_BOXHASH_MATCH
             | ASSERTION_COLLECTIONHASH_MATCH
+            | ASSERTION_MULTI_ASSET_HASH_MATCH
             | INGREDIENT_MANIFEST_VALIDATED
             | INGREDIENT_MANIFEST_MISSING
             | INGREDIENT_CLAIM_SIGNATURE_VALIDATED
