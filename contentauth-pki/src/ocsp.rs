@@ -65,12 +65,6 @@ pub enum DiscoveryError {
     MalformedAuthorityInfoAccess,
 }
 
-/// Compatibility wrapper for [`ParsedCertificate::ocsp_responder_uris`].
-#[deprecated(note = "Use ParsedCertificate::ocsp_responder_uris")]
-pub fn responder_uris(certificate: &ParsedCertificate<'_>) -> Result<Vec<String>, DiscoveryError> {
-    certificate.ocsp_responder_uris()
-}
-
 impl ParsedCertificate<'_> {
     /// Return OCSP URI facts in certificate order, preserving duplicates.
     ///
@@ -899,11 +893,6 @@ mod tests {
             let parsed = ParsedCertificate::parse(&der, true)?;
 
             assert_eq!(parsed.ocsp_responder_uris(), expected);
-
-            #[allow(deprecated)]
-            let compatibility_result = responder_uris(&parsed);
-
-            assert_eq!(compatibility_result, expected);
         }
 
         certificate.tbs_certificate.extensions = Some(vec![aia.clone(), aia]);

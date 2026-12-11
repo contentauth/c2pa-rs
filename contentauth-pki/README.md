@@ -164,8 +164,7 @@ Request construction does not enforce issuer linkage or certificate policy. Requ
 inputs must contain a complete certificate without trailing bytes, matching
 the pinned main migration; discovery retains the opaque certificate parser's
 trailing-byte compatibility through the explicit SDK certificate parsing bridge.
-Normal certificate parsing is strict. The deprecated `ocsp::responder_uris`
-function remains as a compatibility wrapper around the receiver method.
+Normal certificate parsing is strict.
 Request bytes for canonical fixtures are unchanged.
 `RequestError` distinguishes malformed subject, malformed issuer, and encoding
 failures. Both new error enums are non-exhaustive.
