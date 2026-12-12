@@ -622,6 +622,7 @@ impl Store {
     fn get_assertion_from_jumbf_store(
         claim: &Claim,
         assertion_box: &JUMBFSuperBox,
+        source: &[u8],
         check_for_legacy_assertion: bool,
         validation_log: &mut StatusTracker,
     ) -> Result<ClaimAssertion> {
@@ -653,6 +654,7 @@ impl Store {
 
         // get salt value if set
         let salt = assertion_desc_box.get_salt();
+        let hash = hash_by_alg(&alg, assertion_box.original_payload(source)?, None);
 
         let result = match assertion_desc_box.uuid().as_ref() {
             CAI_JSON_ASSERTION_UUID => {
@@ -678,7 +680,6 @@ impl Store {
                     )?;
                 }
 
-                let hash = Claim::calc_assertion_box_hash(&label, &assertion, salt.clone(), &alg)?;
                 Ok(ClaimAssertion::new(
                     assertion,
                     instance,
@@ -698,7 +699,6 @@ impl Store {
                 let media_type = ef_box.media_type();
                 let assertion =
                     Assertion::from_data_binary(&raw_label, &media_type, data_box.data());
-                let hash = Claim::calc_assertion_box_hash(&label, &assertion, salt.clone(), &alg)?;
                 Ok(ClaimAssertion::new(
                     assertion,
                     instance,
@@ -730,7 +730,6 @@ impl Store {
                     )?;
                 }
 
-                let hash = Claim::calc_assertion_box_hash(&label, &assertion, salt.clone(), &alg)?;
                 Ok(ClaimAssertion::new(
                     assertion,
                     instance,
@@ -767,7 +766,6 @@ impl Store {
                     }
                 }
 
-                let hash = Claim::calc_assertion_box_hash(&label, &assertion, salt.clone(), &alg)?;
                 Ok(ClaimAssertion::new(
                     assertion,
                     instance,
@@ -952,8 +950,11 @@ impl Store {
 
     fn manifest_map<'a>(sb: &'a JUMBFSuperBox) -> Result<HashMap<String, ManifestInfo<'a>>> {
         let mut box_info: HashMap<String, ManifestInfo<'a>> = HashMap::new();
-        for i in 0..sb.data_box_count() {
-            let sbox = sb.data_box_as_superbox(i).ok_or(Error::JumbfBoxNotFound)?;
+        for child in sb.content_boxes() {
+            let sbox = child
+                .as_any()
+                .downcast_ref::<JUMBFSuperBox>()
+                .ok_or(Error::JumbfBoxNotFound)?;
             let desc_box = sbox.desc_box();
 
             let label = desc_box.uuid();
@@ -1023,12 +1024,13 @@ impl Store {
             return Err(Error::InvalidClaim(InvalidClaimError::C2paBlockNotFound));
         }
 
-        let num_stores = cai_block.data_box_count();
-        for idx in 0..num_stores {
+        for child in cai_block.super_box().content_boxes() {
             let store_box = CAIManifest::from(
-                cai_block
-                    .data_box_as_superbox(idx)
+                child
+                    .as_any()
+                    .downcast_ref::<JUMBFSuperBox>()
                     .ok_or(Error::JumbfBoxNotFound)?,
+                buffer,
                 max_manifest_size,
             )?;
             let cai_store_box = store_box.super_box();
@@ -1056,9 +1058,10 @@ impl Store {
 
             // make sure there are not multiple claim boxes
             let mut claim_box_cnt = 0;
-            for i in 0..cai_store_box.data_box_count() {
-                let sbox = cai_store_box
-                    .data_box_as_superbox(i)
+            for child in cai_store_box.content_boxes() {
+                let sbox = child
+                    .as_any()
+                    .downcast_ref::<JUMBFSuperBox>()
                     .ok_or(Error::JumbfBoxNotFound)?;
                 let desc_box = sbox.desc_box();
 
@@ -1154,7 +1157,7 @@ impl Store {
             // check box contents
             if claim_desc_box.uuid() == CAI_CLAIM_UUID {
                 // must be have only one claim
-                if claim_superbox.data_box_count() > 1 {
+                if claim_superbox.content_boxes().count() > 1 {
                     return Err(Error::InvalidClaim(InvalidClaimError::DuplicateClaimBox {
                         label: claim_desc_box.label(),
                     }));
@@ -1274,7 +1277,7 @@ impl Store {
                 ))?
                 .sbox;
 
-            let num_assertions = assertion_store_box.data_box_count();
+            let num_assertions = assertion_store_box.content_boxes().count();
 
             // Reject manifests that embed more assertions than the configured limit to
             // prevent unbounded memory and CPU consumption on untrusted input.
@@ -1286,15 +1289,17 @@ impl Store {
 
             // loop over all assertions in assertion store...
             let mut check_for_legacy_assertion = true;
-            for idx in 0..num_assertions {
-                let assertion_box = assertion_store_box
-                    .data_box_as_superbox(idx)
+            for child in assertion_store_box.content_boxes() {
+                let assertion_box = child
+                    .as_any()
+                    .downcast_ref::<JUMBFSuperBox>()
                     .ok_or(Error::JumbfBoxNotFound)?;
 
                 // Add assertions to claim after validation
                 match Store::get_assertion_from_jumbf_store(
                     &claim,
                     assertion_box,
+                    store_box.source_bytes(),
                     check_for_legacy_assertion,
                     validation_log,
                 ) {
@@ -1320,7 +1325,6 @@ impl Store {
             // load vc_store if available
             if let Some(mi) = manifest_boxes.get(CAI_VERIFIABLE_CREDENTIALS_STORE_UUID) {
                 let vc_store = mi.sbox;
-                let num_vcs = vc_store.data_box_count();
 
                 // VC stores should not be in a 2.x claim
                 if claim.version() > 1 {
@@ -1329,9 +1333,10 @@ impl Store {
                     )));
                 }
 
-                for idx in 0..num_vcs {
-                    let vc_box = vc_store
-                        .data_box_as_superbox(idx)
+                for child in vc_store.content_boxes() {
+                    let vc_box = child
+                        .as_any()
+                        .downcast_ref::<JUMBFSuperBox>()
                         .ok_or(Error::JumbfBoxNotFound)?;
                     let vc_json = vc_box
                         .data_box_as_json_box(0)
@@ -1343,19 +1348,22 @@ impl Store {
                         .map_err(|_| InvalidClaimError::VerifiableCredentialStoreInvalid)?;
 
                     let salt = vc_desc_box.get_salt();
-
-                    claim.put_verifiable_credential(&json_str, salt)?;
+                    let hash = hash_by_alg(
+                        claim.alg(),
+                        vc_box.original_payload(store_box.source_bytes())?,
+                        None,
+                    );
+                    claim.put_verifiable_credential(&json_str, salt, &hash)?;
                 }
             }
 
             // load databox store if available
             if let Some(mi) = manifest_boxes.get(CAI_DATABOXES_STORE_UUID) {
                 let databox_store = mi.sbox;
-                let num_databoxes = databox_store.data_box_count();
-
-                for idx in 0..num_databoxes {
-                    let db_box = databox_store
-                        .data_box_as_superbox(idx)
+                for child in databox_store.content_boxes() {
+                    let db_box = child
+                        .as_any()
+                        .downcast_ref::<JUMBFSuperBox>()
                         .ok_or(Error::JumbfBoxNotFound)?;
                     let db_cbor = db_box
                         .data_box_as_cbor_box(0)
@@ -1364,8 +1372,12 @@ impl Store {
                     let label = db_desc_box.label();
 
                     let salt = db_desc_box.get_salt();
-
-                    claim.put_databox(&label, db_cbor.cbor(), salt)?;
+                    let hash = hash_by_alg(
+                        claim.alg(),
+                        db_box.original_payload(store_box.source_bytes())?,
+                        None,
+                    );
+                    claim.put_databox(&label, db_cbor.cbor(), salt, &hash)?;
                 }
             }
 
@@ -1374,8 +1386,16 @@ impl Store {
             store.manifest_box_hash_cache.insert(
                 claim.label().to_owned(),
                 (
-                    Store::calc_manifest_box_hash(&claim, None, claim.alg())?,
-                    Claim::calc_sig_box_hash(&claim, claim.alg())?,
+                    hash_by_alg(
+                        claim.alg(),
+                        cai_store_box.original_payload(store_box.source_bytes())?,
+                        None,
+                    ),
+                    hash_by_alg(
+                        claim.alg(),
+                        sig_superbox.original_payload(store_box.source_bytes())?,
+                        None,
+                    ),
                 ),
             );
 

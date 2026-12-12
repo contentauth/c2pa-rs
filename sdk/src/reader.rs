@@ -1660,7 +1660,9 @@ pub mod tests {
         let db_cbor = c2pa_cbor::to_vec(&malicious_databox).unwrap();
 
         let mut claim = Claim::new("test", None, 1);
-        claim.put_databox("../../../evil", &db_cbor, None).unwrap();
+        claim
+            .put_databox("../../../evil", &db_cbor, None, &[])
+            .unwrap();
 
         let mut store = Store::new();
         store.commit_claim(claim).unwrap();
