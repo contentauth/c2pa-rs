@@ -32,6 +32,7 @@ use crate::{
     },
     crypto::cose::{parse_cose_sign1, CertificateInfo, CertificateTrustPolicy},
     error::{Error, Result},
+    hashed_uri::HashedUri,
     jumbf,
     jumbf::labels::{
         assertion_label_from_uri, manifest_label_from_uri, manifest_label_to_parts,
@@ -41,6 +42,7 @@ use crate::{
     read_seek::ReadSeek,
     resource_store::UriOrResource,
     settings::Settings,
+    spec_versions::C2PA_VALIDATOR_VERSION,
     status_tracker::StatusTracker,
     store::StoreValidationInfo,
     utils::hash_utils::{vec_compare, HashRange},
@@ -48,6 +50,22 @@ use crate::{
 };
 
 pub(super) const LEGACY_WATERMARKED_ACTION: &str = "c2pa.watermarked";
+
+/// Outcome of validating a `hashed_uri` against the box it references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReferenceStatus {
+    /// The referenced box was found and its hash matches.
+    Matched,
+    /// The referenced box was redacted, so there is nothing to compare.
+    Redacted,
+    /// The referenced box could not be located.
+    Missing,
+    /// The referenced box was found, but its hash does not match.
+    Mismatched,
+    /// The referenced data box was found, but the reference names a different hash algorithm
+    /// than the one it was parsed with, and its bytes are no longer available to rehash.
+    Unverifiable,
+}
 
 /// Failure codes that reject a claim because of its signing credential, before
 /// the claim signature itself is validated.
@@ -158,6 +176,28 @@ impl Claim {
             .failure(validation_log, Error::ClaimMissingSignatureBox)?;
         }
         Ok(())
+    }
+
+    /// Whether the claim was signed against a spec version other than the one this SDK
+    /// validates against ([`C2PA_VALIDATOR_VERSION`]), or declares none.
+    ///
+    /// Each spec version brings its own validation rules, and the rules enforced here are those
+    /// of the validator version, so a claim is held to them in full only when it declares that
+    /// version (compared by major and minor). A claim that declares no version, or one that
+    /// cannot be parsed, is legacy. The declared version is read as in
+    /// [`Self::requires_absolute_signature_uri`].
+    fn is_legacy_spec(claim: &Claim) -> bool {
+        fn major_minor(version: &str) -> Option<(u64, u64)> {
+            let mut parts = version.split('.').map(|p| p.trim().parse::<u64>());
+            let major = parts.next()?.ok()?;
+            let minor = parts.next().map_or(Some(0), Result::ok)?;
+            Some((major, minor))
+        }
+
+        match claim.spec_version().or(claim.spec_version.as_ref()) {
+            Some(declared) => major_minor(declared) != major_minor(C2PA_VALIDATOR_VERSION),
+            None => true,
+        }
     }
 
     /// Whether the claim declares Spec 2.3 or later, which requires an absolute `signature` URI.
@@ -361,9 +401,8 @@ impl Claim {
         )
     }
 
-    // Perform 2.x action validation check, hashed URI references are only checked
-    // to be present and to be valild references an actual manifest store object.
-    //The hashed uri's hashes are are validated as part of the Claim assertions check.
+    // Validate action ingredient references against the claim's hashed URIs,
+    // whose hashes are validated against assertion contents separately.
     pub(super) fn verify_actions(
         claim: &Claim,
         svi: &StoreValidationInfo<'_>,
@@ -523,7 +562,7 @@ impl Claim {
             }
             // check top level icons
             if !icons.is_empty() {
-                Claim::verify_icons(claim, &label, &icons, validation_log)?;
+                Claim::verify_icons(claim, svi, &label, &icons, validation_log)?;
             }
 
             for (action_index, action) in actions.actions().iter().enumerate() {
@@ -581,6 +620,28 @@ impl Claim {
                         validation_log,
                         Error::ValidationRule("created or opened must be first action".into()),
                     )?;
+                }
+
+                if let Some(params) = action.parameters() {
+                    for reference in params
+                        .ingredient
+                        .iter()
+                        .chain(params.ingredients.iter().flatten())
+                    {
+                        // A reference that does not resolve is left to the ingredient checks
+                        // below, which report it as assertion.action.ingredientMismatch.
+                        let status = Self::check_hashed_uri(claim, svi, reference);
+                        if status == ReferenceStatus::Mismatched {
+                            Self::log_reference_status(
+                                claim,
+                                settings,
+                                &label,
+                                reference,
+                                status,
+                                validation_log,
+                            );
+                        }
+                    }
                 }
 
                 // 2.b rules
@@ -972,13 +1033,27 @@ impl Claim {
                         } else {
                             manifest_label_from_uri(&url).as_deref() == Some(claim.label())
                         };
-                        let assertion = if in_current_manifest {
+                        // 2.f.ii.E a redacted assertion (which may have been removed) is recorded
+                        //          rather than resolved
+                        let redacted = in_current_manifest
+                            && svi
+                                .redactions
+                                .contains(&to_absolute_uri(claim.label(), &url));
+                        let assertion = if in_current_manifest && !redacted {
                             claim.get_claim_assertion(&target_label, instance)
                         } else {
                             None
                         };
 
-                        if assertion.is_none() {
+                        if redacted {
+                            log_item!(
+                                url.clone(),
+                                format!("relatedAssertions reference has been redacted: {url}"),
+                                "verify_actions"
+                            )
+                            .validation_status(validation_status::ASSERTION_REDACTED)
+                            .informational(validation_log);
+                        } else if assertion.is_none() {
                             log_item!(
                                 url.clone(),
                                 format!("relatedAssertions reference could not be resolved within the current manifest: {url}"),
@@ -991,6 +1066,19 @@ impl Claim {
                                 format!("relatedAssertions reference could not be resolved within the current manifest: {url}"),
                                 ),
                             );
+                        } else {
+                            // 2.f.ii.A validate the hashed URI itself
+                            let status = Self::check_hashed_uri(claim, svi, related);
+                            if status == ReferenceStatus::Mismatched {
+                                Self::log_reference_status(
+                                    claim,
+                                    settings,
+                                    &label,
+                                    related,
+                                    status,
+                                    validation_log,
+                                );
+                            }
                         }
 
                         // 2.f.ii.D If the referenced assertion is of of type c2pa.ingredients,
@@ -1025,7 +1113,7 @@ impl Claim {
                     }
                 }
                 if !icons.is_empty() {
-                    Claim::verify_icons(claim, &label, &icons, validation_log)?;
+                    Claim::verify_icons(claim, svi, &label, &icons, validation_log)?;
                 }
 
                 // check watermarks for required softbinding
@@ -1056,12 +1144,13 @@ impl Claim {
         Ok(())
     }
 
-    /// Checks that each icon is a hashed URI that resolves within `claim`.
+    /// Checks that each icon is a hashed URI that resolves to a box whose hash it matches.
     ///
     /// `source_uri` is the JUMBF URI of the claim or assertion containing the icons, used to
     /// locate failures for icons that have no hashed URI of their own.
     fn verify_icons(
         claim: &Claim,
+        svi: &StoreValidationInfo,
         source_uri: &str,
         icon_uris: &[&UriOrResource],
         validation_log: &mut StatusTracker,
@@ -1080,33 +1169,134 @@ impl Claim {
                     continue;
                 }
             };
-            // make sure the icon uri is valid
-            let (label, instance) = Claim::assertion_label_from_link(&icon.url());
-            if let Some(ca) = claim.get_claim_assertion(&label, instance) {
-                // verify the hashes match
-                if !vec_compare(ca.hash(), &icon.hash()) {
+            match Self::check_hashed_uri(claim, svi, icon) {
+                ReferenceStatus::Missing => {
+                    log_item!(icon.url(), "could not resolve icon address", "verify_icons")
+                        .validation_status(validation_status::HASHED_URI_MISSING)
+                        .failure(validation_log, Error::AssertionMissing { url: icon.url() })?;
+                }
+                ReferenceStatus::Mismatched => {
                     log_item!(
                         icon.url(),
-                        format!("hash does not match assertion data: {}", icon.url()),
+                        format!("hash does not match icon data: {}", icon.url()),
                         "verify_icons"
                     )
-                    .validation_status(validation_status::ASSERTION_HASHEDURI_MISMATCH)
+                    .validation_status(validation_status::HASHED_URI_MISMATCH)
                     .failure(
                         validation_log,
-                        Error::HashMismatch(format!("Assertion hash failure: {}", icon.url(),)),
+                        Error::HashMismatch(format!("icon hash failure: {}", icon.url())),
                     )?;
                 }
-            } else if claim.get_databox(icon).is_some() {
-                // We have a databox with this icon
-                // todo: check the hash on the databox?
-                continue;
-            } else {
-                log_item!(icon.url(), "could not resolve icon address", "verify_icons")
-                    .validation_status(validation_status::ASSERTION_MISSING)
-                    .failure(validation_log, Error::AssertionMissing { url: icon.url() })?;
+                ReferenceStatus::Matched
+                | ReferenceStatus::Redacted
+                | ReferenceStatus::Unverifiable => {}
             }
         }
         Ok(())
+    }
+
+    /// Validates a `hashed_uri` per "Validation of References" (C2PA 2.5 §14.10.4.3).
+    ///
+    /// The reference is resolved to the assertion or data box it names, in `claim` or in another
+    /// manifest in `svi`, and its hash is compared with that box's. Box hashes are computed once,
+    /// when the manifest is parsed, and reused here; an assertion is only hashed again when the
+    /// reference names a different algorithm than the one it was parsed with.
+    fn check_hashed_uri(
+        claim: &Claim,
+        svi: &StoreValidationInfo,
+        reference: &HashedUri,
+    ) -> ReferenceStatus {
+        let uri = to_absolute_uri(claim.label(), &reference.url());
+        if svi.redactions.contains(&uri) {
+            return ReferenceStatus::Redacted;
+        }
+        let target = match manifest_label_from_uri(&uri) {
+            Some(label) if label == claim.label() => claim,
+            Some(label) => match svi.manifest_map.get(&label) {
+                Some(target) => *target,
+                None => return ReferenceStatus::Missing,
+            },
+            None => return ReferenceStatus::Missing,
+        };
+        // The algorithm is the reference's own, or else that of the claim containing it.
+        let alg = reference.alg().unwrap_or_else(|| claim.alg().to_owned());
+
+        if uri.contains(jumbf::labels::DATABOXES) {
+            let Some((stored, _)) = target
+                .databoxes()
+                .iter()
+                .find(|(stored, _)| to_absolute_uri(target.label(), &stored.url()) == uri)
+            else {
+                return ReferenceStatus::Missing;
+            };
+            // Only the hash computed at parse time is kept for a data box, not its bytes.
+            if stored.alg().as_deref().unwrap_or(target.alg()) != alg {
+                return ReferenceStatus::Unverifiable;
+            }
+            return if vec_compare(&stored.hash(), &reference.hash()) {
+                ReferenceStatus::Matched
+            } else {
+                ReferenceStatus::Mismatched
+            };
+        }
+
+        if !uri.contains(jumbf::labels::ASSERTIONS) {
+            return ReferenceStatus::Missing;
+        }
+        let (label, instance) = Claim::assertion_label_from_link(&uri);
+        let Some(ca) = target.get_claim_assertion(&label, instance) else {
+            return ReferenceStatus::Missing;
+        };
+        let matches = if ca.hash_alg() == alg {
+            vec_compare(ca.hash(), &reference.hash())
+        } else {
+            Claim::calc_assertion_box_hash(&ca.label(), ca.assertion(), ca.salt().clone(), &alg)
+                .is_ok_and(|hash| vec_compare(&hash, &reference.hash()))
+        };
+        if matches {
+            ReferenceStatus::Matched
+        } else {
+            ReferenceStatus::Mismatched
+        }
+    }
+
+    /// Logs a missing or mismatched reference found by [`Self::check_hashed_uri`] at `location`,
+    /// the JUMBF URI of the assertion holding it.
+    ///
+    /// The failure is softened to informational for a legacy claim while
+    /// `verify.lenient_legacy_validation` is set, since earlier versions of this SDK could write
+    /// stale references.
+    fn log_reference_status(
+        claim: &Claim,
+        settings: &Settings,
+        location: &str,
+        reference: &HashedUri,
+        status: ReferenceStatus,
+        validation_log: &mut StatusTracker,
+    ) {
+        let (code, msg) = match status {
+            ReferenceStatus::Missing => (
+                validation_status::HASHED_URI_MISSING,
+                format!("hashed URI could not be resolved: {}", reference.url()),
+            ),
+            ReferenceStatus::Mismatched => (
+                validation_status::HASHED_URI_MISMATCH,
+                format!(
+                    "hashed URI does not match the data it references: {}",
+                    reference.url()
+                ),
+            ),
+            ReferenceStatus::Matched
+            | ReferenceStatus::Redacted
+            | ReferenceStatus::Unverifiable => return,
+        };
+        let item =
+            log_item!(location.to_owned(), msg.clone(), "check_hashed_uri").validation_status(code);
+        if settings.verify.lenient_legacy_validation && Self::is_legacy_spec(claim) {
+            item.informational(validation_log);
+        } else {
+            item.failure_no_throw(validation_log, Error::ValidationRule(msg));
+        }
     }
 
     /// Classifies a hash-verification failure into its format's `malformed`
@@ -1800,7 +1990,28 @@ impl Claim {
                 }
             }
             if !icons.is_empty() {
-                Claim::verify_icons(claim, &claim.to_claim_uri(), &icons, validation_log)?;
+                Claim::verify_icons(claim, svi, &claim.to_claim_uri(), &icons, validation_log)?;
+            }
+        }
+
+        // Ingredient thumbnail and data references. activeManifest and claimSignature are
+        // validated with the ingredients themselves.
+        for ingredient_assertion in claim.ingredient_assertions() {
+            let Ok(ingredient) = Ingredient::from_assertion(ingredient_assertion.assertion())
+            else {
+                continue; // reported by the ingredient checks
+            };
+            let location = to_assertion_uri(claim.label(), &ingredient_assertion.label());
+            for reference in ingredient.thumbnail.iter().chain(ingredient.data.iter()) {
+                let status = Self::check_hashed_uri(claim, svi, reference);
+                Self::log_reference_status(
+                    claim,
+                    context.settings(),
+                    &location,
+                    reference,
+                    status,
+                    validation_log,
+                );
             }
         }
 

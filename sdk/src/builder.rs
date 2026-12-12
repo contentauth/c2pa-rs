@@ -462,6 +462,11 @@ pub struct Builder {
     // Accumulator to assist with hashing mdat bytes for BmffHash assertions.
     #[serde(skip)]
     bmff_hasher: MerkleAccumulator,
+
+    // Salts of the assertions of the claim this builder was restored from, by assertion label.
+    // Unchanged assertions then hash as they did before, keeping references to them valid.
+    #[serde(skip)]
+    pub(crate) salt_hints: HashMap<String, crate::claim::SaltHint>,
 }
 
 impl AsRef<Builder> for Builder {
@@ -1635,7 +1640,8 @@ impl Builder {
                 self.claim_version().into(),
             ),
         }
-        .with_context(self.context.clone());
+        .with_context(self.context.clone())
+        .with_salt_hints(self.salt_hints.clone());
 
         // add claim generator info to claim and resolve icons
         for info in &claim_generator_info {
@@ -13731,5 +13737,167 @@ mod tests {
         assert!(has(results.failure(), SIGNING_CREDENTIAL_REVOKED));
         assert!(!has(results.success(), SIGNING_CREDENTIAL_TRUSTED));
         assert!(!has(results.success(), CLAIM_SIGNATURE_VALIDATED));
+    }
+
+    // Strict, so a stale action reference fails `sign()`. The Builder declares no spec version,
+    // which would otherwise count as legacy and be softened.
+    fn archive_context() -> Result<Arc<Context>> {
+        let settings = Settings::new()
+            .with_value("builder.generate_c2pa_archive", true)?
+            .with_value("verify.lenient_legacy_validation", false)?;
+        Ok(Context::new().with_settings(settings)?.into_shared())
+    }
+
+    fn opened_by_id(id: &str) -> Result<Action> {
+        Action::new(c2pa_action::OPENED).set_parameter("ingredientIds", vec![id])
+    }
+
+    fn sign_jpeg(builder: &mut Builder) -> Result<Vec<u8>> {
+        let signer = test_signer(SigningAlg::Ps256);
+        let mut dest = Cursor::new(Vec::new());
+        builder.sign(
+            signer.as_ref(),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+            &mut dest,
+        )?;
+        Ok(dest.into_inner())
+    }
+
+    fn parent_ingredient_json(label: &str) -> String {
+        json!({ "title": "ingredient", "relationship": "parentOf", "label": label }).to_string()
+    }
+
+    // A builder with a parent ingredient and an opened action for it, written to a builder archive
+    // and restored.
+    fn restored_builder(context: &Arc<Context>, hash_alg: Option<&str>) -> Result<Builder> {
+        let mut builder = Builder::from_shared_context(context);
+        builder.definition.hash_alg = hash_alg.map(str::to_string);
+        builder.add_ingredient_from_stream(
+            parent_ingredient_json("i"),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+        )?;
+        builder.add_action(opened_by_id("i")?)?;
+
+        let mut archive = Cursor::new(Vec::new());
+        builder.to_archive(&mut archive)?;
+        archive.rewind()?;
+        Builder::from_shared_context(context).with_archive(archive)
+    }
+
+    #[test]
+    fn test_action_hashes_after_ingredient_archive_roundtrip() -> Result<()> {
+        let context = archive_context()?;
+
+        let mut producer = Builder::from_shared_context(&context);
+        producer.add_ingredient_from_stream(
+            parent_ingredient_json("i"),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE),
+        )?;
+        let mut archive = Cursor::new(Vec::new());
+        producer.write_ingredient_archive("i", &mut archive)?;
+
+        let mut builder = Builder::from_shared_context(&context);
+        builder.add_ingredient_from_archive(&mut Cursor::new(archive.into_inner()))?;
+        builder.add_action(opened_by_id("i")?)?;
+
+        sign_jpeg(&mut builder)?;
+        Ok(())
+    }
+
+    // The action is authored before archiving, so the archived claim already holds a hashed-URI
+    // reference, which must survive the restore.
+    #[test]
+    fn test_action_hashes_after_builder_archive_roundtrip() -> Result<()> {
+        let context = archive_context()?;
+        sign_jpeg(&mut restored_builder(&context, None)?)?;
+        Ok(())
+    }
+
+    // A non-default claim hash algorithm is restored into the definition; the default is not.
+    #[test]
+    fn test_restored_builder_keeps_non_default_hash_alg() -> Result<()> {
+        let context = archive_context()?;
+        for hash_alg in [None, Some("sha384")] {
+            let mut restored = restored_builder(&context, hash_alg)?;
+            assert_eq!(restored.definition.hash_alg.as_deref(), hash_alg);
+            sign_jpeg(&mut restored)?;
+        }
+        Ok(())
+    }
+
+    // Editing a restored ingredient invalidates its existing action references.
+    #[test]
+    fn test_action_reference_rejects_restored_ingredient_changes() -> Result<()> {
+        let context = archive_context()?;
+        let mut restored = restored_builder(&context, None)?;
+        restored.definition.ingredients[0].set_title("edited after restore");
+        let err = sign_jpeg(&mut restored)
+            .expect_err("a changed ingredient must invalidate the restored action reference");
+        assert!(
+            matches!(&err, Error::InvalidManifest(results) if results
+                .active_manifest()
+                .expect("active manifest validation results")
+                .failure()
+                .iter()
+                .any(|s| s.code() == crate::validation_status::HASHED_URI_MISMATCH)),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    // A different ingredient that takes over the label of a removed one is not what the restored
+    // action referenced, so the reference must not be re-pointed at it.
+    #[test]
+    fn test_action_reference_not_repointed_to_replacement_ingredient() -> Result<()> {
+        let context = archive_context()?;
+        let mut restored = restored_builder(&context, None)?;
+        restored.definition.ingredients.clear();
+        restored.add_ingredient_from_stream(
+            json!({ "title": "replacement", "relationship": "parentOf", "label": "replacement" })
+                .to_string(),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+        )?;
+
+        let err = sign_jpeg(&mut restored)
+            .expect_err("a stale action reference should fail verification after signing");
+        let failures = match &err {
+            Error::InvalidManifest(results) => results
+                .active_manifest()
+                .map(|m| m.failure().to_vec())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        assert!(
+            failures
+                .iter()
+                .any(|s| s.code() == crate::validation_status::HASHED_URI_MISMATCH),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    // Signed asset -> Reader -> into_builder -> sign again.
+    #[test]
+    fn test_action_hashes_after_reader_into_builder() -> Result<()> {
+        let context = archive_context()?;
+
+        let mut builder = Builder::from_shared_context(&context);
+        builder.add_ingredient_from_stream(
+            parent_ingredient_json("i"),
+            "image/jpeg",
+            &mut Cursor::new(TEST_IMAGE_CLEAN),
+        )?;
+        builder.add_action(opened_by_id("i")?)?;
+        let first = sign_jpeg(&mut builder)?;
+
+        let mut rebuilt = Reader::from_shared_context(&context)
+            .with_stream("image/jpeg", Cursor::new(first))?
+            .into_builder()?;
+        sign_jpeg(&mut rebuilt)?;
+        Ok(())
     }
 }

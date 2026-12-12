@@ -1128,6 +1128,24 @@ impl Reader {
                 builder.definition.thumbnail = manifest.thumbnail_ref().cloned();
                 builder.definition.redactions = manifest.redactions.take();
                 let ingredients = std::mem::take(&mut manifest.ingredients);
+                // Keep the restored claim's salts so unchanged assertions hash as they did.
+                if let Some(claim) = self.store.get_claim(label) {
+                    builder.salt_hints = claim
+                        .claim_assertion_store()
+                        .iter()
+                        .map(|ca| {
+                            let hint = crate::claim::SaltHint {
+                                salt: ca.salt().clone(),
+                                hash: ca.hash().to_vec(),
+                            };
+                            (ca.label(), hint)
+                        })
+                        .collect();
+                    // Only a non-default algorithm is recorded, as the default is implied.
+                    if claim.alg() != crate::claim::BUILD_HASH_ALG {
+                        builder.definition.hash_alg = Some(claim.alg().to_string());
+                    }
+                }
                 for mut ingredient in ingredients {
                     ingredient.set_store_resolver(Arc::clone(&self.store));
                     add_reader_validation(

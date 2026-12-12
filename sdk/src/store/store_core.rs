@@ -265,11 +265,6 @@ impl Store {
     }
 
     // remove a claim from the store
-    pub(crate) fn remove_claim(&mut self, label: &str) -> Option<Claim> {
-        self.claims.retain(|l| l != label);
-        self.claims_map.remove(label)
-    }
-
     /// Add a new Claim to this Store. The function
     /// will return the label of the claim.
     pub fn commit_claim(&mut self, mut claim: Claim) -> Result<String> {
@@ -1946,6 +1941,8 @@ impl Store {
 
         let mut to_both = Vec::new();
         let mut to_remove_from_incoming = Vec::new();
+        // incoming claims re-labeled to resolve a conflict, as (original label, new label)
+        let mut relabeled = Vec::new();
 
         let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
         let i_store = Store::from_jumbf_with_context(data, &mut report, context)?;
@@ -2080,14 +2077,18 @@ impl Store {
                                 None,
                                 &svi.ingredient_references,
                             )?;
+
+                            // keep the incoming copy from replacing the existing manifest that
+                            // holds the original label
+                            to_remove_from_incoming.push(conflict_label.clone());
+                            relabeled.push((conflict_label, new_label));
                         }
                     }
                 }
             }
         }
 
-        // make necessary changes to the incoming store
-        let mut i_store_mut = Store::from_jumbf_with_context(data, &mut report, context)?;
+        // make necessary changes to the incoming claims
         let mut final_redactions = HashSet::new();
         if let Some(redactions) = redactions {
             for r in redactions {
@@ -2153,11 +2154,6 @@ impl Store {
             }
         }
 
-        // remove the claims from the incoming store as to not overwrite the current claim
-        for label in to_remove_from_incoming {
-            i_store_mut.remove_claim(&label);
-        }
-
         // if there are redactions in both apply the current redaction to incoming claim
         if !to_both.is_empty() {
             for r in to_both.iter() {
@@ -2168,12 +2164,28 @@ impl Store {
             final_redactions.retain(|f| !svi.redactions.contains(f));
         }
 
-        let claims_to_add: Vec<Claim> = i_store_mut.claims().into_iter().cloned().collect();
+        // leave out the incoming claims that would overwrite the current claim's ingredients
+        let claims_to_add: Vec<Claim> = i_store
+            .claims()
+            .into_iter()
+            .filter(|c| !to_remove_from_incoming.iter().any(|l| l == c.label()))
+            .cloned()
+            .collect();
         claim.add_ingredient_data(
             claims_to_add,
             Some(final_redactions.into_iter().collect()),
             &svi.ingredient_references,
         )?;
+
+        // Re-label the claims in the returned store the same way, so references the caller
+        // makes to them (activeManifest, claimSignature, thumbnail) use the new labels. The
+        // manifest box hash is computed over the box label, so it follows the new label too.
+        let mut i_store = i_store;
+        for (original, new_label) in relabeled {
+            if let Some(relabeled_claim) = i_store.get_claim_mut(&original) {
+                relabeled_claim.set_conflict_label(new_label);
+            }
+        }
         Ok(i_store)
     }
 }

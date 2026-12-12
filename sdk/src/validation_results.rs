@@ -923,6 +923,11 @@ pub mod validation_codes {
     /// Any corresponding URL should point to a C2PA assertion.
     pub const MANIFEST_UNREFERENCED: &str = "manifest.unreferenced";
 
+    /// An assertion referenced by an action's `relatedAssertions` has been redacted.
+    ///
+    /// Any corresponding URL should point to a C2PA assertion.
+    pub const ASSERTION_REDACTED: &str = "assertion.redacted";
+
     /// The algorithm has been deprecated.
     ///
     /// Any corresponding URL should point to a C2PA claim signature box.
@@ -1557,6 +1562,7 @@ pub mod validation_codes {
             | ALGORITHM_DEPRECATED
             | TIME_OF_SIGNING_INSIDE_VALIDITY
             | INGREDIENT_PROVENANCE_UNKNOWN
+            | ASSERTION_REDACTED
             | ASSERTION_DATAHASH_ADDITIONAL_EXCLUSIONS
             | ASSERTION_BMFFHASH_ADDITIONAL_EXCLUSIONS
             | ASSERTION_BOXHASH_ADDITIONAL_EXCLUSIONS

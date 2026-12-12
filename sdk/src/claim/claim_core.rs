@@ -56,7 +56,7 @@ use crate::{
     ClaimGeneratorInfo,
 };
 
-const BUILD_HASH_ALG: &str = "sha256";
+pub(crate) const BUILD_HASH_ALG: &str = "sha256";
 const BUILD_VER_SUPPORT: usize = 2;
 
 /// JSON structure representing an Assertion reference in a Claim's "assertions" list.
@@ -181,6 +181,22 @@ pub struct Claim {
 
     // Optional context for settings access (set when created from Builder)
     pub(super) context: Option<Arc<Context>>,
+
+    // Salts of the assertions of a claim this one restores, by assertion label. An unchanged
+    // assertion added under the same label and salt hashes identically, so references to it
+    // from other assertions remain valid.
+    salt_hints: HashMap<String, SaltHint>,
+}
+
+/// The salt an assertion was hashed with in a claim being restored, and the resulting hash.
+///
+/// The salt is only reused for an assertion that still hashes the same with it. Reusing it for
+/// changed content would let anyone holding the earlier manifest test guesses at that content,
+/// for instance once the assertion is redacted.
+#[derive(Clone, Debug)]
+pub(crate) struct SaltHint {
+    pub salt: Option<Vec<u8>>,
+    pub hash: Vec<u8>,
 }
 
 /// Enum to define how assertions are are stored when output to json
@@ -309,6 +325,7 @@ impl Claim {
             gathered_assertions: None,
             context: None,
             spec_version: None,
+            salt_hints: HashMap::new(),
         }
     }
 
@@ -411,6 +428,7 @@ impl Claim {
             gathered_assertions: None,
             context: None,
             spec_version: None,
+            salt_hints: HashMap::new(),
         })
     }
 
@@ -419,6 +437,13 @@ impl Claim {
     /// This is typically called by the Builder when creating a claim.
     pub fn with_context(mut self, context: Arc<Context>) -> Self {
         self.context = Some(context);
+        self
+    }
+
+    /// Reuse the salts of a restored claim's assertions (by assertion label) for unchanged
+    /// assertions added under the same label, so that they keep their hashes.
+    pub(crate) fn with_salt_hints(mut self, hints: HashMap<String, SaltHint>) -> Self {
+        self.salt_hints = hints;
         self
     }
 
@@ -547,6 +572,7 @@ impl Claim {
                 gathered_assertions: None,
                 context: None,
                 spec_version: None,
+                salt_hints: HashMap::new(),
             })
         } else {
             /* Claim V2 fields
@@ -631,6 +657,7 @@ impl Claim {
                 gathered_assertions,
                 spec_version,
                 context: None,
+                salt_hints: HashMap::new(),
             })
         }
     }
@@ -1306,10 +1333,33 @@ impl Claim {
             self.compatibility_checks(&assertion)?
         }
 
-        let salt = salt_generator.generate_salt();
-
-        // Get hash of the assertion's contents.
-        let hash = Claim::calc_assertion_box_hash(&as_label, &assertion, salt.clone(), self.alg())?;
+        // Get hash of the assertion's contents, reusing a restored salt only if the assertion is
+        // unchanged.
+        let hinted = match self.salt_hints.get(&as_label) {
+            Some(hint) => {
+                let hash = Claim::calc_assertion_box_hash(
+                    &as_label,
+                    &assertion,
+                    hint.salt.clone(),
+                    self.alg(),
+                )?;
+                (hash == hint.hash).then(|| (hint.salt.clone(), hash))
+            }
+            None => None,
+        };
+        let (salt, hash) = match hinted {
+            Some(hinted) => hinted,
+            None => {
+                let salt = salt_generator.generate_salt();
+                let hash = Claim::calc_assertion_box_hash(
+                    &as_label,
+                    &assertion,
+                    salt.clone(),
+                    self.alg(),
+                )?;
+                (salt, hash)
+            }
+        };
 
         // Build hash link.
         let link = jumbf::labels::to_assertion_uri(self.label(), &as_label);

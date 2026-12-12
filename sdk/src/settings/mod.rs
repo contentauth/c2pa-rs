@@ -756,6 +756,25 @@ pub struct Verify {
     ///
     /// The default value is false.
     pub strict_v1_validation: bool,
+    /// Whether to soften checks that a manifest signed against another spec version may not
+    /// satisfy.
+    ///
+    /// Each version of the C2PA specification has its own validation rules, and this SDK
+    /// validates against one (currently 2.4). A manifest counts as legacy if it declares no
+    /// spec version, or declares one other than that. While this setting is true, the following
+    /// are reported as informational statuses instead of failures for a legacy manifest, so
+    /// they do not make it invalid:
+    /// - `hashedURI.mismatch` and `hashedURI.missing` for `hashed_uri` references checked as
+    ///   described in "Validation of References": action `ingredient`/`ingredients` and
+    ///   `relatedAssertions`, and ingredient `thumbnail` and `data`. Manifests written by
+    ///   earlier versions of this SDK from a restored builder archive can carry stale action
+    ///   references.
+    ///
+    /// Manifests that declare the spec version the SDK validates against are always validated
+    /// in full. Manifests signed by this SDK do not currently declare a spec version.
+    ///
+    /// The default value is true.
+    pub lenient_legacy_validation: bool,
 }
 
 impl Default for Verify {
@@ -772,6 +791,7 @@ impl Default for Verify {
             max_manifest_response_size: DEFAULT_MAX_MANIFEST_RESPONSE_SIZE,
             skip_ingredient_conflict_resolution: false,
             strict_v1_validation: false,
+            lenient_legacy_validation: true,
         }
     }
 }
