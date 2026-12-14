@@ -11,10 +11,11 @@
 // specific language governing permissions and limitations under
 // each license.
 
-use std::{borrow::Cow, io::Write};
+use std::borrow::Cow;
 
 use async_generic::async_generic;
 use c2pa_raw_crypto::SigningAlg;
+use contentauth_pki::x509::pem::certificate_chain;
 use coset::CoseSign1;
 use x509_parser::{num_bigint::BigUint, prelude::*};
 
@@ -22,7 +23,6 @@ use crate::{
     context::Context,
     crypto::{
         asn1::rfc3161::TstInfo,
-        base64,
         cose::{
             certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
             signing_algorithm_from_sign1_for_sdk,
@@ -169,42 +169,6 @@ pub(crate) fn verify_cose(
     }
 }
 
-// internal util function to dump the cert chain in PEM format
-fn dump_cert_chain(certs: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let mut writer = Vec::new();
-
-    let line_len = 64;
-    let cert_begin = "-----BEGIN CERTIFICATE-----";
-    let cert_end = "-----END CERTIFICATE-----";
-
-    for der_bytes in certs {
-        let cert_base_str = base64::encode(der_bytes);
-
-        // break line into fixed len lines
-        let cert_lines = cert_base_str
-            .chars()
-            .collect::<Vec<char>>()
-            .chunks(line_len)
-            .map(|chunk| chunk.iter().collect::<String>())
-            .collect::<Vec<_>>();
-
-        // write lines
-        writer
-            .write_fmt(format_args!("{cert_begin}\n"))
-            .map_err(|_e| Error::UnsupportedType)?;
-        for l in cert_lines {
-            writer
-                .write_fmt(format_args!("{l}\n"))
-                .map_err(|_e| Error::UnsupportedType)?;
-        }
-        writer
-            .write_fmt(format_args!("{cert_end}\n"))
-            .map_err(|_e| Error::UnsupportedType)?;
-    }
-
-    Ok(writer)
-}
-
 fn extract_subject_from_cert(cert: &X509Certificate) -> Option<String> {
     cert.subject()
         .iter_organization()
@@ -283,7 +247,7 @@ pub(crate) fn get_signing_info(
 
     let certs = match sign1 {
         Ok(s) => match certificate_chain_from_sign1_for_sdk(&s) {
-            Ok(c) => dump_cert_chain(&c).unwrap_or_default(),
+            Ok(c) => certificate_chain(c.iter().map(Vec::as_slice)),
             Err(_) => Vec::new(),
         },
         Err(_e) => Vec::new(),

@@ -38,6 +38,52 @@ fn certificates() -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn candidate_ordering_preserves_names_duplicates_cycles_and_untrusted_inputs() {
+    let template = Certificate::from_der(&certificates()[0]).unwrap();
+    let cert = |subject: &str, issuer: &str| {
+        let mut certificate = template.clone();
+        certificate.tbs_certificate.subject = subject.parse().unwrap();
+        certificate.tbs_certificate.issuer = issuer.parse().unwrap();
+
+        certificate.to_der().unwrap()
+    };
+
+    // Names are deliberately changed without resigning: ordering is not issuance.
+    let leaf = cert("CN=leaf", "CN=intermediate");
+    let intermediate = cert("CN=intermediate", "CN=root");
+    let root = cert("CN=root", "CN=root");
+    let unrelated = cert("CN=unrelated", "CN=unrelated");
+    let supplied = [&root, &unrelated, &intermediate, &root];
+    let ordered = ParsedCertificate::from_der(&leaf)
+        .unwrap()
+        .candidate_chain(supplied.map(|der| ParsedCertificate::from_der(der).unwrap()));
+
+    assert_eq!(
+        ordered
+            .iter()
+            .map(ParsedCertificate::certificate_der)
+            .collect::<Vec<_>>(),
+        [&leaf, &intermediate, &root, &root].map(Vec::as_slice)
+    );
+    assert!(!ordered[0].is_issued_by(&ordered[1]));
+    assert_eq!(
+        ParsedCertificate::from_der(&leaf)
+            .unwrap()
+            .candidate_chain([])
+            .len(),
+        1
+    );
+
+    let a = cert("CN=a", "CN=b");
+    let b = cert("CN=b", "CN=a");
+    let ordered = ParsedCertificate::from_der(&a)
+        .unwrap()
+        .candidate_chain([ParsedCertificate::from_der(&b).unwrap()]);
+
+    assert_eq!(ordered.len(), 2);
+}
+
+#[test]
 fn issuer_discovery_is_ordered_lazy_and_does_not_authenticate_candidates() {
     let chain = certificates();
     let leaf = ParsedCertificate::from_der(&chain[0]).unwrap();
@@ -759,6 +805,13 @@ fn strict_and_legacy_profile_pss_parameter_acceptance_are_separate() {
     );
     assert!(policy
         .check_certificate(&legacy, signing_time(&der))
+        .is_ok());
+
+    let reused = contentauth_pki::sdk_compat::legacy_certificate(strict);
+
+    assert_eq!(reused.certificate_der().as_ptr(), der.as_ptr());
+    assert!(policy
+        .check_certificate(&reused, signing_time(&der))
         .is_ok());
 }
 

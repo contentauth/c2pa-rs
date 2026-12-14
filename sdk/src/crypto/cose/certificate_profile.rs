@@ -46,6 +46,7 @@ impl CertificateRole {
         policy: &CertificateTrustPolicy,
         validation_log: &mut StatusTracker,
         timestamp: Option<&TstInfo>,
+        parsed_certificate: Option<&ParsedCertificate<'_>>,
     ) -> Result<(), CertificateProfileError> {
         let mut policy = Cow::Borrowed(policy);
         let mut certificate = None;
@@ -75,7 +76,7 @@ impl CertificateRole {
             validation_log,
             timestamp,
             true,
-            certificate.as_ref(),
+            certificate.as_ref().or(parsed_certificate),
         )
     }
 
@@ -94,6 +95,7 @@ impl CertificateRole {
                 certificate_der,
                 &CertificateTrustPolicy::new(),
                 validation_log,
+                None,
                 None,
             ),
         }
@@ -235,7 +237,7 @@ mod tests {
 
             let result = if claim_role {
                 crate::crypto::cose::certificate_profile::CertificateRole::ClaimSigner
-                    .check_profile(&der, &policy, &mut log, None)
+                    .check_profile(&der, &policy, &mut log, None, None)
             } else {
                 policy.check_profile(&der, &mut log, None, true, None)
             };
@@ -958,7 +960,7 @@ mod tests {
                     let mut log = StatusTracker::default();
 
                     let result = crate::crypto::cose::CertificateRole::ClaimSigner
-                        .check_profile(&der, &policy, &mut log, None);
+                        .check_profile(&der, &policy, &mut log, None, None);
 
                     let specialty = purposes.contains(&timestamp) || purposes.contains(&ocsp);
 
@@ -989,7 +991,7 @@ mod tests {
                     let mut identity_log = StatusTracker::default();
 
                     let identity_result = crate::crypto::cose::CertificateRole::CawgIdentity
-                        .check_profile(&der, &policy, &mut identity_log, None);
+                        .check_profile(&der, &policy, &mut identity_log, None, None);
 
                     let mut generic_log = StatusTracker::default();
 
@@ -1015,7 +1017,7 @@ mod tests {
                     ] {
                         let mut log = StatusTracker::default();
 
-                        let result = role.check_profile(&der, &policy, &mut log, None);
+                        let result = role.check_profile(&der, &policy, &mut log, None, None);
 
                         let allowed = purposes.len() == 1 && purposes[0] == *required;
 
@@ -1205,7 +1207,13 @@ mod tests {
                     ] {
                         let mut log = StatusTracker::default();
                         assert!(role
-                            .check_profile(&der, &CertificateTrustPolicy::default(), &mut log, None)
+                            .check_profile(
+                                &der,
+                                &CertificateTrustPolicy::default(),
+                                &mut log,
+                                None,
+                                None
+                            )
                             .is_ok());
                         assert!(log.logged_items().is_empty());
                     }

@@ -174,6 +174,7 @@ fn signing_cert_valid(signing_cert: &[u8], settings: &Settings) -> Result<()> {
         &passthrough_cap,
         &mut cose_log,
         None,
+        None,
     )?)
 }
 

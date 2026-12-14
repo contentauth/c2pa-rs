@@ -30,11 +30,7 @@ pub mod time_stamp;
 pub(crate) fn cert_chain_pem_to_der(cert_chain_pem: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
     let fixed = String::from_utf8_lossy(cert_chain_pem).replace("\\n", "\n");
 
-    x509_parser::pem::Pem::iter_from_buffer(fixed.as_bytes())
-        .map(|maybe_pem| {
-            maybe_pem
-                .map(|pem| pem.contents)
-                .map_err(|_| crate::Error::CoseInvalidCert)
-        })
+    contentauth_pki::x509::pem::certificate_ders(fixed.as_bytes())
+        .map(|der| der.map_err(|_| crate::Error::CoseInvalidCert))
         .collect()
 }

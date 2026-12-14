@@ -35,6 +35,7 @@ use crate::x509::{
 /// Parsing establishes no signature, profile, or trust guarantee. The parser
 /// representation remains private so hosts can reuse checks without depending
 /// on ASN.1 implementation types.
+#[derive(Clone)]
 pub struct ParsedCertificate<'a> {
     der: &'a [u8],
     certificate: X509Certificate<'a>,
@@ -48,6 +49,19 @@ impl std::fmt::Debug for ParsedCertificate<'_> {
             .field("der_length", &self.der.len())
             .finish_non_exhaustive()
     }
+}
+
+/// Opt an already parsed certificate into the SDK's legacy profile rules.
+///
+/// This consumes and reuses the context without decoding DER again. It cannot
+/// recover encodings rejected by strict parsing; use
+/// [`parse_certificate`](crate::sdk_compat::parse_certificate) when the SDK must
+/// also tolerate trailing DER. No profile or trust check is made.
+#[cfg(feature = "sdk-compat")]
+pub fn legacy_certificate(mut certificate: ParsedCertificate<'_>) -> ParsedCertificate<'_> {
+    certificate.legacy = true;
+
+    certificate
 }
 
 impl<'a> ParsedCertificate<'a> {
@@ -102,6 +116,28 @@ impl<'a> ParsedCertificate<'a> {
         })
     }
 
+    /// Assemble untrusted candidates from this leaf using decoded name equality.
+    ///
+    /// The caller supplies already parsed candidates, excluding this occurrence
+    /// of the leaf. The first unused subject matching the current issuer wins.
+    /// Supplied order and duplicates are preserved; unrelated candidates are
+    /// omitted and cycles terminate. Unlike [`Self::issuer_candidate`], matching
+    /// uses decoded X.509 names rather than their raw encodings.
+    ///
+    /// No issuance, signature, CA authority, profile, validity, or trust is checked.
+    pub fn candidate_chain(self, candidates: impl IntoIterator<Item = Self>) -> Vec<Self> {
+        let mut remaining: Vec<_> = candidates.into_iter().collect();
+        let mut ordered = vec![self];
+
+        while let Some(index) = remaining.iter().position(|candidate| {
+            ordered[ordered.len() - 1].certificate.issuer() == candidate.certificate.subject()
+        }) {
+            ordered.push(remaining.remove(index));
+        }
+
+        ordered
+    }
+
     /// Check only the certificate's inclusive validity interval at a host-supplied
     /// time, at whole-second resolution. No clock, profile, or trust is selected.
     pub fn is_valid_at(&self, time: ::time::OffsetDateTime) -> bool {
@@ -139,6 +175,14 @@ impl<'a> ParsedCertificate<'a> {
             .last()
             .and_then(Result::ok)
             .map(str::to_owned)
+    }
+
+    /// Decodable subject common names in encoded order, without identity validation.
+    pub fn subject_common_names(&self) -> impl Iterator<Item = &str> {
+        self.certificate
+            .subject()
+            .iter_common_name()
+            .filter_map(|attribute| attribute.as_str().ok())
     }
 
     /// Reject certificate purposes explicitly forbidden by a host-selected role.

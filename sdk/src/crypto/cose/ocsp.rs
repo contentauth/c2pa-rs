@@ -551,6 +551,7 @@ fn ocsp_responder_authorized(
             &CertificateTrustPolicy::new(),
             profile_log,
             responder_tst_info,
+            None,
         )
         .is_err()
     {

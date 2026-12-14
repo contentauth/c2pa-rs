@@ -11,13 +11,14 @@
 // specific language governing permissions and limitations under
 // each license.
 
-use std::{borrow::Cow, io::Write};
+use std::borrow::Cow;
 
 use async_generic::async_generic;
 use c2pa_raw_crypto::RawSignatureValidationError;
 use contentauth_pki::{
     cose::{CertificateHeaderPolicy, VerificationError},
     sdk_compat::cose as pki_cose,
+    x509::pem::certificate_chain,
 };
 use coset::CoseSign1;
 use x509_parser::num_bigint::BigUint;
@@ -25,7 +26,6 @@ use x509_parser::num_bigint::BigUint;
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
-        base64::encode,
         cose::{
             certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
             signing_algorithm_from_sign1_for_sdk, CertificateInfo, CertificateRole,
@@ -303,7 +303,7 @@ impl Verifier<'_> {
             issuer_org: sign_cert.subject_organization(),
             common_name: sign_cert.subject_common_name(),
             validated: true,
-            cert_chain: dump_cert_chain(&certs)?,
+            cert_chain: certificate_chain(certs.iter().map(Vec::as_slice)),
             // No revocation check runs here, so the status is unknown.
             revocation_status: None,
             ..Default::default()
@@ -476,42 +476,6 @@ impl Default for Verifier<'_> {
     fn default() -> Self {
         Self::VerifyTrustPolicy(Cow::Owned(CertificateTrustPolicy::default()))
     }
-}
-
-fn dump_cert_chain(certs: &[Vec<u8>]) -> Result<Vec<u8>, CoseError> {
-    let mut writer = Vec::new();
-
-    let line_len = 64;
-    let cert_begin = "-----BEGIN CERTIFICATE-----";
-    let cert_end = "-----END CERTIFICATE-----";
-
-    for der_bytes in certs {
-        let cert_base_str = encode(der_bytes);
-
-        // Break line into fixed-length lines.
-        let cert_lines = cert_base_str
-            .chars()
-            .collect::<Vec<char>>()
-            .chunks(line_len)
-            .map(|chunk| chunk.iter().collect::<String>())
-            .collect::<Vec<_>>();
-
-        writer
-            .write_fmt(format_args!("{cert_begin}\n"))
-            .map_err(|_e| CoseError::InternalError("could not write PEM".to_string()))?;
-
-        for l in cert_lines {
-            writer
-                .write_fmt(format_args!("{l}\n"))
-                .map_err(|_e| CoseError::InternalError("could not write PEM".to_string()))?;
-        }
-
-        writer
-            .write_fmt(format_args!("{cert_end}\n"))
-            .map_err(|_e| CoseError::InternalError("could not write PEM".to_string()))?;
-    }
-
-    Ok(writer)
 }
 
 #[cfg(test)]

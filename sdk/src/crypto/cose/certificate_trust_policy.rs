@@ -17,8 +17,9 @@ use std::{collections::HashSet, error::Error, fmt, io::BufRead, str::FromStr};
 
 use asn1_rs::{oid, FromDer, Oid};
 use async_generic::async_generic;
+use contentauth_pki::x509::pem::certificate_ders;
 use thiserror::Error;
-use x509_parser::{certificate::X509Certificate, extensions::ExtendedKeyUsage, pem::Pem};
+use x509_parser::{certificate::X509Certificate, extensions::ExtendedKeyUsage};
 
 use crate::{
     crypto::{base64, hash::sha256},
@@ -279,21 +280,13 @@ impl CertificateTrustPolicy {
         trust_config: Option<String>,
     ) -> Result<(), InvalidCertificateError> {
         // allow for JSON-encoded PEMs with \n
-        let mut trust_anchor_ders = Vec::new();
         let trust_anchor_pems = String::from_utf8_lossy(trust_anchor_pems)
             .replace("\\n", "\n")
             .into_bytes();
 
-        for maybe_pem in Pem::iter_from_buffer(&trust_anchor_pems) {
-            // NOTE: The `x509_parser::pem::Pem` struct's `contents` field contains the
-            // decoded PEM content, which is expected to be in DER format.
-            match maybe_pem {
-                Ok(pem) => trust_anchor_ders.push(pem.contents),
-                Err(e) => {
-                    return Err(InvalidCertificateError(e.to_string()));
-                }
-            }
-        }
+        let trust_anchor_ders = certificate_ders(&trust_anchor_pems)
+            .collect::<Result<_, _>>()
+            .map_err(|error| InvalidCertificateError(error.to_string()))?;
 
         self.trust_anchors.push(TrustAnchor {
             trust_anchor_ders,
@@ -351,18 +344,11 @@ impl CertificateTrustPolicy {
             }
         }
 
-        for maybe_pem in Pem::iter_from_buffer(end_entity_cert_pems) {
-            // NOTE: The `x509_parser::pem::Pem` struct's `contents` field contains the
-            // decoded PEM content, which is expected to be in DER format.
-            match maybe_pem {
-                Ok(pem) => {
-                    self.end_entity_cert_set
-                        .insert(base64_sha256_cert_der(&pem.contents));
-                }
-                Err(e) => {
-                    return Err(InvalidCertificateError(e.to_string()));
-                }
-            }
+        for der in certificate_ders(end_entity_cert_pems) {
+            let der = der.map_err(|error| InvalidCertificateError(error.to_string()))?;
+
+            self.end_entity_cert_set
+                .insert(base64_sha256_cert_der(&der));
         }
 
         Ok(())
@@ -1073,6 +1059,52 @@ mod tests {
     fn add_end_entity_credentials_err_bad_pem() {
         let mut ctp = CertificateTrustPolicy::new();
         assert!(ctp.add_end_entity_credentials(BAD_PEM.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn pem_policy_preserves_normalization_metadata_and_partial_credentials() {
+        let pem = "-----BEGIN OTHER-----\neA==\n-----END OTHER-----\n";
+        let escaped = pem.replace('\n', "\\n");
+        let mut policy = CertificateTrustPolicy::new();
+
+        policy
+            .add_trust_anchors(
+                escaped.as_bytes(),
+                "test-list",
+                TrustAnchorType::TSA,
+                Some("eku".into()),
+            )
+            .unwrap();
+
+        let anchor = policy.anchor_sets().next().unwrap();
+
+        assert_eq!(anchor.trust_anchor_ders, [b"x".to_vec()]);
+        assert_eq!(anchor.trust_anchor_uri, "test-list");
+        assert_eq!(anchor.trust_anchor_type, TrustAnchorType::TSA);
+        assert_eq!(anchor.trust_config.as_deref(), Some("eku"));
+        assert_eq!(
+            crate::crypto::cert_chain_pem_to_der(escaped.as_bytes()).unwrap(),
+            [b"x".to_vec()]
+        );
+
+        let hash = super::base64_sha256_cert_der(b"y");
+        let malformed = "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n";
+        let mixed = format!("ignored\n{hash}\n{pem}{malformed}");
+
+        assert!(policy.add_end_entity_credentials(mixed.as_bytes()).is_err());
+        assert!(policy.end_entity_cert_set.contains(&hash));
+        assert!(policy
+            .end_entity_cert_set
+            .contains(&super::base64_sha256_cert_der(b"x")));
+        assert!(policy
+            .add_trust_anchors(
+                mixed.as_bytes(),
+                "bad-list",
+                TrustAnchorType::Manifest,
+                None
+            )
+            .is_err());
+        assert_eq!(policy.anchor_sets().count(), 1);
     }
 
     #[test]

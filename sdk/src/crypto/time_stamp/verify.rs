@@ -11,7 +11,6 @@
 // specific language governing permissions and limitations under
 // each license.
 
-use asn1_rs::FromDer;
 use async_generic::async_generic;
 use contentauth_pki::{
     sdk_compat::verified_timestamp_info,
@@ -101,17 +100,10 @@ pub fn verify_time_stamp(
             }
         };
 
-        let mut common_name = String::new();
-
-        if let Ok((_, certificate)) =
-            x509_parser::certificate::X509Certificate::from_der(signed.signer_certificate())
-        {
-            for rdn in certificate.subject().iter_common_name() {
-                if let Ok(name) = rdn.as_str() {
-                    common_name.push_str(name);
-                }
-            }
-        }
+        let common_name: String = signed
+            .parsed_signer_certificate()
+            .subject_common_names()
+            .collect();
 
         let signing_time = signed.generation_time().unix_timestamp();
         let (not_before, not_after) = signed.signer_validity();
@@ -161,13 +153,24 @@ pub fn verify_time_stamp(
         .success(&mut current_validation_log);
 
         let tst = verified_timestamp_info(&verified);
-        let cert_ders = verified.signature().certificates();
-        let cert_pos = verified.signature().signer_certificate_index();
 
         // The certificate must be on the trust list to be considered valid.
         if verify_trust {
             // Order certificates from leaf to root before trust validation.
-            let ordered_cert_ders = order_certificates_leaf_to_root(cert_ders, cert_pos)?;
+            let candidates: Vec<_> = verified
+                .signature()
+                .certificate_candidates()
+                .map_err(|_| {
+                    TimeStampError::DecodeError("failed to parse certificates".to_string())
+                })?
+                .into_iter()
+                .map(contentauth_pki::sdk_compat::legacy_certificate)
+                .collect();
+
+            let ordered_cert_ders: Vec<_> = candidates
+                .iter()
+                .map(|certificate| certificate.certificate_der().to_vec())
+                .collect();
 
             let mut profile_log = StatusTracker::default();
 
@@ -176,6 +179,7 @@ pub fn verify_time_stamp(
                 &CertificateTrustPolicy::new(),
                 &mut profile_log,
                 Some(&tst),
+                Some(&candidates[0]),
             );
 
             let profile_failed = profile_result.is_err()
@@ -299,68 +303,6 @@ pub(crate) fn tsa_signer_certificate_from_token(
 #[cfg(all(test, feature = "openssl", not(target_arch = "wasm32")))]
 fn generalized_time_to_datetime<T: Into<time::OffsetDateTime>>(gt: T) -> time::OffsetDateTime {
     gt.into()
-}
-
-/// Order certificates from leaf to root based on the signer certificate position.
-fn order_certificates_leaf_to_root(
-    cert_ders: &[Vec<u8>],
-    leaf_cert_pos: usize,
-) -> Result<Vec<Vec<u8>>, TimeStampError> {
-    if leaf_cert_pos >= cert_ders.len() {
-        return Err(TimeStampError::DecodeError(
-            "invalid leaf certificate position".to_string(),
-        ));
-    }
-
-    let parsed_certs: Result<Vec<_>, _> = cert_ders
-        .iter()
-        .map(|cert_der| x509_parser::certificate::X509Certificate::from_der(cert_der))
-        .collect();
-
-    let parsed_certs = match parsed_certs {
-        Ok(certs) => certs,
-        Err(_) => {
-            return Err(TimeStampError::DecodeError(
-                "failed to parse certificates".to_string(),
-            ));
-        }
-    };
-
-    let mut ordered_certs = Vec::new();
-    let mut used_indices = std::collections::HashSet::new();
-
-    // Start with the provided signer certificate position.
-    ordered_certs.push(cert_ders[leaf_cert_pos].clone());
-    used_indices.insert(leaf_cert_pos);
-
-    let mut current_cert_index = leaf_cert_pos;
-
-    for _ in 0..cert_ders.len() {
-        let current_cert = &parsed_certs[current_cert_index].1;
-        let mut found_next = false;
-
-        // Find the next certificate in the chain by matching issuer and subject names.
-        for (i, (_, next_cert)) in parsed_certs.iter().enumerate() {
-            if used_indices.contains(&i) {
-                continue;
-            }
-
-            if current_cert.issuer() == next_cert.subject() {
-                ordered_certs.push(cert_ders[i].clone());
-                used_indices.insert(i);
-                current_cert_index = i;
-                found_next = true;
-                break;
-            }
-        }
-
-        if !found_next {
-            // No more certificates could be included in this chain.
-            break;
-        }
-    }
-
-    Ok(ordered_certs)
 }
 
 #[cfg(test)]
@@ -669,7 +611,7 @@ mod tests {
         deprecated,
         reason = "Exercise the legacy certificate-lookup API until its removal."
     )]
-    fn malformed_tokens_are_reported_and_empty_chains_are_rejected() {
+    fn malformed_tokens_are_reported_without_changing_legacy_lookup() {
         use super::*;
         let mut log = StatusTracker::default();
 
@@ -685,16 +627,6 @@ mod tests {
         ));
 
         assert!(log.has_status(TIMESTAMP_MALFORMED));
-
-        assert!(matches!(
-            order_certificates_leaf_to_root(&[], 0),
-            Err(TimeStampError::DecodeError(_))
-        ));
-
-        assert!(matches!(
-            order_certificates_leaf_to_root(&[vec![0x30, 0]], 0),
-            Err(TimeStampError::DecodeError(_))
-        ));
 
         // A non-SEQUENCE is treated as an absent optional token by lookup.
         assert!(
@@ -1314,6 +1246,51 @@ pub(crate) mod message_imprint_regression {
             0x30,
             &cat(&[OID_SIGNED_DATA, &tlv(0xa0, &sd.to_der().unwrap())]),
         )
+    }
+
+    #[test]
+    fn malformed_unused_certificate_precedes_trust_and_message_imprint() {
+        let mut signed_data = decode_token(&build_token(OID_SHA256, MessageDigest::sha256(), DATA));
+        let mut certificates: Vec<_> = signed_data
+            .certificates
+            .as_ref()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        certificates.push(der::Any::from_der(&[0x30, 0x00]).unwrap());
+        signed_data.certificates = Some(certificates.try_into().unwrap());
+
+        let token = encode_token(&signed_data);
+        let verify = |data: &[u8], trust| {
+            let mut log = StatusTracker::default();
+            let result = verify_time_stamp(
+                &token,
+                data,
+                &CertificateTrustPolicy::default(),
+                &mut log,
+                trust,
+            );
+
+            (result, log)
+        };
+
+        for (data, trust) in [
+            (DATA, false),
+            (DATA, true),
+            (b"wrong message".as_slice(), true),
+        ] {
+            let (result, log) = verify(data, trust);
+
+            assert!(matches!(
+                result,
+                Err(TimeStampError::DecodeError(message))
+                    if message == "time stamp certificate could not be processed"
+            ));
+            assert!(log.has_status(TIMESTAMP_UNTRUSTED));
+            assert!(!log.has_status(TIMESTAMP_VALIDATED));
+            assert!(!log.has_status(TIMESTAMP_TRUSTED));
+        }
     }
 
     fn check_error(token: &[u8], status: &str) -> TimeStampError {
@@ -2282,54 +2259,5 @@ pub(crate) mod message_imprint_regression {
             check_error(&token, TIMESTAMP_UNTRUSTED),
             TimeStampError::DecodeError(_)
         ));
-    }
-
-    #[test]
-    fn certificate_ordering_follows_names_and_omits_unrelated_certificates() {
-        fn cert(subject: &str, issuer: &str, serial: u32) -> Vec<u8> {
-            let key = PKey::from_ec_key(
-                EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
-            )
-            .unwrap();
-            let name = |value: &str| {
-                let mut name = X509NameBuilder::new().unwrap();
-                name.append_entry_by_nid(Nid::COMMONNAME, value).unwrap();
-                name.build()
-            };
-
-            let mut cert = X509Builder::new().unwrap();
-            cert.set_version(2).unwrap();
-            cert.set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
-                .unwrap();
-            cert.set_subject_name(&name(subject)).unwrap();
-            cert.set_issuer_name(&name(issuer)).unwrap();
-            cert.set_pubkey(&key).unwrap();
-            cert.set_not_before(&Asn1Time::from_unix(1_500_000_000).unwrap())
-                .unwrap();
-            cert.set_not_after(&Asn1Time::from_unix(1_900_000_000).unwrap())
-                .unwrap();
-            cert.sign(&key, MessageDigest::sha256()).unwrap();
-            cert.build().to_der().unwrap()
-        }
-
-        let leaf = cert("leaf", "intermediate", 1);
-        let intermediate = cert("intermediate", "root", 2);
-        let root = cert("root", "root", 3);
-        let unrelated = cert("unrelated", "unrelated", 4);
-        let shuffled = vec![root.clone(), unrelated, leaf.clone(), intermediate.clone()];
-        assert_eq!(
-            super::order_certificates_leaf_to_root(&shuffled, 2).unwrap(),
-            vec![leaf.clone(), intermediate, root]
-        );
-        assert_eq!(
-            super::order_certificates_leaf_to_root(std::slice::from_ref(&leaf), 0).unwrap(),
-            vec![leaf]
-        );
-        let cycle_a = cert("a", "b", 5);
-        let cycle_b = cert("b", "a", 6);
-        assert_eq!(
-            super::order_certificates_leaf_to_root(&[cycle_a.clone(), cycle_b.clone()], 0).unwrap(),
-            vec![cycle_a, cycle_b]
-        );
     }
 }
