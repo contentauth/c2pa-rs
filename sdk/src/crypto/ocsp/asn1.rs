@@ -25,7 +25,9 @@
 
 #[cfg(test)]
 pub(crate) use cms::x509_cert::ext::pkix::crl::CrlReason;
+#[cfg(test)]
 pub(crate) use cms::x509_cert::ext::Extension;
+#[cfg(test)]
 use der::{
     asn1::{Any, Int, OctetString},
     Sequence,
@@ -35,6 +37,7 @@ use der::{
     asn1::{AnyRef, BitString},
     Decode, DecodeValue, EncodeValue, FixedTag, Header, Length, Reader, SliceReader, Tag, Writer,
 };
+#[cfg(test)]
 use spki::AlgorithmIdentifierOwned;
 #[cfg(test)]
 use time::{macros::format_description, OffsetDateTime, PrimitiveDateTime};
@@ -176,6 +179,7 @@ pub(crate) struct SingleResponse {
     pub(crate) single_extensions: Option<Vec<Extension>>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct CertId {
     pub(crate) hash_algorithm: AlgorithmIdentifierOwned,
@@ -184,6 +188,7 @@ pub(crate) struct CertId {
     pub(crate) serial_number: Int,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct OcspRequest {
     pub(crate) tbs_request: TbsRequest,
@@ -191,6 +196,7 @@ pub(crate) struct OcspRequest {
     pub(crate) optional_signature: Option<Any>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct TbsRequest {
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
@@ -202,6 +208,7 @@ pub(crate) struct TbsRequest {
     pub(crate) request_extensions: Option<Vec<Extension>>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct Request {
     pub(crate) req_cert: CertId,
