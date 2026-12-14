@@ -80,8 +80,3 @@ release = false
 name = "make_test_images"
 publish = false
 release = false
-
-[[package]]
-name = "getrandom"
-publish = false
-release = false

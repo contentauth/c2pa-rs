@@ -1,7 +1,7 @@
 name: Check no patch/git deps
 
-# Reusable guard: rejects patches except the unpublished, dev-only getrandom
-# adapter, and rejects any git dependency. Other patches are transient while co-developing an
+# Reusable guard: rejects all patches and git dependencies.
+# Patches are transient while co-developing an
 # extracted crate (e.g. c2pa_cbor) against c2pa-rs `main`; they must be
 # settled to a published crates.io version before any release can be cut,
 # because crates.io requires every dependency to resolve to a published

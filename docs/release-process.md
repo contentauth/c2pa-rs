@@ -109,7 +109,7 @@ Once a subproject lives in its own repo and is published, `c2pa-rs` depends on i
   * **Internal (private dependency):** its types never appear in `c2pa`'s public API, so it can be bumped, including breaking bumps, freely, without involving the train.
 * **Co-evolving changes** (touching an extracted crate and `c2pa-rs` together) live behind a Cargo `[patch]` on `c2pa-rs` `main` during development:
   * `[patch.crates-io] c2pa_cbor = { git = "…", branch = "…" }` lets the inner loop and CI build against the in-flight crate without publishing.
-  * A development `[patch]` or git dependency **must be settled**, the dependency published at a real version and the patch removed, before `c2pa-rs` can cut any release, because crates.io requires published dependencies. The sole exception is the unpublished, workspace-only `getrandom` adapter for schema tests, described in the [patch-dependency guard](#patch-dependency-guard).
+  * A development `[patch]` or git dependency **must be settled**, the dependency published at a real version and the patch removed, before `c2pa-rs` can cut any release, because crates.io requires published dependencies. The [patch-dependency guard](#patch-dependency-guard) enforces this without exceptions.
 * **Cross-repo canary:** a [scheduled canary](#cross-repo-canary) builds `c2pa-rs` `main` against an extracted crate's `main` (via `[patch]`) so integration drift is surfaced early, while it's cheap.
 
 ## Branch lifecycle and support
@@ -219,7 +219,7 @@ By default, `cargo-semver-checks` ignores features named `unstable`, `nightly`, 
 
 ### Patch-dependency guard
 
-[`check-no-patch-deps.yml`](https://github.com/contentauth/c2pa-rs/blob/main/.github/workflows/check-no-patch-deps.yml) rejects git dependencies and all patches except the exact workspace-only `getrandom_03` adapter at `support/getrandom-03`. The guard verifies that the adapter is unpublished and cannot be reached through normal or build dependencies of any publishable workspace package, across all features and platforms. Only dev-dependency paths may use it; published SDK consumers do not inherit the workspace patch. The adapter is also excluded from release-plz releases and version bumps.
+[`check-no-patch-deps.yml`](https://github.com/contentauth/c2pa-rs/blob/main/.github/workflows/check-no-patch-deps.yml) rejects all patches in tracked Cargo manifests and workspace members, and git dependencies across the complete all-features, all-platforms Cargo dependency graph. There are no dev-dependency exceptions.
 
 The guard runs on release-branch PRs and as a required prerequisite of `release.yml`, so patches left over from co-developing extracted crates still cannot leak into a publish. Its regression tests run in the guard workflow before checking the actual dependency graph.
 
@@ -247,7 +247,7 @@ Promotion depends on RC build tags living outside the `c2pa-v*` namespace (see [
 
 ### Cross-repo canary
 
-[`canary-extracted-crates.yml`](https://github.com/contentauth/c2pa-rs/blob/main/.github/workflows/canary-extracted-crates.yml) builds `c2pa-rs` `main` against the `main` of each extracted crate via throwaway Cargo `--config` patch overrides, and files an issue on failure. These overrides apply to metadata, build, and test invocations without editing `Cargo.toml`, so they coexist with the schema-test adapter without duplicate TOML tables. The patch-dependency guard still rejects extracted-crate patches committed to a release.
+[`canary-extracted-crates.yml`](https://github.com/contentauth/c2pa-rs/blob/main/.github/workflows/canary-extracted-crates.yml) builds `c2pa-rs` `main` against the `main` of each extracted crate via throwaway Cargo `--config` patch overrides, and files an issue on failure. These overrides apply to metadata, build, and test invocations without editing `Cargo.toml` or introducing duplicate TOML tables alongside development patches. The patch-dependency guard rejects all patches committed to a release.
 
 ### Experimental features build
 

@@ -14,10 +14,15 @@
 
 """Regression tests for the release dependency guard; no network or Cargo needed."""
 
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import check_release_dependencies
 from check_release_dependencies import validate_dependencies
 
 
@@ -26,24 +31,18 @@ class ReleaseDependenciesTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.root.joinpath("support/getrandom-03").mkdir(parents=True)
         self.root.joinpath("sdk").mkdir()
-        self.write_manifest("Cargo.toml", """[patch.crates-io]
-getrandom_03 = { package = "getrandom", path = "support/getrandom-03" }
-""")
+        self.write_manifest("Cargo.toml", "[workspace]\n")
         self.write_manifest("sdk/Cargo.toml", "[package]\nname = 'c2pa'\n")
-        self.write_manifest("support/getrandom-03/Cargo.toml", "[package]\nname = 'getrandom'\n")
         self.metadata = {
-            "workspace_members": ["sdk", "adapter"],
+            "workspace_members": ["sdk"],
             "packages": [
                 self.package("sdk", "c2pa", "sdk/Cargo.toml"),
-                self.package("adapter", "getrandom", "support/getrandom-03/Cargo.toml", []),
                 self.package("schema", "jsonschema", "registry/schema/Cargo.toml"),
             ],
             "resolve": {"nodes": [
                 self.node("sdk", self.edge("schema", "dev")),
-                self.node("schema", self.edge("adapter", None)),
-                self.node("adapter"),
+                self.node("schema"),
             ]},
         }
 
@@ -51,7 +50,7 @@ getrandom_03 = { package = "getrandom", path = "support/getrandom-03" }
         self.root.joinpath(path).write_text(contents)
 
     def package(self, package_id, name, path, publish=None):
-        return {"id": package_id, "name": name, "version": "0.3.4", "publish": publish,
+        return {"id": package_id, "name": name, "version": "1.0.0", "publish": publish,
                 "manifest_path": str(self.root / path), "source": None, "dependencies": []}
 
     @staticmethod
@@ -65,11 +64,7 @@ getrandom_03 = { package = "getrandom", path = "support/getrandom-03" }
     def validate(self, *manifests):
         return validate_dependencies(self.metadata, self.root, manifests)
 
-    def test_allows_dev_only_adapter(self):
-        self.assertEqual(self.validate(), [])
-
     def test_allows_no_patches(self):
-        self.write_manifest("Cargo.toml", "[workspace]\n")
         self.assertEqual(self.validate(), [])
 
     def test_rejects_other_patches(self):
@@ -78,15 +73,27 @@ c2pa_cbor = { git = "https://example.com/cbor", branch = "main" }
 """)
         self.assertIn("Unapproved patch", self.validate()[0])
 
-    def test_rejects_adapter_override(self):
+    def test_rejects_path_patch(self):
         self.write_manifest("Cargo.toml", """[patch.crates-io]
-getrandom_03 = { package = "getrandom", path = "other", version = "0.3.4" }
+other = { path = "other", version = "1.0" }
 """)
+        self.assertIn("Unapproved patch", self.validate()[0])
+
+    def test_rejects_registry_patch(self):
+        self.write_manifest("Cargo.toml", "[patch.crates-io]\nother = { version = '=1.0.0' }\n")
+        self.assertIn("Unapproved patch", self.validate()[0])
+
+    def test_rejects_empty_patch_table(self):
+        self.write_manifest("Cargo.toml", "[patch.crates-io]\n")
+        self.assertIn("Unapproved empty patch", self.validate()[0])
+
+    def test_rejects_alternate_source_patch(self):
+        self.write_manifest("Cargo.toml", "[patch.'https://example.com/other']\nother = { path = 'other' }\n")
         self.assertIn("Unapproved patch", self.validate()[0])
 
     def test_rejects_patch_outside_root(self):
         self.write_manifest("sdk/Cargo.toml", """[patch.crates-io]
-getrandom_03 = { package = "getrandom", path = "support/getrandom-03" }
+other = { path = "other" }
 """)
         self.assertIn("Unapproved patch", self.validate()[0])
 
@@ -95,41 +102,29 @@ getrandom_03 = { package = "getrandom", path = "support/getrandom-03" }
         path.write_text("[patch.crates-io]\nother = { path = 'other' }\n")
         self.assertIn("Unapproved patch", self.validate(path)[0])
 
-    def test_rejects_publishable_adapter(self):
-        self.metadata["packages"][1]["publish"] = None
-        self.assertIn("unpublished", self.validate()[0])
-
-    def test_rejects_wrong_adapter_version(self):
-        self.metadata["packages"][1]["version"] = "0.4.0"
-        self.assertIn("unpublished 0.3.4", self.validate()[0])
-
-    def test_rejects_direct_normal_dependency(self):
-        self.metadata["resolve"]["nodes"][0]["deps"].append(self.edge("adapter", None))
-        self.assertIn("normal/build", self.validate()[0])
-
-    def test_rejects_transitive_build_dependency(self):
-        self.metadata["resolve"]["nodes"][0]["deps"] = [self.edge("schema", "build")]
-        self.assertIn("normal/build", self.validate()[0])
-
-    def test_checks_target_specific_edges(self):
-        self.metadata["resolve"]["nodes"][0]["deps"] = [
-            self.edge("adapter", None, 'cfg(target_os = "wasi")')]
-        self.assertIn("normal/build", self.validate()[0])
-
-    def test_checks_all_publishable_workspace_members(self):
+    def test_checks_all_workspace_members(self):
         self.root.joinpath("ffi").mkdir()
         self.write_manifest("ffi/Cargo.toml", "[package]\nname = 'ffi'\n")
         self.metadata["workspace_members"].append("ffi")
         self.metadata["packages"].append(self.package("ffi", "ffi", "ffi/Cargo.toml"))
-        self.metadata["resolve"]["nodes"].append(self.node("ffi", self.edge("adapter", "build")))
-        self.assertIn("ffi reaches", self.validate()[0])
+        self.metadata["resolve"]["nodes"].append(self.node("ffi"))
+        self.write_manifest("ffi/Cargo.toml", "[patch.crates-io]\nother = { path = 'other' }\n")
+        self.assertIn("Unapproved patch", self.validate()[0])
 
     def test_rejects_git_dependency_declarations(self):
         self.metadata["packages"][0]["dependencies"] = [{"source": "git+https://example.com/sdk"}]
         self.assertIn("Git dependency", self.validate()[0])
 
+    def test_rejects_target_specific_git_dependency(self):
+        self.metadata["packages"][0]["dependencies"] = [{
+            "source": "git+https://example.com/sdk",
+            "target": 'cfg(target_os = "wasi")',
+            "kind": "dev",
+        }]
+        self.assertIn("Git dependency", self.validate()[0])
+
     def test_rejects_transitive_git_packages(self):
-        self.metadata["packages"][2]["source"] = "git+https://example.com/schema"
+        self.metadata["packages"][1]["source"] = "git+https://example.com/schema"
         self.assertIn("Git dependency", self.validate()[0])
 
     def test_rejects_incomplete_metadata(self):
@@ -139,6 +134,17 @@ getrandom_03 = { package = "getrandom", path = "support/getrandom-03" }
     def test_rejects_missing_graph_nodes(self):
         self.metadata["resolve"]["nodes"] = []
         self.assertIn("Incomplete dependency graph", self.validate()[0])
+
+    def test_main_ignores_deleted_tracked_manifests(self):
+        script = self.root / ".github/scripts/check_release_dependencies.py"
+        tracked = b"Cargo.toml\0sdk/Cargo.toml\0deleted/Cargo.toml\0"
+        with (
+            patch.object(check_release_dependencies, "__file__", str(script)),
+            patch.object(check_release_dependencies.subprocess, "check_output",
+                         side_effect=[json.dumps(self.metadata).encode(), tracked]),
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(check_release_dependencies.main(), 0)
 
 
 if __name__ == "__main__":

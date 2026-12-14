@@ -8,7 +8,6 @@ members = [
     "macros",
     "make_test_images",
     "sdk",
-    "support/getrandom-03",
 ]
 
 # members in this workspace can share this version setting
@@ -27,9 +26,3 @@ debug = 2              # symbols for debugging - switch to 1 to disable debug sy
 strip = true  # Automatically strip symbols from the binary.
 opt-level = 3
 lto = "thin"  # Link time optimization.
-
-
-[patch.crates-io]
-# jsonschema's wasm dependencies still require getrandom 0.3, which rejects WASIp3.
-# Keep the full schema test suite using the supported 0.4 randomness implementation.
-getrandom_03 = { package = "getrandom", path = "support/getrandom-03" }

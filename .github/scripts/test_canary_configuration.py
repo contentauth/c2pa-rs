@@ -28,6 +28,12 @@ import unittest
 
 class CanaryConfigurationTests(unittest.TestCase):
     def test_overrides_apply_to_every_command_without_editing_manifest(self):
+        self.assert_overrides_apply(b"")
+
+    def test_overrides_coexist_with_development_patch(self):
+        self.assert_overrides_apply(b'\n[patch.crates-io]\ncanary_probe = { path = "probe" }\n')
+
+    def assert_overrides_apply(self, extra_patch):
         root = Path(__file__).resolve().parents[2]
         workflow = (root / ".github/workflows/canary-extracted-crates.yml").read_text()
         block = workflow.split("      - name: Build and test\n        run: |\n", 1)[1]
@@ -46,7 +52,9 @@ jq() {{ cat >/dev/null; printf '%s\\n' file_io; }}
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             manifest = directory / "Cargo.toml"
-            original = (root / "Cargo.toml").read_bytes()
+            # Keep covering coexistence with a development patch, even though
+            # release manifests must not contain any patches.
+            original = (root / "Cargo.toml").read_bytes() + extra_patch
             manifest.write_bytes(original)
             log = directory / "commands.jsonl"
             subprocess.run(
@@ -66,7 +74,10 @@ jq() {{ cat >/dev/null; printf '%s\\n' file_io; }}
                 self.assertEqual(command[4], action)
             self.assertEqual(manifest.read_bytes(), original)
             parsed = tomllib.loads(manifest.read_text())
-            self.assertEqual(parsed["patch"]["crates-io"]["getrandom_03"]["package"], "getrandom")
+            if extra_patch:
+                self.assertEqual(parsed["patch"]["crates-io"]["canary_probe"]["path"], "probe")
+            else:
+                self.assertNotIn("patch", parsed)
 
 
 if __name__ == "__main__":

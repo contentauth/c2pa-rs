@@ -407,7 +407,6 @@ jobs:
           RUST_MIN_STACK: 16777216
           FEATURES: ${{needs.get-features.outputs.rust-native-features}}
         run: |
-          cargo test --target wasm32-wasip3 -p getrandom@0.3.4 --all-features
           cargo test --target wasm32-wasip3 -p c2pa --features "$FEATURES" --no-default-features -- --no-capture
 
   clippy_check:
