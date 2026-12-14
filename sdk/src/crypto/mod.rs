@@ -31,6 +31,9 @@ pub(crate) fn cert_chain_pem_to_der(cert_chain_pem: &[u8]) -> crate::Result<Vec<
     let fixed = String::from_utf8_lossy(cert_chain_pem).replace("\\n", "\n");
 
     contentauth_pki::x509::pem::certificate_ders(fixed.as_bytes())
-        .map(|der| der.map_err(|_| crate::Error::CoseInvalidCert))
+        .map(|der| {
+            der.map(|der| der.into_bytes())
+                .map_err(|_| crate::Error::CoseInvalidCert)
+        })
         .collect()
 }

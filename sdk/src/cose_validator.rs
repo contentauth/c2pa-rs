@@ -247,7 +247,7 @@ pub(crate) fn get_signing_info(
 
     let certs = match sign1 {
         Ok(s) => match certificate_chain_from_sign1_for_sdk(&s) {
-            Ok(c) => certificate_chain(c.iter().map(Vec::as_slice)),
+            Ok(c) => certificate_chain(c.iter().map(Vec::as_slice)).into_bytes(),
             Err(_) => Vec::new(),
         },
         Err(_e) => Vec::new(),

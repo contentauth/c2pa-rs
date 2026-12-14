@@ -21,13 +21,54 @@ use thiserror::Error;
 #[error("{0}")]
 pub struct PemError(String);
 
+/// Certificate DER bytes decoded from a PEM block.
+///
+/// This identifies the intended encoding, not a parsed or validated certificate.
+/// The structural decoder deliberately accepts arbitrary labels and contents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CertificateDer(Vec<u8>);
+
+impl CertificateDer {
+    /// Take the decoded bytes without copying or validating them.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl AsRef<[u8]> for CertificateDer {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A PEM-encoded sequence of certificate blocks in supplied order.
+///
+/// The sequence may be empty; its contents have not been parsed or validated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CertificateChainPem(Vec<u8>);
+
+impl CertificateChainPem {
+    /// Take the PEM bytes without copying.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl AsRef<[u8]> for CertificateChainPem {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Decode successive PEM blocks without validating labels or certificate DER.
 ///
 /// Preamble and text between blocks are tolerated. Errors are yielded lazily,
 /// preserving preceding blocks. JSON escapes are not interpreted here.
-pub fn certificate_ders(input: &[u8]) -> impl Iterator<Item = Result<Vec<u8>, PemError>> + '_ {
+pub fn certificate_ders(
+    input: &[u8],
+) -> impl Iterator<Item = Result<CertificateDer, PemError>> + '_ {
     x509_parser::pem::Pem::iter_from_buffer(input).map(|pem| {
-        pem.map(|pem| pem.contents)
+        pem.map(|pem| CertificateDer(pem.contents))
             .map_err(|error| PemError(error.to_string()))
     })
 }
@@ -36,7 +77,9 @@ pub fn certificate_ders(input: &[u8]) -> impl Iterator<Item = Result<Vec<u8>, Pe
 ///
 /// Uses padded standard Base64, 64-column lines, LF line endings, and a final
 /// newline per block. This does not parse or validate the supplied encodings.
-pub fn certificate_chain<'a>(certificates: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+pub fn certificate_chain<'a>(
+    certificates: impl IntoIterator<Item = &'a [u8]>,
+) -> CertificateChainPem {
     const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----\n";
     const END: &[u8] = b"-----END CERTIFICATE-----\n";
     const LINE_LENGTH: usize = 64;
@@ -54,7 +97,7 @@ pub fn certificate_chain<'a>(certificates: impl IntoIterator<Item = &'a [u8]>) -
         output.extend_from_slice(END);
     }
 
-    output
+    CertificateChainPem(output)
 }
 
 #[cfg(test)]
@@ -73,8 +116,8 @@ mod tests {
             "A".repeat(64),
         );
 
-        assert_eq!(encoded, expected.as_bytes());
-        assert!(certificate_chain([]).is_empty());
+        assert_eq!(encoded.as_ref(), expected.as_bytes());
+        assert!(certificate_chain([]).as_ref().is_empty());
     }
 
     #[test]
@@ -83,7 +126,7 @@ mod tests {
                       between blocks\n-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n";
         let mut blocks = certificate_ders(input);
 
-        assert_eq!(blocks.next().ok_or("missing first block")??, b"x");
+        assert_eq!(blocks.next().ok_or("missing first block")??.as_ref(), b"x");
         assert!(blocks.next().ok_or("missing malformed block")?.is_err());
         assert!(certificate_ders(b"no PEM here").next().is_none());
         assert!(certificate_ders(b"-----BEGIN CERTIFICATE-----\neA==")

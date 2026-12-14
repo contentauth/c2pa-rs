@@ -285,6 +285,7 @@ impl CertificateTrustPolicy {
             .into_bytes();
 
         let trust_anchor_ders = certificate_ders(&trust_anchor_pems)
+            .map(|der| der.map(|der| der.into_bytes()))
             .collect::<Result<_, _>>()
             .map_err(|error| InvalidCertificateError(error.to_string()))?;
 
@@ -348,7 +349,7 @@ impl CertificateTrustPolicy {
             let der = der.map_err(|error| InvalidCertificateError(error.to_string()))?;
 
             self.end_entity_cert_set
-                .insert(base64_sha256_cert_der(&der));
+                .insert(base64_sha256_cert_der(der.as_ref()));
         }
 
         Ok(())

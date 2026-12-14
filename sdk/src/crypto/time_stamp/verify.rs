@@ -157,18 +157,14 @@ pub fn verify_time_stamp(
         // The certificate must be on the trust list to be considered valid.
         if verify_trust {
             // Order certificates from leaf to root before trust validation.
-            let candidates: Vec<_> = verified
-                .signature()
-                .certificate_candidates()
-                .map_err(|_| {
-                    TimeStampError::DecodeError("failed to parse certificates".to_string())
-                })?
-                .into_iter()
-                .map(contentauth_pki::sdk_compat::legacy_certificate)
-                .collect();
+            let candidates = verified.signature().certificate_candidates().map_err(|_| {
+                TimeStampError::DecodeError("failed to parse certificates".to_string())
+            })?;
+
+            let leaf = contentauth_pki::sdk_compat::legacy_certificate(candidates.leaf().clone());
 
             let ordered_cert_ders: Vec<_> = candidates
-                .iter()
+                .certificates()
                 .map(|certificate| certificate.certificate_der().to_vec())
                 .collect();
 
@@ -179,7 +175,7 @@ pub fn verify_time_stamp(
                 &CertificateTrustPolicy::new(),
                 &mut profile_log,
                 Some(&tst),
-                Some(&candidates[0]),
+                Some(&leaf),
             );
 
             let profile_failed = profile_result.is_err()

@@ -205,13 +205,20 @@ or encoding.
 encoding without validating labels or certificate DER. Encoding preserves order,
 duplicates, padded Base64, 64-column lines, LF endings, and empty blocks. Decoding
 is incremental so hosts retain their own partial-update and error behavior.
+Decoded blocks use `CertificateDer`; encoded sequences use `CertificateChainPem`.
+These distinct types identify the intended encoding without claiming certificate
+validity. Both borrow bytes through `AsRef<[u8]>` and transfer ownership through
+`into_bytes()` at host boundaries.
 JSON-escaped newline normalization, mixed credential/hash lists, private-credential
 acceptance, and trust-list metadata remain SDK policy.
 
 `ParsedCertificate::candidate_chain` assembles an untrusted sequence using decoded
 issuer/subject name equality and the first unused matching candidate. It preserves
 duplicate occurrences, omits unrelated entries, and terminates cycles; it does not
-authenticate issuance or establish a valid path. The OCSP `issuer_candidate` method
+authenticate issuance or establish a valid path. Its `CertificateChain` result is
+nonempty, exposes the starting `leaf()` and ordered `certificates()`, and is distinct
+from the `ParsedChain` context used for backend evaluation.
+The OCSP `issuer_candidate` method
 continues to use raw-name matching and lazy, malformed-candidate skipping instead.
 Timestamp signature results retain their parsed signer for metadata, profile checks,
 and candidate assembly. Candidate assembly checks every remaining certificate before

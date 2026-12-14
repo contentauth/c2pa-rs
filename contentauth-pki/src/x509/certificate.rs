@@ -25,7 +25,7 @@ use x509_parser::{
 };
 
 use crate::x509::{
-    chain::ChainError,
+    chain::{CertificateChain, ChainError},
     eku::Eku,
     profile::{CertificateProfileError, ProfileError},
 };
@@ -125,17 +125,29 @@ impl<'a> ParsedCertificate<'a> {
     /// uses decoded X.509 names rather than their raw encodings.
     ///
     /// No issuance, signature, CA authority, profile, validity, or trust is checked.
-    pub fn candidate_chain(self, candidates: impl IntoIterator<Item = Self>) -> Vec<Self> {
+    pub fn candidate_chain(
+        self,
+        candidates: impl IntoIterator<Item = Self>,
+    ) -> CertificateChain<'a> {
         let mut remaining: Vec<_> = candidates.into_iter().collect();
-        let mut ordered = vec![self];
+        let mut chain = CertificateChain {
+            leaf: self,
+            issuers: Vec::new(),
+        };
 
         while let Some(index) = remaining.iter().position(|candidate| {
-            ordered[ordered.len() - 1].certificate.issuer() == candidate.certificate.subject()
+            chain
+                .issuers
+                .last()
+                .unwrap_or(&chain.leaf)
+                .certificate
+                .issuer()
+                == candidate.certificate.subject()
         }) {
-            ordered.push(remaining.remove(index));
+            chain.issuers.push(remaining.remove(index));
         }
 
-        ordered
+        chain
     }
 
     /// Check only the certificate's inclusive validity interval at a host-supplied

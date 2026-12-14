@@ -64,7 +64,10 @@ use crate::{
         signed_data_and_bytes_from_time_stamp_response, signed_data_from_time_stamp_response,
         tst_info_from_signed_data, ContentInfo, SignedData, SignerIdentifier, SignerInfo,
     },
-    x509::{certificate::subject_key_identifier_matches, profile::ProfileError, ParsedCertificate},
+    x509::{
+        certificate::subject_key_identifier_matches, profile::ProfileError, CertificateChain,
+        ParsedCertificate,
+    },
 };
 
 /// Stage at which a candidate failed, independent of host status-code policy.
@@ -389,7 +392,7 @@ impl<'a> SignatureVerifiedTimestamp<'a> {
     /// entries. The signer is reused without decoding it again. Certificates
     /// retain the strict parsing already required by the timestamp envelope.
     /// No path is authenticated.
-    pub fn certificate_candidates(&self) -> Result<Vec<ParsedCertificate<'a>>, ProfileError> {
+    pub fn certificate_candidates(&self) -> Result<CertificateChain<'a>, ProfileError> {
         let candidates = self
             .certificates
             .iter()

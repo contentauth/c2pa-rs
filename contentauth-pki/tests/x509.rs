@@ -60,17 +60,20 @@ fn candidate_ordering_preserves_names_duplicates_cycles_and_untrusted_inputs() {
 
     assert_eq!(
         ordered
-            .iter()
+            .certificates()
             .map(ParsedCertificate::certificate_der)
             .collect::<Vec<_>>(),
         [&leaf, &intermediate, &root, &root].map(Vec::as_slice)
     );
-    assert!(!ordered[0].is_issued_by(&ordered[1]));
+    assert!(!ordered
+        .leaf()
+        .is_issued_by(ordered.certificates().nth(1).unwrap()));
     assert_eq!(
         ParsedCertificate::from_der(&leaf)
             .unwrap()
             .candidate_chain([])
-            .len(),
+            .certificates()
+            .count(),
         1
     );
 
@@ -80,7 +83,7 @@ fn candidate_ordering_preserves_names_duplicates_cycles_and_untrusted_inputs() {
         .unwrap()
         .candidate_chain([ParsedCertificate::from_der(&b).unwrap()]);
 
-    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered.certificates().count(), 2);
 }
 
 #[test]

@@ -60,3 +60,4 @@ pub mod profile;
 pub(crate) mod certificate;
 
 pub use certificate::ParsedCertificate;
+pub use chain::CertificateChain;

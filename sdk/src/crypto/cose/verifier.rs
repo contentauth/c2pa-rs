@@ -303,7 +303,7 @@ impl Verifier<'_> {
             issuer_org: sign_cert.subject_organization(),
             common_name: sign_cert.subject_common_name(),
             validated: true,
-            cert_chain: certificate_chain(certs.iter().map(Vec::as_slice)),
+            cert_chain: certificate_chain(certs.iter().map(Vec::as_slice)).into_bytes(),
             // No revocation check runs here, so the status is unknown.
             revocation_status: None,
             ..Default::default()
