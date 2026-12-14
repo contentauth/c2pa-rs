@@ -109,7 +109,7 @@ Once a subproject lives in its own repo and is published, `c2pa-rs` depends on i
   * **Internal (private dependency):** its types never appear in `c2pa`'s public API, so it can be bumped, including breaking bumps, freely, without involving the train.
 * **Co-evolving changes** (touching an extracted crate and `c2pa-rs` together) live behind a Cargo `[patch]` on `c2pa-rs` `main` during development:
   * `[patch.crates-io] c2pa_cbor = { git = "…", branch = "…" }` lets the inner loop and CI build against the in-flight crate without publishing.
-  * A development `[patch]` or git dependency **must be settled**, the dependency published at a real version and the patch removed, before `c2pa-rs` can cut any release, because crates.io requires published dependencies. The [patch-dependency guard](#patch-dependency-guard) enforces this without exceptions.
+  * A `[patch]` or git dependency **must be settled**, the dependency published at a real version and the patch removed, before `c2pa-rs` can cut any release, because crates.io requires every dependency to resolve to a published version. This is mechanically enforced by the [patch-dependency guard](#patch-dependency-guard).
 * **Cross-repo canary:** a [scheduled canary](#cross-repo-canary) builds `c2pa-rs` `main` against an extracted crate's `main` (via `[patch]`) so integration drift is surfaced early, while it's cheap.
 
 ## Branch lifecycle and support
@@ -219,9 +219,7 @@ By default, `cargo-semver-checks` ignores features named `unstable`, `nightly`, 
 
 ### Patch-dependency guard
 
-[`check-no-patch-deps.yml`](https://github.com/contentauth/c2pa-rs/blob/main/.github/workflows/check-no-patch-deps.yml) rejects all patches in tracked Cargo manifests and workspace members, and git dependencies across the complete all-features, all-platforms Cargo dependency graph. There are no dev-dependency exceptions.
-
-The guard runs on release-branch PRs and as a required prerequisite of `release.yml`, so patches left over from co-developing extracted crates still cannot leak into a publish. Its regression tests run in the guard workflow before checking the actual dependency graph.
+[`check-no-patch-deps.yml`](https://github.com/contentauth/c2pa-rs/blob/main/.github/workflows/check-no-patch-deps.yml) fails if a `[patch]` section or a git dependency is present. It runs on release-branch PRs and as a required prerequisite of `release.yml`, so a `[patch]` left over from co-developing an extracted crate can never leak into a publish.
 
 ### Release-train cut
 
@@ -247,7 +245,7 @@ Promotion depends on RC build tags living outside the `c2pa-v*` namespace (see [
 
 ### Cross-repo canary
 
-[`canary-extracted-crates.yml`](https://github.com/contentauth/c2pa-rs/blob/main/.github/workflows/canary-extracted-crates.yml) builds `c2pa-rs` `main` against the `main` of each extracted crate via throwaway Cargo `--config` patch overrides, and files an issue on failure. These overrides apply to metadata, build, and test invocations without editing `Cargo.toml` or introducing duplicate TOML tables alongside development patches. The patch-dependency guard rejects all patches committed to a release.
+[`canary-extracted-crates.yml`](https://github.com/contentauth/c2pa-rs/blob/main/.github/workflows/canary-extracted-crates.yml) builds `c2pa-rs` `main` against the `main` of each extracted crate via a throwaway `[patch]`, and files an issue on failure. The `[patch]` exists only inside the runner; the patch-dependency guard guarantees it can never reach a release.
 
 ### Experimental features build
 

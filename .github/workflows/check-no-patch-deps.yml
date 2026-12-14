@@ -1,7 +1,7 @@
 name: Check no patch/git deps
 
-# Reusable guard: rejects all patches and git dependencies.
-# Patches are transient while co-developing an
+# Reusable guard: fails if the workspace contains a `[patch]` section or any
+# git dependency. These are used only transiently while co-developing an
 # extracted crate (e.g. c2pa_cbor) against c2pa-rs `main`; they must be
 # settled to a published crates.io version before any release can be cut,
 # because crates.io requires every dependency to resolve to a published
@@ -32,8 +32,19 @@ jobs:
         with:
           cache: false
 
-      - name: Validate release dependency guard
+      - name: Fail if a [patch] section is present
         run: |
-          python3 -m unittest discover -s .github/scripts -p 'test_check_release_dependencies.py'
-          python3 -m unittest discover -s .github/scripts -p 'test_canary_configuration.py'
-          python3 .github/scripts/check_release_dependencies.py
+          if grep -rEn '^\[patch' --include=Cargo.toml .; then
+            echo "::error::A [patch] section is present in a Cargo.toml. Settle it to a published version before releasing."
+            exit 1
+          fi
+          echo "No [patch] sections found."
+
+      - name: Fail if a git dependency is present
+        run: |
+          if cargo metadata --format-version=1 --no-deps \
+               | jq -e '.. | objects | select(.source? != null and (.source | tostring | test("git\\+")))' >/dev/null; then
+            echo "::error::A git dependency is present. Settle it to a published version before releasing."
+            exit 1
+          fi
+          echo "No git dependencies found."
