@@ -47,8 +47,9 @@ To build and test locally, run:
 make test
 ```
 
-The build will have two features activated: `rust_native_crypto` and `file_io`.
-Note that running the `make test` command will also check formatting of the code.
+The tests use `rust_native_crypto` along with the default features, including
+`unstable_asset_io`. Running `make test` also checks formatting. See the
+[asset-io guide](../docs/asset-io.md) for building with legacy handlers.
 
 The build generates `c2pa.h` alongside the library in the target profile directory
 (for example, `target/aarch64-apple-ios/release`). Set `C2PA_HEADER_DIR` to override

@@ -28,7 +28,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["openssl", "default_http"]
+default = ["openssl", "default_http", "unstable_asset_io"]
 add_thumbnails = ["dep:image"]
 # Experimental Builder action/ingredient filtering API (`Builder::filter_actions`,
 # `Builder::filter_ingredients`, `Ingredient::effective_id`). Experimental feature: exempt from
@@ -41,9 +41,8 @@ unstable_builder_filter = []
 # guarantees and may change or be removed in any release. See docs/experimental-features.md.
 unstable_plain_text = ["dep:unicode-normalization"]
 
-# EXPERIMENT: BMFF, JPEG, PNG, SVG, RIFF, TIFF/DNG, MP3, FLAC and GIF use asset-io;
-# PDF does too with the pdf feature.
-# Exempt from semantic-versioning stability guarantees; see docs/experimental-features.md.
+# Transitional default: BMFF, JPEG, PNG, SVG, RIFF, TIFF/DNG, MP3, FLAC and GIF
+# use asset-io; PDF does too with the pdf feature. See docs/asset-io.md.
 unstable_asset_io = ["dep:asset-io"]
 
 file_io = ["dep:glob"]

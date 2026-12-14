@@ -43,6 +43,7 @@ These features are enabled by default:
 
 - `default_http`: Enables default HTTP features for sync and async HTTP resolvers (`http_req`, `http_reqwest`, `http_wasi`, and `http_std`).
 - `openssl`: Uses the vendored `openssl` implementation for cryptography.
+- `unstable_asset_io`: Uses asset-io handlers for supported formats. To use the legacy handlers or to enable asset-io with default features disabled, see [asset-io integration](asset-io.md).
 
 > [!NOTE]
 > One of `openssl` or `rust_native_crypto` must be enabled. If both are enabled, `rust_native_crypto` is used.
