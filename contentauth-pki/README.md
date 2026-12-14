@@ -9,6 +9,18 @@ verification, and certificate-backed COSE Sign1 signing mechanics and verificati
 profile policy selection, trust, OCSP acquisition and acceptance, and COSE
 orchestration remain in the C2PA SDK.
 
+`ParsedCertificate::issuer_candidate` performs ordered, lazy, name-only issuer
+discovery with the parsed certificate's strict or explicit SDK-compatible DER
+rules. A name match is not issuance, signature verification, CA authority, or
+trust. `is_valid_at` checks only an inclusive validity interval at a host-supplied
+time. The SDK shares fetched/stapled responder authorization while retaining
+historical credential time versus current fetched-responder time, delegated
+responder role checks, explicit-trust exceptions, and source-specific log
+commit behavior. Network transport, OCSP status windows, and source precedence
+remain SDK policy; these synchronous operations introduce no host-driven workflow.
+The SDK prepares request DER/base64 once per subject/issuer pair, preserving AIA
+order, duplicates, URL filtering, and bounded sync/async transport.
+
 The scope is public key infrastructure (PKI) workflows for content authenticity.
 COSE is supporting machinery, not a general-purpose COSE environment.
 

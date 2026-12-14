@@ -66,19 +66,6 @@ struct OcspRequestData {
     url: url::Url,
 }
 
-// Keep the legacy skip-on-error adapter and transport encoding in the SDK.
-fn build_ocsp_request(
-    subject_der: &[u8],
-    issuer_der: &[u8],
-    responder_url: &str,
-) -> Option<OcspRequestData> {
-    let request_der = ocsp::request_der(subject_der, issuer_der).ok()?;
-    let request_str = base64::encode(&request_der);
-    let url = url::Url::parse(responder_url).ok()?;
-
-    Some(OcspRequestData { request_str, url })
-}
-
 // Build OCSP requests for the certificate at `subject_index`, read from its own
 // AIA responder(s) with `certs[subject_index + 1]` as the issuer. This lets each
 // certificate in the chain (the leaf and each issuing CA) be queried, not just
@@ -92,15 +79,17 @@ fn process_ocsp_responders(
 
     let cert = parse_certificate(subject_der).ok()?;
 
-    // Discovery failures retain the historical missing-responder fallback.
-    let requests: Vec<_> = cert
-        .ocsp_responder_uris()
-        .ok()
+    // Keep discovery/request failures informational to the caller. Request DER
+    // remains strict even though AIA discovery uses SDK-compatible parsing.
+    let responders = cert.ocsp_responder_uris().ok()?;
+    let request_str = base64::encode(&ocsp::request_der(subject_der, issuer_der).ok()?);
+    let requests: Vec<_> = responders
         .into_iter()
-        .flat_map(|responders| {
-            responders
-                .into_iter()
-                .filter_map(|responder| build_ocsp_request(subject_der, issuer_der, &responder))
+        .filter_map(|responder| {
+            Some(OcspRequestData {
+                request_str: request_str.clone(),
+                url: url::Url::parse(&responder).ok()?,
+            })
         })
         .collect();
 
@@ -254,12 +243,15 @@ mod tests {
             for (subject_variant, subject) in variants(&certs[index]).into_iter().enumerate() {
                 for (issuer_variant, issuer) in variants(&certs[index + 1]).into_iter().enumerate()
                 {
-                    let request = build_ocsp_request(&subject, &issuer, "http://ocsp.test");
+                    let request = process_ocsp_responders(&[subject.clone(), issuer], 0);
 
                     if subject_variant == 0 || issuer_variant == 0 {
                         assert!(request.is_none());
                     } else {
-                        assert_eq!(base64::decode(&request.unwrap().request_str).unwrap(), der);
+                        assert_eq!(
+                            base64::decode(&request.unwrap()[0].request_str).unwrap(),
+                            der
+                        );
                     }
                 }
             }
@@ -364,12 +356,12 @@ mod tests {
         received_issuer[name_offset..name_offset + canonical_name.len()]
             .copy_from_slice(&received_name);
 
-        let canonical =
-            build_ocsp_request(&certs[0], &canonical_issuer, "http://ocsp.test").unwrap();
-        let received = build_ocsp_request(&certs[0], &received_issuer, "http://ocsp.test").unwrap();
-        assert_eq!(received.request_str, canonical.request_str);
+        let canonical = process_ocsp_responders(&[certs[0].clone(), canonical_issuer], 0).unwrap();
+        let received =
+            process_ocsp_responders(&[certs[0].clone(), received_issuer.clone()], 0).unwrap();
+        assert_eq!(received[0].request_str, canonical[0].request_str);
 
-        let encoded = base64::decode(&received.request_str).unwrap();
+        let encoded = base64::decode(&received[0].request_str).unwrap();
         let request = <OcspRequest as der::Decode>::from_der(&encoded).unwrap();
         assert!(crate::crypto::ocsp::tests::cert_id_matches_signer(
             &request.tbs_request.request_list[0].req_cert,
@@ -378,14 +370,13 @@ mod tests {
     }
 
     #[test]
-    fn request_building_rejects_missing_invalid_certificates_and_urls() {
+    fn request_building_rejects_missing_invalid_certificates_and_aia() {
         let certs = ca_chain();
-        for (subject, issuer, url) in [
-            (&[][..], certs[1].as_slice(), "http://ocsp.test"),
-            (certs[0].as_slice(), &[][..], "http://ocsp.test"),
-            (certs[0].as_slice(), certs[1].as_slice(), "not a URL"),
+        for chain in [
+            vec![vec![], certs[1].clone()],
+            vec![certs[0].clone(), vec![]],
         ] {
-            assert!(build_ocsp_request(subject, issuer, url).is_none());
+            assert!(process_ocsp_responders(&chain, 0).is_none());
         }
 
         assert!(process_ocsp_responders(&[], 0).is_none());
@@ -433,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_aia_urls_are_skipped_without_reordering_valid_responders() {
+    fn requests_share_cert_id_without_reordering_or_deduplicating_valid_aia_urls() {
         let mut certs = ca_chain();
         let mut leaf = Certificate::from_der(&certs[0]).unwrap();
         let extension = leaf
@@ -452,16 +443,33 @@ mod tests {
         invalid[start..start + uri.len()].fill(b'!');
 
         let invalid = Any::new(x509_cert::der::Tag::Sequence, invalid).unwrap();
+        let mut next = original[0].value().to_vec();
+        next[start..start + uri.len()].copy_from_slice(b"http://next-ocsp.test");
+        let next = Any::new(x509_cert::der::Tag::Sequence, next).unwrap();
         extension.extn_value = OctetString::new(
-            vec![invalid.clone(), original[0].clone(), invalid]
-                .to_der()
-                .unwrap(),
+            vec![
+                invalid.clone(),
+                next.clone(),
+                original[0].clone(),
+                invalid,
+                next,
+            ]
+            .to_der()
+            .unwrap(),
         )
         .unwrap();
 
         certs[0] = leaf.to_der().unwrap();
 
-        assert_eq!(responder_hosts(&certs, 0), ["leaf-ocsp.test"]);
+        assert_eq!(
+            responder_hosts(&certs, 0),
+            ["next-ocsp.test", "leaf-ocsp.test", "next-ocsp.test"]
+        );
+
+        let encoded = process_ocsp_responders(&certs, 0).unwrap();
+        assert!(encoded
+            .iter()
+            .all(|request| request.request_str == encoded[0].request_str));
 
         let (resolver, requests) = resolver(Reply::Bytes);
         let context = Context::new().with_resolver(resolver);
