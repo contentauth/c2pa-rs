@@ -11,15 +11,17 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Deterministic, certificate-backed COSE Sign1 verification.
+//! Deterministic, certificate-backed COSE Sign1 signing mechanics and verification.
 //!
 //! Parsing does not authenticate a payload, certificate chain, or header. A valid
 //! signature establishes only possession of the signing certificate's key, not
 //! certificate issuance, profile validity, trust, time, or application acceptance.
 //! In particular, unprotected headers (including timestamps and revocation data)
 //! are never authenticated by Sign1 verification. Hosts select header policy and
-//! retain all C2PA/CAWG orchestration and reporting. This is not a signing framework
-//! or a general-purpose COSE environment.
+//! retain all C2PA/CAWG orchestration and reporting. [`SigningHeader`] prepares a
+//! [`SigningRequest`]; attaching a host-produced signature yields a context-bound
+//! [`PreparedSignature`] for envelope encoding, not cryptographic validity.
+//! Signer invocation remains host-side. This is not a general-purpose COSE environment.
 //!
 //! We intend to replace the internal `coset` codec with `c2pa_cbor::cose`.
 //! Its current parser applies header-policy checks before the SDK can preserve
@@ -61,6 +63,13 @@ use thiserror::Error;
 use x509_parser::{der_parser::oid, oid_registry::Oid, x509::AlgorithmIdentifier};
 
 use crate::x509::certificate::ParsedCertificate;
+
+mod signing;
+
+pub use signing::{
+    ContentType, PayloadStorage, PreparedSignature, SigningError, SigningHeader, SigningRequest,
+    UnprotectedHeader,
+};
 
 /// An explicit host choice of certificate-header interpretation.
 ///

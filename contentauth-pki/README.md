@@ -5,12 +5,41 @@ workspace crate. The acquisition foundation implements host-driven RFC 3161
 timestamp acquisition. Subsequent layers add deterministic timestamp
 cryptographic verification, X.509 certificate/profile/chain mechanics,
 deterministic OCSP responder discovery, request encoding, and signature/CertID
-verification, and certificate-backed COSE Sign1 verification. Application roles,
+verification, and certificate-backed COSE Sign1 signing mechanics and verification. Application roles,
 profile policy selection, trust, OCSP acquisition and acceptance, and COSE
 orchestration remain in the C2PA SDK.
 
 The scope is public key infrastructure (PKI) workflows for content authenticity.
 COSE is supporting machinery, not a general-purpose COSE environment.
+
+`cose::SigningHeader` constructs protected algorithm/x5chain/content-type headers.
+Its `prepare` method returns a `SigningRequest` retaining that immutable header,
+payload, and the signing input encoded with the supplied external AAD. The host
+signs `request.as_bytes()` and returns the raw signature to
+`request.with_signature`, consuming the request and performing certificate-aware
+ECDSA DER-to-P1363 normalization. The resulting `PreparedSignature` alone can
+serialize an envelope. `PayloadStorage::Embedded` uses the retained payload;
+`Detached` omits it. Callers cannot substitute another header or payload during
+serialization or bypass normalization with raw signature bytes.
+No new public signing type exposes codec types. Certificates retain
+their original bytes and order; only DER ECDSA normalization parses the leaf,
+retaining legacy trailing-byte acceptance without profile, key/algorithm, or
+trust enforcement. Non-DER and non-ECDSA signatures pass through unchanged.
+Preparation does not prove that the host signed the supplied input or that its
+signature is valid. Those guarantees require separate cryptographic verification.
+
+`UnprotectedHeader::from_cbor` structurally decodes the host's metadata once;
+`UnprotectedHeader::new` creates an empty map. `PreparedSignature::to_tagged_vec`
+accepts this typed header, not interchangeable CBOR/signature byte arrays.
+Structural decoding does not interpret timestamps, OCSP, or padding policy.
+The SDK retains signer/custom-provider invocation, sync/async v1/v2
+sequencing, timestamp acquisition, `Context`, JUMBF reservation estimates, and
+`pad`/`pad2` policy. Timestamp and OCSP COSE-header codecs remain SDK-side.
+The structural map constructor supports the provisional SDK codec bridge.
+These operations are pure deterministic encoding/conversion, not a new
+host-driven async workflow: there is no private callback state machine or
+executor. Existing timestamp acquisition continues to use
+`contentauth-sans-io-core` as described below.
 
 The crate uses `std` but has no HTTP client, executor, ambient clock, random
 number generator, SDK dependency, or implicit I/O. It uses

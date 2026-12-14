@@ -95,6 +95,7 @@ impl From<contentauth_pki::cose::VerificationError> for CoseError {
             VerificationError::MissingSigningCertificateChain => {
                 Self::MissingSigningCertificateChain
             }
+
             VerificationError::MultipleSigningCertificateChains => {
                 Self::MultipleSigningCertificateChains
             }
@@ -118,6 +119,25 @@ impl From<contentauth_pki::cose::VerificationError> for CoseError {
             }
 
             error => Self::InternalError(format!("unrecognized COSE verification error: {error}")),
+        }
+    }
+}
+
+impl From<contentauth_pki::cose::SigningError> for CoseError {
+    fn from(error: contentauth_pki::cose::SigningError) -> Self {
+        use contentauth_pki::cose::SigningError;
+
+        match error {
+            SigningError::UnsupportedSigningAlgorithm => Self::UnsupportedSigningAlgorithm,
+            SigningError::CertificateHeader(error) => Self::from(error),
+            SigningError::InvalidEcSignatureFormat => {
+                Self::CborGenerationError("incorrect EC signature format".into())
+            }
+
+            SigningError::RawSignerError(error) => Self::RawSignerError(error),
+            SigningError::CborGenerationError(error)
+            | SigningError::InvalidUnprotectedHeader(error) => Self::CborGenerationError(error),
+            error => Self::InternalError(format!("unrecognized COSE signing error: {error}")),
         }
     }
 }
