@@ -13,13 +13,11 @@
 
 #![allow(clippy::doc_lazy_continuation)] // Clippy and rustfmt aren't agreeing at the moment. :-(
 
-use std::{collections::HashSet, error::Error, fmt, io::BufRead, str::FromStr};
+use std::{collections::HashSet, error::Error, fmt, io::BufRead};
 
-use asn1_rs::{oid, FromDer, Oid};
 use async_generic::async_generic;
-use contentauth_pki::x509::pem::certificate_ders;
+use contentauth_pki::x509::{eku::Eku, pem::certificate_ders, ParsedCertificate};
 use thiserror::Error;
-use x509_parser::{certificate::X509Certificate, extensions::ExtendedKeyUsage};
 
 use crate::{
     crypto::{base64, hash::sha256},
@@ -81,10 +79,10 @@ pub struct CertificateTrustPolicy {
     end_entity_cert_set: HashSet<String>,
 
     /// Additional extended key usage (EKU) OIDs.
-    additional_ekus: HashSet<String>,
+    additional_ekus: HashSet<Eku>,
 
     /// mandatory EKUs, if on this list they must be present in the certificate for it to be valid
-    mandatory_ekus: HashSet<String>,
+    mandatory_ekus: HashSet<Eku>,
 
     /// passthrough mode
     passthrough: bool,
@@ -393,17 +391,17 @@ impl CertificateTrustPolicy {
         };
 
         for line in eku_oids.lines() {
-            if let Ok(_oid) = Oid::from_str(line) {
-                self.additional_ekus.insert(line.to_string());
+            if let Ok(purpose) = contentauth_pki::sdk_compat::configured_eku(line) {
+                self.additional_ekus.insert(purpose);
             }
         }
     }
 
-    pub(crate) fn allowed_ekus(&self) -> &HashSet<String> {
+    pub(crate) fn allowed_ekus(&self) -> &HashSet<Eku> {
         &self.additional_ekus
     }
 
-    pub(crate) fn mandatory_ekus(&self) -> &HashSet<String> {
+    pub(crate) fn mandatory_ekus(&self) -> &HashSet<Eku> {
         &self.mandatory_ekus
     }
 
@@ -416,8 +414,8 @@ impl CertificateTrustPolicy {
         };
 
         for line in eku_oids.lines() {
-            if let Ok(_oid) = Oid::from_str(line) {
-                self.mandatory_ekus.insert(line.to_string());
+            if let Ok(purpose) = contentauth_pki::sdk_compat::configured_eku(line) {
+                self.mandatory_ekus.insert(purpose);
             }
         }
     }
@@ -482,17 +480,13 @@ impl CertificateTrustPolicy {
     pub(crate) fn anchor_sets_for_certificate(
         &self,
         anchor_type: Option<TrustAnchorType>,
-        certificate_der: &[u8],
+        certificate: &ParsedCertificate<'_>,
     ) -> Result<Vec<&TrustAnchor>, CertificateTrustError> {
         let anchors: Vec<_> = self.anchor_sets_of_type(anchor_type).collect();
 
         if anchors.is_empty() {
             return Err(CertificateTrustError::CertificateNotTrusted);
         }
-
-        let certificate = X509Certificate::from_der(certificate_der)
-            .map_err(|_| CertificateTrustError::InvalidCertificate)?
-            .1;
 
         let eku = certificate
             .extended_key_usage()
@@ -507,9 +501,9 @@ impl CertificateTrustPolicy {
                     policy.additional_ekus.clone_from(&self.additional_ekus);
                     policy.add_valid_ekus(config.as_bytes());
 
-                    policy.has_allowed_eku(eku.value).is_some()
+                    policy.has_allowed_eku(&eku).is_some()
                 } else {
-                    self.has_allowed_eku(eku.value).is_some()
+                    self.has_allowed_eku(&eku).is_some()
                 }
             })
             .collect();
@@ -528,53 +522,6 @@ impl CertificateTrustPolicy {
             .find(|a| a.trust_anchor_type == kind && a.trust_anchor_uri == uri)
     }
 
-    // Returns true if all mandatory EKUs are present, false if any are missing.
-    #[cfg(test)]
-    pub(crate) fn verify_mandatory_ekus(&self, eku: &ExtendedKeyUsage) -> bool {
-        for mandatory_oid in self.mandatory_ekus.iter() {
-            let Ok(mandatory_oid) = Oid::from_str(mandatory_oid) else {
-                return false;
-            };
-
-            let mandatory_oid_str = mandatory_oid.to_string();
-
-            if mandatory_oid == EMAIL_PROTECTION_OID {
-                if !eku.email_protection {
-                    return false;
-                }
-                // was found, so continue to check any other mandatory EKUs
-                continue;
-            }
-
-            if mandatory_oid == TIMESTAMPING_OID {
-                if !eku.time_stamping {
-                    return false;
-                }
-                // was found, so continue to check any other mandatory EKUs
-                continue;
-            }
-
-            if mandatory_oid == OCSP_SIGNING_OID {
-                if !eku.ocsp_signing {
-                    return false;
-                }
-                // was found, so continue to check any other mandatory EKUs
-                continue;
-            }
-
-            // check any other EKUs that may be present in the certificate
-            let found = eku.other.iter().find(|extra_oid| {
-                let extra_oid_str = extra_oid.to_string();
-                extra_oid_str == mandatory_oid_str
-            });
-
-            if found.is_none() {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Return the first allowed EKU OID, if any.
     ///
     /// Claim-signing EKUs follow the configured set, including any built-in
@@ -583,32 +530,33 @@ impl CertificateTrustPolicy {
     /// timeStamping and OCSPSigning for their own roles; claim-signing boundaries
     /// reject both independently, even if explicitly configured. TSA and
     /// delegated OCSP profiles additionally require their mandatory EKUs.
-    pub(crate) fn has_allowed_eku<'a>(&self, eku: &'a ExtendedKeyUsage) -> Option<Oid<'a>> {
-        if eku.email_protection
+    pub(crate) fn has_allowed_eku(&self, eku: &[Eku]) -> Option<Eku> {
+        if eku.contains(&Eku::EMAIL_PROTECTION)
             && (self.additional_ekus.is_empty()
-                || self
-                    .additional_ekus
-                    .contains(&EMAIL_PROTECTION_OID.to_id_string()))
+                || self.additional_ekus.contains(&Eku::EMAIL_PROTECTION))
         {
-            return Some(EMAIL_PROTECTION_OID.clone());
+            return Some(Eku::EMAIL_PROTECTION);
         }
 
-        if eku.time_stamping {
-            return Some(TIMESTAMPING_OID.clone());
-        }
-
-        if eku.ocsp_signing {
-            return Some(OCSP_SIGNING_OID.clone());
-        }
-
-        for extra_oid in eku.other.iter().as_ref() {
-            let extra_oid_str = extra_oid.to_string();
-            if self.additional_ekus.contains(&extra_oid_str) {
-                return Some(extra_oid.clone());
+        for specialty in [Eku::TIME_STAMPING, Eku::OCSP_SIGNING] {
+            if let Some(purpose) = eku.iter().find(|purpose| **purpose == specialty) {
+                return Some(purpose.clone());
             }
         }
 
-        None
+        eku.iter()
+            .find(|purpose| {
+                ![
+                    Eku::ANY,
+                    Eku::SERVER_AUTH,
+                    Eku::CLIENT_AUTH,
+                    Eku::CODE_SIGNING,
+                ]
+                .contains(*purpose)
+                    && **purpose != Eku::EMAIL_PROTECTION
+                    && self.additional_ekus.contains(*purpose)
+            })
+            .cloned()
     }
 }
 
@@ -696,23 +644,17 @@ impl fmt::Display for InvalidCertificateError {
 
 impl Error for InvalidCertificateError {}
 
-static EMAIL_PROTECTION_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .4);
-#[cfg(test)]
-static C2PA_CLAIM_SIGNING_OID: Oid<'static> = oid!(1.3.6 .1 .4 .1 .62558 .2 .1);
-static TIMESTAMPING_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .8);
-static OCSP_SIGNING_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .9);
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
     #![allow(clippy::panic)]
     #![allow(clippy::unwrap_used)]
-    use asn1_rs::{oid, Oid};
     use c2pa_macros::c2pa_test_async;
     use c2pa_raw_crypto::SigningAlg;
+    use contentauth_pki::x509::eku::Eku;
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
-    use x509_parser::{extensions::ExtendedKeyUsage, pem::Pem};
+    use x509_parser::pem::Pem;
 
     use crate::{
         crypto::cose::{
@@ -809,8 +751,10 @@ mod tests {
         policy.add_mandatory_ekus(&[0xff]);
         assert!(policy.mandatory_ekus().is_empty());
         policy.add_mandatory_ekus(b"# comment\nnot an OID\n\n1.3.6.1.5.5.7.3.4\n");
-        assert!(policy.verify_mandatory_ekus(&email_eku()));
-        assert!(!policy.verify_mandatory_ekus(&time_stamping_eku()));
+        assert_eq!(
+            policy.mandatory_ekus(),
+            &std::collections::HashSet::from([Eku::EMAIL_PROTECTION])
+        );
     }
 
     #[c2pa_test_async]
@@ -901,7 +845,9 @@ mod tests {
         );
 
         assert_eq!(
-            ctp.has_allowed_eku(&document_signing_eku()).unwrap(),
+            ctp.has_allowed_eku(&document_signing_eku())
+                .unwrap()
+                .as_str(),
             DOCUMENT_SIGNING_OID
         );
 
@@ -951,8 +897,10 @@ mod tests {
     fn c2pa_claim_signing_eku_follows_defaults_and_configuration() {
         let ctp = CertificateTrustPolicy::default();
         assert_eq!(
-            ctp.has_allowed_eku(&c2pa_claim_signing_eku()).unwrap(),
-            super::C2PA_CLAIM_SIGNING_OID
+            ctp.has_allowed_eku(&c2pa_claim_signing_eku())
+                .unwrap()
+                .as_str(),
+            C2PA_CLAIM_SIGNING_OID
         );
 
         let mut ctp = CertificateTrustPolicy::new();
@@ -963,8 +911,10 @@ mod tests {
         assert!(ctp.has_allowed_eku(&c2pa_claim_signing_eku()).is_none());
         ctp.add_valid_ekus(b"1.3.6.1.4.1.62558.2.1");
         assert_eq!(
-            ctp.has_allowed_eku(&c2pa_claim_signing_eku()).unwrap(),
-            super::C2PA_CLAIM_SIGNING_OID
+            ctp.has_allowed_eku(&c2pa_claim_signing_eku())
+                .unwrap()
+                .as_str(),
+            C2PA_CLAIM_SIGNING_OID
         );
 
         ctp.clear_ekus();
@@ -978,20 +928,23 @@ mod tests {
     #[test]
     fn configured_ekus_accept_any_matching_claim_signer_purpose() {
         let mut eku = email_eku();
-        eku.other = c2pa_claim_signing_eku().other;
+        eku.extend(c2pa_claim_signing_eku());
         let mut ctp = CertificateTrustPolicy::new();
         ctp.add_valid_ekus(b"1.3.6.1.5.5.7.3.36");
         assert!(ctp.has_allowed_eku(&eku).is_none());
         ctp.add_valid_ekus(b"1.3.6.1.4.1.62558.2.1");
         assert_eq!(
-            ctp.has_allowed_eku(&eku).unwrap(),
-            super::C2PA_CLAIM_SIGNING_OID
+            ctp.has_allowed_eku(&eku).unwrap().as_str(),
+            C2PA_CLAIM_SIGNING_OID
         );
 
-        eku.other.extend(document_signing_eku().other);
+        eku.extend(document_signing_eku());
         ctp.clear_ekus();
         ctp.add_valid_ekus(b"1.3.6.1.5.5.7.3.36");
-        assert_eq!(ctp.has_allowed_eku(&eku).unwrap(), DOCUMENT_SIGNING_OID);
+        assert_eq!(
+            ctp.has_allowed_eku(&eku).unwrap().as_str(),
+            DOCUMENT_SIGNING_OID
+        );
     }
 
     #[test]
@@ -1011,6 +964,53 @@ mod tests {
             ctp.has_allowed_eku(&email_eku()).unwrap(),
             EMAIL_PROTECTION_OID
         );
+    }
+
+    #[test]
+    fn typed_purpose_matching_preserves_priority_and_config_spelling() {
+        let document = Eku::new(DOCUMENT_SIGNING_OID).unwrap();
+        let claim = Eku::new(C2PA_CLAIM_SIGNING_OID).unwrap();
+        let mut policy = CertificateTrustPolicy::new();
+        policy
+            .add_valid_ekus(format!("{DOCUMENT_SIGNING_OID}\n{C2PA_CLAIM_SIGNING_OID}").as_bytes());
+
+        assert_eq!(
+            policy.has_allowed_eku(&[claim.clone(), document.clone()]),
+            Some(claim.clone())
+        );
+        assert_eq!(
+            policy.has_allowed_eku(&[document.clone(), claim]),
+            Some(document.clone())
+        );
+
+        let mut purposes = vec![document, Eku::OCSP_SIGNING, Eku::TIME_STAMPING];
+        assert_eq!(policy.has_allowed_eku(&purposes), Some(Eku::TIME_STAMPING));
+        purposes.push(Eku::EMAIL_PROTECTION);
+        assert_eq!(policy.has_allowed_eku(&purposes), Some(Eku::TIME_STAMPING));
+        policy.add_valid_ekus(Eku::EMAIL_PROTECTION.as_str().as_bytes());
+        assert_eq!(
+            policy.has_allowed_eku(&purposes),
+            Some(Eku::EMAIL_PROTECTION)
+        );
+
+        policy.clear_ekus();
+        policy.add_valid_ekus(b"1.3.6.1.5.5.7.3.04\n3.1.1\n1.2\n");
+        assert!(!policy.allowed_ekus().is_empty());
+        assert!(policy.has_allowed_eku(&email_eku()).is_none());
+        assert!(policy
+            .allowed_ekus()
+            .iter()
+            .any(|purpose| purpose.as_str() == "1.3.6.1.5.5.7.3.04"));
+
+        for purpose in [
+            Eku::ANY,
+            Eku::SERVER_AUTH,
+            Eku::CLIENT_AUTH,
+            Eku::CODE_SIGNING,
+        ] {
+            policy.add_valid_ekus(purpose.as_str().as_bytes());
+            assert!(policy.has_allowed_eku(&[purpose]).is_none());
+        }
     }
 
     #[test]
@@ -1131,75 +1131,31 @@ mod tests {
         );
     }
 
-    fn email_eku() -> ExtendedKeyUsage<'static> {
-        ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: true,
-            time_stamping: false,
-            ocsp_signing: false,
-            other: vec![],
-        }
+    fn email_eku() -> Vec<Eku> {
+        vec![Eku::EMAIL_PROTECTION]
     }
 
-    fn document_signing_eku() -> ExtendedKeyUsage<'static> {
-        ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: false,
-            time_stamping: false,
-            ocsp_signing: false,
-            other: vec![DOCUMENT_SIGNING_OID.clone()],
-        }
+    fn document_signing_eku() -> Vec<Eku> {
+        vec![Eku::new(DOCUMENT_SIGNING_OID).unwrap()]
     }
 
-    fn c2pa_claim_signing_eku() -> ExtendedKeyUsage<'static> {
-        ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: false,
-            time_stamping: false,
-            ocsp_signing: false,
-            other: vec![super::C2PA_CLAIM_SIGNING_OID.clone()],
-        }
+    fn c2pa_claim_signing_eku() -> Vec<Eku> {
+        vec![Eku::new(C2PA_CLAIM_SIGNING_OID).unwrap()]
     }
 
-    fn time_stamping_eku() -> ExtendedKeyUsage<'static> {
-        ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: false,
-            time_stamping: true,
-            ocsp_signing: false,
-            other: vec![],
-        }
+    fn time_stamping_eku() -> Vec<Eku> {
+        vec![Eku::TIME_STAMPING]
     }
 
-    fn ocsp_signing_eku() -> ExtendedKeyUsage<'static> {
-        ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: false,
-            time_stamping: false,
-            ocsp_signing: true,
-            other: vec![],
-        }
+    fn ocsp_signing_eku() -> Vec<Eku> {
+        vec![Eku::OCSP_SIGNING]
     }
 
-    static EMAIL_PROTECTION_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .4);
-    static DOCUMENT_SIGNING_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .36);
-    static TIME_STAMPING_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .8);
-    static OCSP_SIGNING_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .9);
+    const EMAIL_PROTECTION_OID: Eku = Eku::EMAIL_PROTECTION;
+    const DOCUMENT_SIGNING_OID: &str = "1.3.6.1.5.5.7.3.36";
+    const C2PA_CLAIM_SIGNING_OID: &str = "1.3.6.1.4.1.62558.2.1";
+    const TIME_STAMPING_OID: Eku = Eku::TIME_STAMPING;
+    const OCSP_SIGNING_OID: Eku = Eku::OCSP_SIGNING;
 
     static BAD_PEM: &str = r#"
 -----BEGIN CERTIFICATE-----
@@ -2023,99 +1979,5 @@ zGxQnM2hCA==
         assert!(!ctp.cawg_trust_anchors().is_empty());
         // we did not add any signing trust anchors
         assert!(ctp.signing_trust_anchors().is_empty());
-    }
-
-    #[test]
-    fn test_ctp_has_mandatory_eku() {
-        // load default EKUs
-        let mut ctp = CertificateTrustPolicy::default();
-
-        // no mandatory EKUs set, so all should return true
-        assert!(ctp.verify_mandatory_ekus(&email_eku()));
-        assert!(ctp.verify_mandatory_ekus(&document_signing_eku()));
-        assert!(ctp.verify_mandatory_ekus(&time_stamping_eku()));
-        assert!(ctp.verify_mandatory_ekus(&ocsp_signing_eku()));
-
-        ctp.clear_ekus();
-
-        ctp.add_mandatory_ekus(EMAIL_PROTECTION_OID.to_string().as_bytes());
-        assert!(ctp.verify_mandatory_ekus(&email_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&document_signing_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&time_stamping_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&ocsp_signing_eku()));
-
-        // Verify permiatations making sure that all mandatory EKUs are present in the certificate EKU
-        let mandatory_ekus = format!("{}\n{}\n", DOCUMENT_SIGNING_OID, EMAIL_PROTECTION_OID);
-        let eku = ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: true,
-            time_stamping: false,
-            ocsp_signing: false,
-            other: vec![DOCUMENT_SIGNING_OID.clone()],
-        };
-        ctp.add_mandatory_ekus(mandatory_ekus.as_bytes());
-        assert!(!ctp.verify_mandatory_ekus(&email_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&document_signing_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&time_stamping_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&ocsp_signing_eku()));
-        assert!(ctp.verify_mandatory_ekus(&eku));
-
-        let mandatory_ekus = format!(
-            "{}\n{}\n{}\n",
-            DOCUMENT_SIGNING_OID, EMAIL_PROTECTION_OID, TIME_STAMPING_OID
-        );
-        let eku = ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: true,
-            time_stamping: true,
-            ocsp_signing: false,
-            other: vec![DOCUMENT_SIGNING_OID.clone()],
-        };
-        ctp.add_mandatory_ekus(mandatory_ekus.as_bytes());
-        assert!(!ctp.verify_mandatory_ekus(&email_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&document_signing_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&time_stamping_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&ocsp_signing_eku()));
-        assert!(ctp.verify_mandatory_ekus(&eku));
-
-        let mandatory_ekus = format!(
-            "{}\n{}\n{}\n{}\n",
-            DOCUMENT_SIGNING_OID, EMAIL_PROTECTION_OID, TIME_STAMPING_OID, OCSP_SIGNING_OID
-        );
-        let eku = ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: true,
-            time_stamping: true,
-            ocsp_signing: true,
-            other: vec![DOCUMENT_SIGNING_OID.clone()],
-        };
-        ctp.add_mandatory_ekus(mandatory_ekus.as_bytes());
-        assert!(!ctp.verify_mandatory_ekus(&email_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&document_signing_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&time_stamping_eku()));
-        assert!(!ctp.verify_mandatory_ekus(&ocsp_signing_eku()));
-        assert!(ctp.verify_mandatory_ekus(&eku));
-
-        // test with extra EKUs in the certificate EKU, should still pass
-        let eku = ExtendedKeyUsage {
-            any: false,
-            server_auth: true,
-            client_auth: true,
-            code_signing: true,
-            email_protection: true,
-            time_stamping: true,
-            ocsp_signing: true,
-            other: vec![DOCUMENT_SIGNING_OID.clone()],
-        };
-        assert!(ctp.verify_mandatory_ekus(&eku));
     }
 }

@@ -111,33 +111,52 @@ impl<'chain_der> ParsedChain<'chain_der> {
         chain: &'chain_der [Vec<u8>],
         legacy: bool,
     ) -> Result<Self, ChainFailure> {
+        // Keep the native preflight ahead of leaf parsing for legacy callers.
         #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
         openssl::check_chain_encoding(leaf, chain).map_err(ChainFailure::from)?;
+
+        let leaf = ParsedCertificate::parse(leaf, legacy).map_err(|error| ChainFailure {
+            kind: if legacy {
+                ChainError::NoAnchorAssociation
+            } else {
+                ChainError::InvalidCertificate
+            },
+            diagnostic: error
+                .diagnostic
+                .unwrap_or("certificate could not be parsed"),
+        })?;
+
+        Self::from_leaf(leaf, chain)
+    }
+
+    /// Bind an already parsed leaf to the supplied intermediate encodings.
+    ///
+    /// The leaf's strict or SDK-compatible parsing mode is retained. Native
+    /// encoding checks still run; construction establishes no profile or trust
+    /// guarantee. Strict mode also parses every supplied intermediate.
+    pub fn from_leaf(
+        leaf: ParsedCertificate<'chain_der>,
+        chain: &'chain_der [Vec<u8>],
+    ) -> Result<Self, ChainFailure> {
+        #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
+        openssl::check_chain_encoding(leaf.certificate_der(), chain).map_err(ChainFailure::from)?;
 
         #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
         let supplied_chain = chain;
 
-        let chain = if chain.first().is_some_and(|first| first == leaf) {
+        let chain = if chain
+            .first()
+            .is_some_and(|first| first == leaf.certificate_der())
+        {
             &chain[1..]
         } else {
             chain
         };
 
-        let parse = |der| {
-            ParsedCertificate::parse(der, legacy).map_err(|error| ChainFailure {
-                kind: if legacy {
-                    ChainError::NoAnchorAssociation
-                } else {
-                    ChainError::InvalidCertificate
-                },
-                diagnostic: error
-                    .diagnostic
-                    .unwrap_or("certificate could not be parsed"),
-            })
-        };
+        let legacy = leaf.is_legacy();
 
         let context = Self {
-            leaf: parse(leaf)?,
+            leaf,
             intermediate_ders: chain,
             intermediates: chain.iter().map(|_| OnceLock::new()).collect(),
             #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
