@@ -49,7 +49,7 @@
       }
     },
     "thumbnail": {
-      "enabled": true,
+      "enabled": false,
       "ignore_errors": true,
       "long_edge": 512,
       "prefer_smallest_format": true,

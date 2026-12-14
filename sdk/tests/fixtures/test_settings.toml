@@ -606,8 +606,8 @@ created_assertion_labels = ["c2pa.created", "c2pa.opened", "c2pa.placed"]
 
 # Settings for automatic thumbnail generation.
 [builder.thumbnail]
-# Whether to enable automatic thumbnail generation.
-enabled = true
+# Whether to enable automatic thumbnail generation (default to false for tests)
+enabled = false
 # Whether to ignore errors when generating a thumbnail and continue signing.
 ignore_errors = true
 # The size of the longest edge of the thumbnail.

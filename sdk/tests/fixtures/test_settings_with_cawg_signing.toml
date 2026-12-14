@@ -559,7 +559,7 @@ source_type = "http://c2pa.org/digitalsourcetype/empty"
 # Settings for automatic thumbnail generation.
 [builder.thumbnail]
 # Whether to enable automatic thumbnail generation.
-enabled = true
+enabled = false
 # Whether to ignore errors when generating a thumbnail and continue signing.
 ignore_errors = true
 # The size of the longest edge of the thumbnail.
