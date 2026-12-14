@@ -141,17 +141,24 @@ impl SigningHeader {
             .map_err(|error| SigningError::CborGenerationError(error.to_string()))
     }
 
-    /// Encode the Sign1 Sig_structure for exactly this payload and external AAD.
+    /// Prepare a signing request for exactly this header, payload, and external AAD.
     ///
-    /// Payload embedding is a separate choice at envelope serialization.
-    pub fn signing_input(&self, payload: &[u8], external_aad: &[u8]) -> Vec<u8> {
-        coset::sig_structure_data(
+    /// Payload embedding is a separate choice at envelope serialization. The
+    /// request retains this immutable header and payload through normalization.
+    pub fn prepare<'a>(&'a self, payload: &'a [u8], external_aad: &[u8]) -> SigningRequest<'a> {
+        let input = coset::sig_structure_data(
             coset::SignatureContext::CoseSign1,
             self.protected.clone(),
             None,
             external_aad,
             payload,
-        )
+        );
+
+        SigningRequest {
+            header: self,
+            payload,
+            input,
+        }
     }
 
     /// Normalize a host-produced ECDSA DER signature to fixed-width P1363.
@@ -161,7 +168,7 @@ impl SigningHeader {
     /// curve determines the width, not the COSE algorithm. Parsing retains legacy
     /// trailing-certificate-byte acceptance. This performs no signature, key/alg,
     /// certificate profile, chain, or trust validation.
-    pub fn normalize_signature(&self, signature: Vec<u8>) -> Result<Vec<u8>, SigningError> {
+    fn normalize_signature(&self, signature: Vec<u8>) -> Result<Vec<u8>, SigningError> {
         if !matches!(
             self.algorithm,
             SigningAlg::Es256 | SigningAlg::Es384 | SigningAlg::Es512
@@ -188,32 +195,137 @@ impl SigningHeader {
 
         Ok(der_to_p1363(&signature, curve.p1363_sig_len())?)
     }
+}
 
-    /// Encode a tagged Sign1 using host-selected unprotected metadata.
+/// Whether to include the signing request's original payload in its envelope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayloadStorage {
+    /// The payload is supplied separately.
+    Detached,
+
+    /// Include the exact payload retained by the signing request, even if empty.
+    Embedded,
+}
+
+/// A signing input retaining the immutable header and payload it encodes.
+///
+/// The host signs [`Self::as_bytes`] and returns its result to
+/// [`Self::with_signature`]. This API cannot prove the host actually signed those
+/// bytes; signature validity remains a separate verification step.
+pub struct SigningRequest<'a> {
+    header: &'a SigningHeader,
+    payload: &'a [u8],
+    input: Vec<u8>,
+}
+
+impl<'a> SigningRequest<'a> {
+    /// Borrow the encoded Sign1 Sig_structure, including the original external AAD.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.input
+    }
+
+    /// Normalize a host-produced signature under this request's certificate header.
     ///
-    /// `unprotected_header` is one complete encoded COSE header map. It is decoded
-    /// structurally, without interpreting timestamp, OCSP, or padding policy.
-    /// `None` detaches the payload; `Some` embeds it, even when empty.
-    /// Supply the normalized signature returned by [`Self::normalize_signature`].
+    /// Consuming the request retains its header and payload in the prepared result.
+    /// The existing lazy EC conversion is performed, without verifying that the
+    /// signature authenticates the request or validating any certificate policy.
+    pub fn with_signature(self, raw: Vec<u8>) -> Result<PreparedSignature<'a>, SigningError> {
+        let signature = self.header.normalize_signature(raw)?;
+
+        Ok(PreparedSignature {
+            request: self,
+            signature,
+        })
+    }
+}
+
+/// A signature prepared for wire encoding, with its original signing context.
+///
+/// Only [`SigningRequest::with_signature`] constructs this state. It establishes
+/// that the compatibility normalization step ran, not cryptographic validity,
+/// P1363 validity for legacy passthrough inputs, certificate validity, or trust.
+/// The header and embedded payload cannot be replaced during serialization.
+///
+/// Raw signature bytes cannot bypass preparation:
+/// ```compile_fail
+/// use contentauth_pki::cose::PreparedSignature;
+/// let prepared = PreparedSignature::from(vec![7; 64]);
+/// ```
+///
+/// Serialization accepts typed metadata, not interchangeable byte arrays:
+/// ```compile_fail
+/// use contentauth_pki::cose::{PayloadStorage, PreparedSignature};
+/// fn encode(prepared: &PreparedSignature<'_>) {
+///     prepared.to_tagged_vec(&[0xa0], PayloadStorage::Detached);
+/// }
+/// ```
+///
+/// A prepared signature cannot be serialized under a different signing header:
+/// ```compile_fail
+/// use contentauth_pki::cose::{
+///     PayloadStorage, PreparedSignature, SigningHeader, UnprotectedHeader,
+/// };
+/// fn substitute(header: &SigningHeader, prepared: &PreparedSignature<'_>) {
+///     header.to_tagged_vec(&UnprotectedHeader::new(), PayloadStorage::Embedded, prepared);
+/// }
+/// ```
+pub struct PreparedSignature<'a> {
+    request: SigningRequest<'a>,
+    signature: Vec<u8>,
+}
+
+impl PreparedSignature<'_> {
+    /// Borrow prepared signature bytes, for example for host-selected timestamping.
+    pub fn signature_bytes(&self) -> &[u8] {
+        &self.signature
+    }
+
+    /// Encode a tagged Sign1 using structurally decoded unprotected metadata.
+    ///
+    /// Repeated calls permit host-side padding estimates. Embedding always uses
+    /// the request's original payload. Unprotected metadata is not authenticated.
     pub fn to_tagged_vec(
         &self,
-        unprotected_header: &[u8],
-        payload: Option<&[u8]>,
-        signature: &[u8],
+        unprotected_header: &UnprotectedHeader,
+        payload: PayloadStorage,
     ) -> Result<Vec<u8>, SigningError> {
-        let unprotected = Header::from_slice(unprotected_header)
-            .map_err(|error| SigningError::InvalidUnprotectedHeader(error.to_string()))?;
-
         let envelope = CoseSign1 {
-            protected: self.protected.clone(),
-            unprotected,
-            payload: payload.map(<[u8]>::to_vec),
-            signature: signature.to_vec(),
+            protected: self.request.header.protected.clone(),
+            unprotected: unprotected_header.header.clone(),
+            payload: (payload == PayloadStorage::Embedded).then(|| self.request.payload.to_vec()),
+            signature: self.signature.clone(),
         };
 
         envelope
             .to_tagged_vec()
             .map_err(|error| SigningError::CborGenerationError(error.to_string()))
+    }
+}
+
+/// Structurally decoded unprotected COSE metadata, without authenticity guarantees.
+///
+/// The codec representation is private. Decoding applies the existing header
+/// structural rules, not timestamp, OCSP, trust, or padding policy.
+#[derive(Clone, Default)]
+pub struct UnprotectedHeader {
+    header: Header,
+}
+
+impl UnprotectedHeader {
+    /// Construct an empty unprotected header.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decode one complete COSE header map using the existing structural rules.
+    ///
+    /// Malformed maps, duplicate labels, and trailing data retain the existing
+    /// codec's rejection behavior. No certificate or evidence is authenticated.
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, SigningError> {
+        let header = Header::from_slice(bytes)
+            .map_err(|error| SigningError::InvalidUnprotectedHeader(error.to_string()))?;
+
+        Ok(Self { header })
     }
 }
 
@@ -247,11 +359,16 @@ mod tests {
             "a201261821420102"
         );
         assert_eq!(
-            hex::encode(header.signing_input(b"payload", b"aad")),
+            hex::encode(header.prepare(b"payload", b"aad").as_bytes()),
             "846a5369676e61747572653148a20126182142010243616164477061796c6f6164"
         );
         assert_eq!(
-            hex::encode(header.to_tagged_vec(&[0xa0], None, &[7])?),
+            hex::encode(
+                header
+                    .prepare(b"payload", b"aad")
+                    .with_signature(vec![7])?
+                    .to_tagged_vec(&UnprotectedHeader::new(), PayloadStorage::Detached)?
+            ),
             "d28448a201261821420102a0f64107"
         );
 
@@ -316,6 +433,14 @@ mod tests {
                     };
 
                     for payload in [None, Some(b"".as_slice()), Some(b"payload".as_slice())] {
+                        let input_payload = payload.unwrap_or(b"payload");
+                        let request = header.prepare(input_payload, b"aad");
+                        let storage = if payload.is_some() {
+                            PayloadStorage::Embedded
+                        } else {
+                            PayloadStorage::Detached
+                        };
+
                         let mut legacy = CoseSign1Builder::new()
                             .protected(legacy_header.clone())
                             .unprotected(unprotected.clone())
@@ -325,17 +450,18 @@ mod tests {
                         legacy.payload = payload.map(<[u8]>::to_vec);
 
                         assert_eq!(
-                            header.to_tagged_vec(
-                                &unprotected.clone().to_vec()?,
-                                payload,
-                                &legacy.signature
-                            )?,
+                            request
+                                .with_signature(legacy.signature.clone())?
+                                .to_tagged_vec(
+                                    &UnprotectedHeader::from_cbor(&unprotected.clone().to_vec()?)?,
+                                    storage,
+                                )?,
                             legacy.clone().to_tagged_vec()?
                         );
 
                         legacy.payload = Some(b"payload".to_vec());
                         assert_eq!(
-                            header.signing_input(b"payload", b"aad"),
+                            header.prepare(b"payload", b"aad").as_bytes(),
                             legacy.tbs_data(b"aad")
                         );
                     }
@@ -361,7 +487,10 @@ mod tests {
                     expected[size - 1] = 2;
 
                     assert_eq!(
-                        header.normalize_signature(DER_SIGNATURE.to_vec())?,
+                        header
+                            .prepare(b"payload", b"aad")
+                            .with_signature(DER_SIGNATURE.to_vec())?
+                            .signature_bytes(),
                         expected
                     );
                 }
@@ -376,19 +505,30 @@ mod tests {
         for certificates in [vec![], vec![vec![0]]] {
             let header = SigningHeader::new(SigningAlg::Es256, certificates.clone(), None)?;
             for signature in [vec![7; 64], vec![0x30, 1, 0]] {
-                assert_eq!(header.normalize_signature(signature.clone())?, signature);
+                assert_eq!(
+                    header
+                        .prepare(b"payload", b"aad")
+                        .with_signature(signature.clone())?
+                        .signature_bytes(),
+                    signature
+                );
             }
 
             let header = SigningHeader::new(SigningAlg::Ed25519, certificates, None)?;
             assert_eq!(
-                header.normalize_signature(DER_SIGNATURE.to_vec())?,
+                header
+                    .prepare(b"payload", b"aad")
+                    .with_signature(DER_SIGNATURE.to_vec())?
+                    .signature_bytes(),
                 DER_SIGNATURE
             );
         }
 
         let empty = SigningHeader::new(SigningAlg::Es256, vec![], None)?;
         assert!(matches!(
-            empty.normalize_signature(DER_SIGNATURE.to_vec()),
+            empty
+                .prepare(b"payload", b"aad")
+                .with_signature(DER_SIGNATURE.to_vec()),
             Err(SigningError::CertificateHeader(
                 VerificationError::MissingSigningCertificateChain
             ))
@@ -397,7 +537,9 @@ mod tests {
         for certificate in [vec![0], pem::parse(ED25519)?.into_contents()] {
             let header = SigningHeader::new(SigningAlg::Es256, vec![certificate], None)?;
             assert!(matches!(
-                header.normalize_signature(DER_SIGNATURE.to_vec()),
+                header
+                    .prepare(b"payload", b"aad")
+                    .with_signature(DER_SIGNATURE.to_vec()),
                 Err(SigningError::InvalidEcSignatureFormat)
             ));
         }
@@ -410,11 +552,18 @@ mod tests {
         let certificate = pem::parse(ED25519)?.into_contents();
         let header = SigningHeader::new(SigningAlg::Ed25519, vec![certificate], None)?;
         let signer = signer_from_private_key(ED25519_KEY, SigningAlg::Ed25519)?;
-        let signature = signer.sign(&header.signing_input(b"payload", b"aad"))?;
-        let signature = header.normalize_signature(signature)?;
+        let request = header.prepare(b"payload", b"aad");
+        let signature = signer.sign(request.as_bytes())?;
+        let signature = request.with_signature(signature)?;
 
         for payload in [None, Some(b"payload".as_slice())] {
-            let encoded = header.to_tagged_vec(&[0xa0], payload, &signature)?;
+            let storage = if payload.is_some() {
+                PayloadStorage::Embedded
+            } else {
+                PayloadStorage::Detached
+            };
+
+            let encoded = signature.to_tagged_vec(&UnprotectedHeader::new(), storage)?;
             let parsed = ParsedSign1::from_tagged_slice(&encoded)?;
             let verified = parsed.verify_signature(
                 Payload::Detached(b"payload"),
@@ -441,11 +590,83 @@ mod tests {
     }
 
     #[test]
+    fn prepared_signatures_retain_each_requests_original_context() -> TestResult {
+        let certificate = pem::parse(ED25519)?.into_contents();
+        let first = SigningHeader::new(SigningAlg::Ed25519, vec![certificate.clone()], None)?;
+        let second = SigningHeader::new(
+            SigningAlg::Ed25519,
+            vec![certificate],
+            Some(ContentType::Text("application/cbor".into())),
+        )?;
+
+        let signer = signer_from_private_key(ED25519_KEY, SigningAlg::Ed25519)?;
+        let first_request = first.prepare(b"first payload", b"first aad");
+        let second_request = second.prepare(b"second payload", b"second aad");
+        let first_raw = signer.sign(first_request.as_bytes())?;
+        let second_raw = signer.sign(second_request.as_bytes())?;
+        let first_prepared = first_request.with_signature(first_raw)?;
+        let second_prepared = second_request.with_signature(second_raw)?;
+
+        for (prepared, header, payload, aad, wrong_aad) in [
+            (
+                &first_prepared,
+                &first,
+                b"first payload".as_slice(),
+                b"first aad".as_slice(),
+                b"second aad".as_slice(),
+            ),
+            (
+                &second_prepared,
+                &second,
+                b"second payload".as_slice(),
+                b"second aad".as_slice(),
+                b"first aad".as_slice(),
+            ),
+        ] {
+            let encoded =
+                prepared.to_tagged_vec(&UnprotectedHeader::new(), PayloadStorage::Embedded)?;
+            let parsed = ParsedSign1::from_tagged_slice(&encoded)?;
+            assert_eq!(
+                parsed.protected_header_bytes(),
+                header.protected_header_bytes()?
+            );
+            assert_eq!(parsed.embedded_payload(), Some(payload));
+            assert_eq!(
+                parsed
+                    .verify_signature(Payload::Embedded, aad, CertificateHeaderPolicy::C2pa)?
+                    .payload(),
+                payload
+            );
+            assert!(parsed
+                .verify_signature(Payload::Embedded, wrong_aad, CertificateHeaderPolicy::C2pa)
+                .is_err());
+            assert!(parsed
+                .verify_signature(
+                    Payload::Detached(b"substituted payload"),
+                    aad,
+                    CertificateHeaderPolicy::C2pa
+                )
+                .is_err());
+            assert_eq!(
+                prepared.to_tagged_vec(&UnprotectedHeader::new(), PayloadStorage::Embedded)?,
+                encoded
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn malformed_host_header_is_not_a_valid_envelope() -> TestResult {
-        let header = SigningHeader::new(SigningAlg::Es256, vec![], None)?;
-        for invalid in [b"".as_slice(), &[0x80], &[0xa0, 0xa0], &[0xff]] {
+        for invalid in [
+            b"".as_slice(),
+            &[0x80],
+            &[0xa0, 0xa0],
+            &[0xff],
+            &[0xa2, 0x61, b'x', 1, 0x61, b'x', 2],
+        ] {
             assert!(matches!(
-                header.to_tagged_vec(invalid, None, &[]),
+                UnprotectedHeader::from_cbor(invalid),
                 Err(SigningError::InvalidUnprotectedHeader(_))
             ));
         }

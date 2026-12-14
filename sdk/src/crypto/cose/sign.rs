@@ -13,7 +13,10 @@
 
 use async_generic::async_generic;
 use c2pa_raw_crypto::SigningAlg;
-use contentauth_pki::cose::{ContentType as SigningContentType, SigningHeader};
+use contentauth_pki::cose::{
+    ContentType as SigningContentType, PayloadStorage, PreparedSignature, SigningHeader,
+    UnprotectedHeader,
+};
 use coset::{
     cbor::value::Value, iana::EnumI64, CborSerializable, ContentType, Header, HeaderBuilder, Label,
     ProtectedHeader, RegisteredLabel,
@@ -135,22 +138,21 @@ pub(crate) fn sign_v1(
         build_unprotected_header_async(signer, data, &protected_header, tss, context).await?
     };
 
-    let tbs = protected_header.signing_input(data, aad);
+    let request = protected_header.prepare(data, aad);
 
     let signature = if _sync {
-        signer.sign(&tbs)?
+        signer.sign(request.as_bytes())?
     } else {
-        signer.sign(tbs).await?
+        signer.sign(request.as_bytes().to_vec()).await?
     };
 
-    let signature = protected_header.normalize_signature(signature)?;
+    let signature = request.with_signature(signature)?;
 
     // The payload is provided elsewhere, so we don't need to repeat it in the
     // `Cose_Sign1` structure.
     pad_cose_sig(
-        &protected_header,
         &signature,
-        None,
+        PayloadStorage::Detached,
         &mut unprotected_header,
         box_size,
     )
@@ -293,21 +295,24 @@ pub(crate) fn sign_v2_embedded(
     let aad: &[u8; 0] = b"";
 
     // V2: Sign then generate time stamp.
-    let tbs = protected_header.signing_input(data, aad);
+    let request = protected_header.prepare(data, aad);
 
     let signature = if _sync {
-        signer.sign(&tbs)?
+        signer.sign(request.as_bytes())?
     } else {
-        signer.sign(tbs).await?
+        signer.sign(request.as_bytes().to_vec()).await?
     };
 
-    let signature = protected_header.normalize_signature(signature)?;
+    let signature = request.with_signature(signature)?;
 
     // If the payload is provided elsewhere, we don't need to repeat it in the
     // `Cose_Sign1` structure.
-    let payload = (payload == CosePayload::Embedded).then_some(data);
+    let payload = match payload {
+        CosePayload::Detached => PayloadStorage::Detached,
+        CosePayload::Embedded => PayloadStorage::Embedded,
+    };
 
-    let sig_data = ByteBuf::from(signature.clone());
+    let sig_data = ByteBuf::from(signature.signature_bytes().to_vec());
     let mut sig_data_cbor: Vec<u8> = vec![];
     coset::cbor::into_writer(&sig_data, &mut sig_data_cbor)
         .map_err(|e| CoseError::CborGenerationError(e.to_string()))?;
@@ -320,13 +325,7 @@ pub(crate) fn sign_v2_embedded(
             .await?
     };
 
-    pad_cose_sig(
-        &protected_header,
-        &signature,
-        payload,
-        &mut unprotected_header,
-        box_size,
-    )
+    pad_cose_sig(&signature, payload, &mut unprotected_header, box_size)
 }
 
 #[async_generic(async_signature(signer: &dyn AsyncCoseSigner, alg: SigningAlg, content_type: Option<ContentType>))]
@@ -450,9 +449,8 @@ pub(crate) fn cose_reserve_size(
 /// padding. The default initial guess works for almost all sizes, without the
 /// need for additional loops.
 fn pad_cose_sig(
-    protected: &SigningHeader,
-    signature: &[u8],
-    payload: Option<&[u8]>,
+    signature: &PreparedSignature<'_>,
+    payload: PayloadStorage,
     unprotected: &mut Header,
     end_size: Option<usize>,
 ) -> Result<Vec<u8>, CoseError> {
@@ -461,7 +459,9 @@ fn pad_cose_sig(
             .to_vec()
             .map_err(|error| CoseError::CborGenerationError(error.to_string()))?;
 
-        Ok(protected.to_tagged_vec(&header, payload, signature)?)
+        let header = UnprotectedHeader::from_cbor(&header)?;
+
+        Ok(signature.to_tagged_vec(&header, payload)?)
     };
 
     let cur_vec = serialize(unprotected.clone())?;
@@ -505,7 +505,7 @@ fn pad_cose_sig(
                 Label::Text(PAD.to_string()),
                 Value::Bytes(vec![0u8; target_guess]),
             ));
-            return pad_cose_sig(protected, signature, payload, &mut header, Some(end_size));
+            return pad_cose_sig(signature, payload, &mut header, Some(end_size));
         }
 
         // Get current CBOR vec to see if we reached target size.
@@ -525,7 +525,7 @@ fn pad_cose_sig(
         Value::Bytes(vec![0u8; last_pad - 10]),
     ));
 
-    pad_cose_sig(protected, signature, payload, unprotected, Some(end_size))
+    pad_cose_sig(signature, payload, unprotected, Some(end_size))
 }
 
 #[cfg(test)]
@@ -874,10 +874,14 @@ mod tests {
         };
 
         let pad = |sign1: &mut CoseSign1, size| {
+            let signature = protected
+                .prepare(b"", b"")
+                .with_signature(sign1.signature.clone())
+                .unwrap();
+
             pad_cose_sig(
-                &protected,
-                &sign1.signature,
-                sign1.payload.as_deref(),
+                &signature,
+                PayloadStorage::Detached,
                 &mut sign1.unprotected,
                 size,
             )
