@@ -82,7 +82,11 @@ pub(crate) struct IssuerResponder {
 
 impl IssuerResponder {
     pub(crate) fn new() -> Self {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+        Self::with_seed([42; 32])
+    }
+
+    pub(crate) fn with_seed(seed: [u8; 32]) -> Self {
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let mut chain: Vec<Certificate> = pem::parse_many(include_bytes!(
             "../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem"
         ))

@@ -84,6 +84,31 @@ impl<'a> ParsedCertificate<'a> {
         self.der
     }
 
+    /// Find the first parseable candidate whose raw subject name matches this
+    /// certificate's issuer name, preserving host order and parsing compatibility.
+    ///
+    /// Malformed candidates are skipped and later candidates are not inspected
+    /// after a match. This is discovery only: it establishes neither issuance,
+    /// signature validity, CA authority, nor trust.
+    pub fn issuer_candidate<'candidate>(
+        &self,
+        candidates: impl IntoIterator<Item = &'candidate [u8]>,
+    ) -> Option<ParsedCertificate<'candidate>> {
+        candidates.into_iter().find_map(|der| {
+            let candidate = ParsedCertificate::parse(der, self.legacy).ok()?;
+
+            (self.certificate.issuer().as_raw() == candidate.certificate.subject().as_raw())
+                .then_some(candidate)
+        })
+    }
+
+    /// Check only the certificate's inclusive validity interval at a host-supplied
+    /// time, at whole-second resolution. No clock, profile, or trust is selected.
+    pub fn is_valid_at(&self, time: ::time::OffsetDateTime) -> bool {
+        x509_parser::time::ASN1Time::from_timestamp(time.unix_timestamp())
+            .is_ok_and(|time| self.certificate.validity().is_valid_at(time))
+    }
+
     /// Unsigned big-endian serial number, without any authenticity guarantee.
     pub fn serial_number(&self) -> &[u8] {
         self.certificate.raw_serial()

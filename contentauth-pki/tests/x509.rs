@@ -37,6 +37,60 @@ fn certificates() -> Vec<Vec<u8>> {
         .collect()
 }
 
+#[test]
+fn issuer_discovery_is_ordered_lazy_and_does_not_authenticate_candidates() {
+    let chain = certificates();
+    let leaf = ParsedCertificate::from_der(&chain[0]).unwrap();
+    let mut wrong_key = Certificate::from_der(&chain[1]).unwrap();
+    wrong_key.tbs_certificate.subject_public_key_info = Certificate::from_der(&chain[0])
+        .unwrap()
+        .tbs_certificate
+        .subject_public_key_info;
+
+    let wrong_key = wrong_key.to_der().unwrap();
+    let candidates = [&[0xde, 0xad][..], chain[0].as_slice(), &wrong_key]
+        .into_iter()
+        .chain(std::iter::once_with(|| {
+            panic!("must stop at the first name match")
+        }));
+
+    let candidate = leaf.issuer_candidate(candidates).unwrap();
+    assert_eq!(candidate.certificate_der(), wrong_key);
+    assert!(!leaf.is_issued_by(&candidate));
+    assert!(leaf
+        .issuer_candidate([chain[1].as_slice()])
+        .is_some_and(|issuer| leaf.is_issued_by(&issuer)));
+
+    assert!(leaf.issuer_candidate([]).is_none());
+    assert!(leaf.issuer_candidate([chain[0].as_slice()]).is_none());
+}
+
+#[test]
+fn issuer_discovery_keeps_strict_and_legacy_trailing_der_separate() {
+    let chain = certificates();
+    let leaf = ParsedCertificate::from_der(&chain[0]).unwrap();
+    let mut trailing_issuer = chain[1].clone();
+    trailing_issuer.extend_from_slice(&[0xde, 0xad]);
+    let candidates = [trailing_issuer.as_slice(), chain[1].as_slice()];
+
+    assert_eq!(
+        leaf.issuer_candidate(candidates).unwrap().certificate_der(),
+        chain[1]
+    );
+
+    #[cfg(feature = "sdk-compat")]
+    {
+        let legacy = contentauth_pki::sdk_compat::parse_certificate(&chain[0]).unwrap();
+        assert_eq!(
+            legacy
+                .issuer_candidate(candidates)
+                .unwrap()
+                .certificate_der(),
+            trailing_issuer
+        );
+    }
+}
+
 fn policy<'a>(allowed: &'a HashSet<Eku>, required: &'a HashSet<Eku>) -> ProfilePolicy<'a> {
     ProfilePolicy {
         allowed_ekus: allowed,
@@ -536,6 +590,7 @@ fn validity_is_inclusive_at_second_resolution_and_results_bind_inputs() {
             + ::time::Duration::nanoseconds(999_999_999);
 
         let valid = policy.check_certificate(context.leaf(), time).unwrap();
+        assert!(context.leaf().is_valid_at(time));
 
         assert_eq!(valid.validation_time(), time);
         assert_eq!(
@@ -548,6 +603,10 @@ fn validity_is_inclusive_at_second_resolution_and_results_bind_inputs() {
         parsed.validity().not_before.timestamp() - 1,
         parsed.validity().not_after.timestamp() + 1,
     ] {
+        assert!(!context
+            .leaf()
+            .is_valid_at(OffsetDateTime::from_unix_timestamp(seconds).unwrap()));
+
         let error = policy
             .check_certificate(
                 context.leaf(),

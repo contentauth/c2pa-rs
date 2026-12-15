@@ -295,18 +295,6 @@ impl OcspResponse {
     }
 }
 
-/// Checks direct issuance and CA authority, not path trust or validity times.
-pub(crate) fn certificate_issued_by(cert_der: &[u8], issuer_der: &[u8]) -> bool {
-    use contentauth_pki::sdk_compat::parse_certificate;
-
-    let (Ok(cert), Ok(issuer)) = (parse_certificate(cert_der), parse_certificate(issuer_der))
-    else {
-        return false;
-    };
-
-    cert.is_issued_by(&issuer)
-}
-
 /// Describes errors that can be identified when parsing an OCSP response.
 #[derive(Debug, Eq, Error, PartialEq)]
 #[allow(unused)] // InvalidSystemTime may not exist on all platforms.
@@ -346,6 +334,7 @@ mod tests {
     #![allow(clippy::panic)]
     #![allow(clippy::unwrap_used)]
 
+    use contentauth_pki::sdk_compat::parse_certificate;
     use der::{
         asn1::{Any, BitString, Int, ObjectIdentifier, OctetString},
         Decode, Encode,
@@ -1096,10 +1085,9 @@ mod tests {
             )
             .unwrap();
 
-            assert!(crate::crypto::ocsp::certificate_issued_by(
-                &leaf.to_der().unwrap(),
-                &issuer
-            ));
+            assert!(parse_certificate(&leaf.to_der().unwrap())
+                .unwrap()
+                .is_issued_by(&parse_certificate(&issuer).unwrap()));
 
             let mut wrong_salt = params;
             wrong_salt[53] -= 1;
@@ -1139,10 +1127,9 @@ mod tests {
                 )
                 .unwrap();
 
-                assert!(!crate::crypto::ocsp::certificate_issued_by(
-                    &leaf.to_der().unwrap(),
-                    &issuer
-                ));
+                assert!(!parse_certificate(&leaf.to_der().unwrap())
+                    .unwrap()
+                    .is_issued_by(&parse_certificate(&issuer).unwrap()));
             }
         }
     }
@@ -1165,7 +1152,9 @@ mod tests {
 
         for leaf in [leaf, &trailing_leaf] {
             for issuer in [issuer, &trailing_issuer] {
-                assert!(crate::crypto::ocsp::certificate_issued_by(leaf, issuer));
+                assert!(parse_certificate(leaf)
+                    .unwrap()
+                    .is_issued_by(&parse_certificate(issuer).unwrap()));
             }
         }
     }
@@ -1177,33 +1166,23 @@ mod tests {
             panic!("test chain must contain the leaf and its issuer");
         };
 
-        assert!(!crate::crypto::ocsp::certificate_issued_by(
-            &[0xde, 0xad],
-            issuer_der
-        ));
-
-        assert!(!crate::crypto::ocsp::certificate_issued_by(
-            leaf_der,
-            &[0xde, 0xad]
-        ));
+        assert!(parse_certificate(&[0xde, 0xad]).is_err());
 
         let leaf = Certificate::from_der(leaf_der).unwrap();
         let mut mismatched = leaf.clone();
         mismatched.tbs_certificate.signature.oid =
             x509_cert::der::asn1::ObjectIdentifier::new_unwrap("1.2.3.4");
-        assert!(!crate::crypto::ocsp::certificate_issued_by(
-            &mismatched.to_der().unwrap(),
-            issuer_der,
-        ));
+        assert!(!parse_certificate(&mismatched.to_der().unwrap())
+            .unwrap()
+            .is_issued_by(&parse_certificate(issuer_der).unwrap()));
 
         let mut unsupported = leaf;
         unsupported.signature_algorithm.oid =
             x509_cert::der::asn1::ObjectIdentifier::new_unwrap("1.2.3.4");
         unsupported.tbs_certificate.signature = unsupported.signature_algorithm.clone();
-        assert!(!crate::crypto::ocsp::certificate_issued_by(
-            &unsupported.to_der().unwrap(),
-            issuer_der,
-        ));
+        assert!(!parse_certificate(&unsupported.to_der().unwrap())
+            .unwrap()
+            .is_issued_by(&parse_certificate(issuer_der).unwrap()));
     }
 
     #[test]
