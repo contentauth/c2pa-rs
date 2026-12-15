@@ -1188,6 +1188,11 @@ impl Settings {
     /// The path uses dot notation to navigate nested structures.
     /// For example: "verify.verify_trust", "core.hash_alg", "builder.thumbnail.enabled"
     ///
+    /// The legacy paths `trust.trust_anchors` and `trust.user_anchors` are converted
+    /// into an entry in `trust.anchors`. Setting a legacy path a second time replaces
+    /// the certificates it set earlier instead of adding to them. Other entries in
+    /// `trust.anchors` are kept. Prefer setting `trust.anchors` directly.
+    ///
     /// # Arguments
     ///
     /// * `path` - A dot-separated path to the setting (e.g., "verify.verify_trust")
@@ -1217,9 +1222,6 @@ impl Settings {
     /// # }
     /// ```
     pub fn with_value<T: Into<Value>>(&self, path: &str, value: T) -> Result<Self> {
-        // `trust.trust_anchors` / `trust.user_anchors` are legacy aliases with no backing
-        // field. Replace the anchor they previously produced, then migrate them the same
-        // way `with_json` / `with_toml` do.
         let legacy_uri = match path {
             "trust.trust_anchors" => Some("system_anchors"),
             "trust.user_anchors" => Some("user_anchors"),
@@ -1249,7 +1251,10 @@ impl Settings {
 
     /// Sets a value at the specified path, modifying this Settings instance in place.
     ///
-    /// This is a mutable alternative to [`with_value`](Settings::with_value).
+    /// This is a mutable alternative to [`with_value`](Settings::with_value), including
+    /// its handling of the legacy `trust.trust_anchors` and `trust.user_anchors` paths:
+    /// setting one a second time replaces the certificates it set earlier instead of
+    /// adding to them.
     ///
     /// # Arguments
     ///
@@ -2196,8 +2201,7 @@ pub mod tests {
         );
     }
 
-    // Regression test for #2742: `with_value` / `set_value` must apply the same
-    // legacy trust-anchor migration as `with_json` / `with_toml`.
+    // Regression test for legacy trust-anchor migration as `with_json` / `with_toml`.
     #[test]
     fn test_with_value_loads_legacy_trust_anchors() {
         const PEM: &str =
