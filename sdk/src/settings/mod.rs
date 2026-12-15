@@ -1041,11 +1041,7 @@ impl Settings {
     /// This overlays the parsed configuration on top of the current Settings
     /// instance without touching thread-local state.
     fn with_string(&self, settings_str: &str, format: &str) -> Result<Self> {
-        self.with_overlay(parse_to_value(settings_str, format)?)
-    }
-
-    /// Overlays a parsed settings JSON value on top of this Settings instance.
-    fn with_overlay(&self, mut overlay: Value) -> Result<Self> {
+        let mut overlay = parse_to_value(settings_str, format)?;
         let mut merged =
             serde_json::to_value(self).map_err(|err| Error::OtherError(Box::new(err)))?;
 
@@ -1188,10 +1184,11 @@ impl Settings {
     /// The path uses dot notation to navigate nested structures.
     /// For example: "verify.verify_trust", "core.hash_alg", "builder.thumbnail.enabled"
     ///
-    /// The legacy paths `trust.trust_anchors` and `trust.user_anchors` are converted
-    /// into an entry in `trust.anchors`. Setting a legacy path a second time replaces
-    /// the certificates it set earlier instead of adding to them. Other entries in
-    /// `trust.anchors` are kept. Prefer setting `trust.anchors` directly.
+    /// The legacy paths `trust.trust_anchors` and `trust.user_anchors` take a PEM string
+    /// and are converted into a manifest entry in `trust.anchors` whose `trust_uri` is
+    /// `system_anchors` or `user_anchors`. Setting a legacy path a second time replaces
+    /// that entry instead of adding to it; other entries are kept. Prefer setting
+    /// `trust.anchors` directly.
     ///
     /// # Arguments
     ///
@@ -1222,19 +1219,24 @@ impl Settings {
     /// # }
     /// ```
     pub fn with_value<T: Into<Value>>(&self, path: &str, value: T) -> Result<Self> {
-        let legacy_uri = match path {
-            "trust.trust_anchors" => Some("system_anchors"),
-            "trust.user_anchors" => Some("user_anchors"),
-            _ => None,
-        };
-        if let Some(uri) = legacy_uri {
-            let mut base = self.clone();
-            if let Some(anchors) = &mut base.trust.anchors {
-                anchors.retain(|a| a.trust_uri.as_deref() != Some(uri));
+        if matches!(path, "trust.trust_anchors" | "trust.user_anchors") {
+            let pem: String = serde_json::from_value(value.into())
+                .map_err(|err| Error::BadParam(format!("invalid value for '{path}': {err}")))?;
+            let (uri, trust_anchors, user_anchors) = if path == "trust.trust_anchors" {
+                ("system_anchors", Some(pem), None)
+            } else {
+                ("user_anchors", None, Some(pem))
+            };
+
+            let mut settings = self.clone();
+            if let Some(anchors) = &mut settings.trust.anchors {
+                anchors.retain(|a| {
+                    a.trust_kind != TrustListKind::Manifest || a.trust_uri.as_deref() != Some(uri)
+                });
             }
-            let mut overlay = Value::Null;
-            set_at_path(&mut overlay, path, value.into())?;
-            return base.with_overlay(overlay);
+            Self::merge_legacy_trust_anchors(&mut settings, None, trust_anchors, user_anchors)?;
+            settings.validate()?;
+            return Ok(settings);
         }
 
         let mut merged =
@@ -2228,24 +2230,72 @@ pub mod tests {
     }
 
     // Setting a legacy trust-anchor path again replaces the previous value instead of
-    // keeping the superseded roots trusted.
+    // keeping the superseded roots trusted, and keeps other kinds of anchors that share
+    // the legacy `trust_uri`.
     #[test]
     fn test_with_value_replaces_legacy_trust_anchors() {
         const OLD: &str =
             include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
         const NEW: &str = include_str!("../../tests/fixtures/certs/es256.pub");
 
-        let mut settings = Settings::new();
-        settings.set_value("trust.trust_anchors", OLD).unwrap();
-        settings.set_value("trust.trust_anchors", NEW).unwrap();
+        for (path, uri) in [
+            ("trust.trust_anchors", "system_anchors"),
+            ("trust.user_anchors", "user_anchors"),
+        ] {
+            let others: Vec<_> = [TrustListKind::TSA, TrustListKind::CAWG]
+                .into_iter()
+                .map(|trust_kind| TrustAnchor {
+                    trust_kind,
+                    trust_uri: Some(uri.to_string()),
+                    ..TrustAnchor::default()
+                })
+                .collect();
+            let mut settings = Settings::new()
+                .with_value("trust.anchors", serde_json::to_value(&others).unwrap())
+                .unwrap();
+            settings.set_value(path, OLD).unwrap();
+            settings.set_value(path, NEW).unwrap();
 
-        let anchors = settings.trust.anchors.as_deref().unwrap_or_default();
-        let migrated: Vec<_> = anchors
-            .iter()
-            .filter(|a| a.trust_uri.as_deref() == Some("system_anchors"))
-            .map(|a| a.trust_anchors.as_str())
-            .collect();
-        assert_eq!(migrated, [NEW]);
-        assert!(anchors.contains(&TrustAnchor::default()));
+            let anchors = settings.trust.anchors.unwrap();
+            let migrated: Vec<_> = anchors
+                .iter()
+                .filter(|a| a.trust_kind == TrustListKind::Manifest)
+                .map(|a| a.trust_anchors.as_str())
+                .collect();
+            assert_eq!(migrated, [NEW], "{path}");
+            assert!(others.iter().all(|a| anchors.contains(a)), "{path}");
+        }
+    }
+
+    #[test]
+    fn test_legacy_trust_anchor_errors_preserve_settings() {
+        const PEM: &str =
+            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
+
+        for path in ["trust.trust_anchors", "trust.user_anchors"] {
+            let mut settings = Settings::new().with_value(path, PEM).unwrap();
+            let before = serde_json::to_value(&settings).unwrap();
+
+            for value in [
+                serde_json::json!(null),
+                serde_json::json!(true),
+                serde_json::json!(42),
+                serde_json::json!([]),
+                serde_json::json!({}),
+            ] {
+                let error = settings.set_value(path, value).unwrap_err();
+                assert!(
+                    matches!(error, Error::BadParam(ref message) if message.contains(path)),
+                    "{error:?}"
+                );
+                assert_eq!(serde_json::to_value(&settings).unwrap(), before);
+            }
+
+            assert!(matches!(
+                settings.set_value(path, "not a certificate"),
+                Err(Error::CoseInvalidCert)
+            ));
+            assert_eq!(serde_json::to_value(&settings).unwrap(), before);
+        }
     }
 }
