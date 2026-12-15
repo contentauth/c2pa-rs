@@ -21,6 +21,17 @@ remain SDK policy; these synchronous operations introduce no host-driven workflo
 The SDK prepares request DER/base64 once per subject/issuer pair, preserving AIA
 order, duplicates, URL filtering, and bounded sync/async transport.
 
+The OCSP consolidation also includes a bounded correctness change: when the
+credential omits its issuer, SDK fallback selection continues past same-name
+wrong-key candidates and requires actual leaf issuance before inserting one.
+An explicitly supplied issuer is never replaced from the trust list; invalid
+issuance makes the OCSP evidence unusable. Delegated authorization requires that
+same leaf-to-issuer binding before either path trust or the explicit-responder
+trust exception can authorize status. Signature verification and CertID hashes
+alone do not establish this binding. Other profile, trust, time, status, source,
+and logging rules are unchanged. Same-key reissuance and general multipath
+selection are not addressed.
+
 The scope is public key infrastructure (PKI) workflows for content authenticity.
 COSE is supporting machinery, not a general-purpose COSE environment.
 

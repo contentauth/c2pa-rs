@@ -599,6 +599,20 @@ fn delegated_response_authorized(
         return false;
     };
 
+    let (Some(leaf), Some(issuer)) = (signing_chain.first(), signing_chain.get(1)) else {
+        return false;
+    };
+
+    let (Ok(leaf), Ok(issuer)) = (parse_certificate(leaf), parse_certificate(issuer)) else {
+        return false;
+    };
+
+    // CertID hashes identify the selected issuer, not its issuance of the leaf.
+    // Even an explicitly trusted responder cannot supply status for another key.
+    if !leaf.is_issued_by(&issuer) {
+        return false;
+    }
+
     let Ok((trust_type, _)) = ctp.check_certificate_trust(
         responder_chain,
         responder,
@@ -612,14 +626,7 @@ fn delegated_response_authorized(
     matches!(
         trust_type,
         TrustAnchorType::EndEntity | TrustAnchorType::NoCheck
-    ) || signing_chain.get(1).is_some_and(|issuer| {
-        let (Ok(responder), Ok(issuer)) = (parse_certificate(responder), parse_certificate(issuer))
-        else {
-            return false;
-        };
-
-        responder.is_issued_by(&issuer)
-    })
+    ) || parse_certificate(responder).is_ok_and(|responder| responder.is_issued_by(&issuer))
 }
 
 /// Extends the certificates embedded in an OCSP response with the signer's
@@ -654,7 +661,12 @@ fn extend_ocsp_cert_chain(ocsp_certs: &[Vec<u8>], signing_cert_chain: &[Vec<u8>]
 /// Returns the signer chain with its issuing CA at index 1, resolving the
 /// issuer from the signing trust anchors when the x5chain omits it (permitted
 /// by C2PA §14.5). OCSP request building and CertID matching both need it.
+/// A supplied issuer is never repaired; authorization rejects invalid issuance.
 fn ocsp_signing_chain(certs: &[Vec<u8>], ctp: &CertificateTrustPolicy) -> Vec<Vec<u8>> {
+    if certs.get(1).is_some() {
+        return certs.to_vec();
+    }
+
     let Some(leaf_der) = certs.first() else {
         return certs.to_vec();
     };
@@ -662,17 +674,17 @@ fn ocsp_signing_chain(certs: &[Vec<u8>], ctp: &CertificateTrustPolicy) -> Vec<Ve
         return certs.to_vec();
     };
 
-    // Prefer the supplied issuer, then the first name match in signing anchors.
-    // Name discovery is not issuance or trust; authorization still follows.
-    let candidates = certs.get(1).into_iter().chain(
-        ctp.signing_trust_anchors()
-            .into_iter()
-            .flat_map(|anchor| &anchor.trust_anchor_ders),
-    );
+    // Same-subject anchors can carry different keys. Name discovery is only a
+    // prefilter: require actual issuance and keep looking after a wrong-key match.
+    let mut candidates = ctp
+        .signing_trust_anchors()
+        .into_iter()
+        .flat_map(|anchor| &anchor.trust_anchor_ders)
+        .map(Vec::as_slice);
 
-    if let Some(issuer) = leaf.issuer_candidate(candidates.map(Vec::as_slice)) {
-        if certs.get(1).map(Vec::as_slice) == Some(issuer.certificate_der()) {
-            return certs.to_vec();
+    while let Some(issuer) = leaf.issuer_candidate(candidates.by_ref()) {
+        if !leaf.is_issued_by(&issuer) {
+            continue;
         }
 
         let mut chain = Vec::with_capacity(certs.len() + 1);
@@ -945,12 +957,9 @@ mod tests {
         let junk_leaf = vec![vec![0xde, 0xad, 0xbe, 0xef]];
         assert_eq!(ocsp_signing_chain(&junk_leaf, &ctp), junk_leaf);
 
-        // An unparseable cert at index 1 doesn't block issuer resolution.
+        // A supplied issuer is not silently repaired, even if malformed.
         let leaf_plus_junk = vec![chain[0].clone(), vec![0u8; 4]];
-        assert_eq!(
-            ocsp_signing_chain(&leaf_plus_junk, &ctp),
-            vec![chain[0].clone(), chain[1].clone(), vec![0u8; 4]]
-        );
+        assert_eq!(ocsp_signing_chain(&leaf_plus_junk, &ctp), leaf_plus_junk);
 
         // An unparseable trust-anchor cert is skipped.
         let mut junk_ctp = CertificateTrustPolicy::new();
@@ -1199,21 +1208,20 @@ mod tests {
 
     #[c2pa_macros::c2pa_test_async]
     async fn fetched_leaf_revocation_returns_trust_error() {
-        struct RevokedResolver(Arc<AtomicUsize>);
+        struct RevokedResolver {
+            calls: Arc<AtomicUsize>,
+            der: Vec<u8>,
+        }
 
         impl SyncHttpResolver for RevokedResolver {
             fn http_resolve(
                 &self,
                 _: Request<Vec<u8>>,
             ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                let der = include_bytes!(
-                    "../../../tests/fixtures/crypto/ocsp/es256_revoked_response.der"
-                )
-                .to_vec();
+                self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(Response::builder()
                     .status(200)
-                    .body(Box::new(Cursor::new(der)) as Box<dyn Read>)
+                    .body(Box::new(Cursor::new(self.der.clone())) as Box<dyn Read>)
                     .unwrap())
             }
         }
@@ -1229,34 +1237,22 @@ mod tests {
             }
         }
 
-        let mut chain = leaf_and_intermediate();
-        let mut leaf = Certificate::from_der(&chain[0]).unwrap();
-        let online_leaf = Certificate::from_der(&ca_chain()[0]).unwrap();
-        // Add a fixture AIA without changing the certificate ID matched by OCSP.
-        // This isolates the fetch path; COSE certificate-chain verification is separate.
-        let aia = online_leaf
-            .tbs_certificate
-            .extensions
-            .as_ref()
-            .unwrap()
-            .iter()
-            .find(|extension| extension.extn_id.to_string() == "1.3.6.1.5.5.7.1.1")
-            .cloned()
-            .unwrap();
-        leaf.tbs_certificate.extensions.as_mut().unwrap().push(aia);
-        chain[0] = leaf.to_der().unwrap();
-        let sign1 = sign1_with_x5chain(&chain);
-        let mut ctp = CertificateTrustPolicy::default();
-        ctp.add_end_entity_credentials(include_bytes!(
-            "../../../tests/fixtures/crypto/ocsp/es256_revoked_responder.pem"
-        ))
-        .unwrap();
+        let responder = IssuerResponder::new();
+        let der = current_issuer_response(&responder, true, true);
+        let sign1 = sign1_with_x5chain(&responder.chain);
+        let ctp = issuer_policy(&[&responder.chain[1]]);
 
         for use_async in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
             let context = Context::new()
-                .with_resolver(RevokedResolver(calls.clone()))
-                .with_resolver_async(RevokedResolver(calls.clone()))
+                .with_resolver(RevokedResolver {
+                    calls: calls.clone(),
+                    der: der.clone(),
+                })
+                .with_resolver_async(RevokedResolver {
+                    calls: calls.clone(),
+                    der: der.clone(),
+                })
                 .with_settings(serde_json::json!({
                     "verify": {"ocsp_fetch": true, "ocsp_fetch_should_override": false}
                 }))
@@ -2529,17 +2525,244 @@ mod tests {
         )
         .unwrap();
 
-        let fresh = fresh_basic_response();
-        let mut basic = responder.basic_response(false);
-        basic.tbs_response_data.produced_at = fresh.tbs_response_data.produced_at;
-        basic.tbs_response_data.responses[0].this_update =
-            fresh.tbs_response_data.responses[0].this_update.clone();
-
-        basic.tbs_response_data.responses[0].next_update =
-            fresh.tbs_response_data.responses[0].next_update.clone();
-
-        let der = responder.sign(basic);
+        let der = current_issuer_response(&responder, false, false);
         (responder, ctp, der)
+    }
+
+    fn issuer_policy(issuers: &[&[u8]]) -> CertificateTrustPolicy {
+        let mut policy = CertificateTrustPolicy::new();
+
+        for issuer in issuers {
+            policy
+                .add_trust_anchors(
+                    pem::encode(&pem::Pem::new("CERTIFICATE", issuer.to_vec())).as_bytes(),
+                    "https://c2pa-rs/test",
+                    TrustAnchorType::Manifest,
+                    None,
+                )
+                .unwrap();
+        }
+
+        policy
+    }
+
+    fn current_issuer_response(
+        issuer: &IssuerResponder,
+        delegated: bool,
+        revoked: bool,
+    ) -> Vec<u8> {
+        use crate::crypto::ocsp::asn1::{CertStatus, RevokedInfo};
+
+        let fresh = fresh_basic_response();
+        let mut basic = issuer.basic_response(false);
+        basic.tbs_response_data.produced_at = fresh.tbs_response_data.produced_at;
+        let single = &mut basic.tbs_response_data.responses[0];
+        single.this_update = fresh.tbs_response_data.responses[0].this_update.clone();
+        single.next_update = fresh.tbs_response_data.responses[0].next_update.clone();
+
+        if revoked {
+            single.cert_status = CertStatus::Revoked(RevokedInfo {
+                revocation_time: ocsp_time(single.this_update.datetime - time::Duration::days(1)),
+                revocation_reason: None,
+            });
+        }
+
+        if delegated {
+            issuer.delegated_response(basic)
+        } else {
+            issuer.sign(basic)
+        }
+    }
+
+    #[test]
+    fn issuer_fallback_skips_wrong_keys_and_never_repairs_supplied_issuers() {
+        let actual = IssuerResponder::new();
+        let other = IssuerResponder::with_seed([44; 32]);
+        let leaf = &actual.chain[..1];
+
+        for issuers in [
+            [&other.chain[1][..], &actual.chain[1]],
+            [&actual.chain[1][..], &other.chain[1]],
+        ] {
+            let policy = issuer_policy(&issuers);
+            assert_eq!(ocsp_signing_chain(leaf, &policy), actual.chain);
+
+            for supplied in [&other.chain[1][..], &[0xde, 0xad][..]] {
+                let supplied = vec![actual.chain[0].clone(), supplied.to_vec()];
+                assert_eq!(ocsp_signing_chain(&supplied, &policy), supplied);
+            }
+
+            assert_eq!(ocsp_signing_chain(&actual.chain, &policy), actual.chain);
+        }
+
+        let policy = issuer_policy(&[&other.chain[1]]);
+        assert_eq!(ocsp_signing_chain(leaf, &policy), leaf);
+    }
+
+    #[test]
+    fn issuer_binding_preserves_real_status_in_both_candidate_orders() {
+        let actual = IssuerResponder::new();
+        let other = IssuerResponder::with_seed([44; 32]);
+
+        for issuers in [
+            [&other.chain[1][..], &actual.chain[1]],
+            [&actual.chain[1][..], &other.chain[1]],
+        ] {
+            let policy = issuer_policy(&issuers);
+
+            for delegated in [false, true] {
+                for revoked in [false, true] {
+                    let der = current_issuer_response(&actual, delegated, revoked);
+                    let expected_status = if revoked {
+                        SIGNING_CREDENTIAL_REVOKED
+                    } else {
+                        SIGNING_CREDENTIAL_NOT_REVOKED
+                    };
+
+                    for supplied in [&actual.chain[..1], &actual.chain] {
+                        let resolved = ocsp_signing_chain(supplied, &policy);
+                        let mut log = StatusTracker::default();
+                        let fetched =
+                            validate_fetched_ocsp(&der, &resolved, &policy, None, &mut log);
+                        assert_eq!(fetched.ocsp_der, der);
+                        assert!(log.has_status(expected_status));
+
+                        let mut log = StatusTracker::default();
+                        let stapled = check_stapled_ocsp_response(
+                            &sign1_with_x5chain(supplied),
+                            &der,
+                            b"payload",
+                            &policy,
+                            None,
+                            &mut log,
+                            Context::new().settings(),
+                        )
+                        .unwrap();
+                        assert_eq!(stapled.ocsp_der, der);
+                        assert!(log.has_status(expected_status));
+                    }
+
+                    // A true issuer in the trust list cannot repair invalid
+                    // supplied input; absence of a true fallback yields no status.
+                    for (supplied, policy) in [
+                        (
+                            vec![actual.chain[0].clone(), other.chain[1].clone()],
+                            &policy,
+                        ),
+                        (vec![actual.chain[0].clone(), vec![0xde, 0xad]], &policy),
+                        (
+                            actual.chain[..1].to_vec(),
+                            &issuer_policy(&[&other.chain[1]]),
+                        ),
+                    ] {
+                        let resolved = ocsp_signing_chain(&supplied, policy);
+                        let mut log = StatusTracker::default();
+                        let fetched =
+                            validate_fetched_ocsp(&der, &resolved, policy, None, &mut log);
+                        assert!(fetched.ocsp_der.is_empty());
+                        assert!(log.logged_items().is_empty());
+
+                        let mut log = StatusTracker::default();
+                        let stapled = check_stapled_ocsp_response(
+                            &sign1_with_x5chain(&supplied),
+                            &der,
+                            b"payload",
+                            policy,
+                            None,
+                            &mut log,
+                            Context::new().settings(),
+                        )
+                        .unwrap();
+                        assert!(stapled.ocsp_der.is_empty());
+                        assert!(!log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+                        assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_status_rejects_leaf_issued_by_another_same_name_key() {
+        let actual = IssuerResponder::new();
+        let other = IssuerResponder::with_seed([44; 32]);
+        let wrong_chain = vec![actual.chain[0].clone(), other.chain[1].clone()];
+        let leaf = parse_certificate(&actual.chain[0]).unwrap();
+        assert!(leaf.is_issued_by(&parse_certificate(&actual.chain[1]).unwrap()));
+        assert!(!leaf.is_issued_by(&parse_certificate(&other.chain[1]).unwrap()));
+        assert!(leaf.issuer_candidate([other.chain[1].as_slice()]).is_some());
+        let mut accepted = Vec::new();
+
+        for delegated in [false, true] {
+            for revoked in [false, true] {
+                let der = current_issuer_response(&other, delegated, revoked);
+                // Authenticate the signed response and bind its CertID to B,
+                // proving that a missing status below is an authorization result.
+                let mut log = StatusTracker::default();
+                let parsed =
+                    OcspResponse::from_der_checked(&der, &wrong_chain, None, &mut log).unwrap();
+
+                if delegated {
+                    assert_eq!(parsed.ocsp_der, der);
+                    assert!(log.has_status(if revoked {
+                        SIGNING_CREDENTIAL_REVOKED
+                    } else {
+                        SIGNING_CREDENTIAL_NOT_REVOKED
+                    }));
+                }
+
+                for pinned_responder in [false, true] {
+                    let mut policy = issuer_policy(&[&other.chain[1]]);
+                    policy
+                        .add_end_entity_credentials(
+                            pem::encode(&pem::Pem::new("CERTIFICATE", actual.chain[0].clone()))
+                                .as_bytes(),
+                        )
+                        .unwrap();
+
+                    if pinned_responder && delegated {
+                        policy
+                            .add_end_entity_credentials(
+                                pem::encode(&pem::Pem::new(
+                                    "CERTIFICATE",
+                                    parsed.ocsp_certs.as_ref().unwrap()[0].clone(),
+                                ))
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    }
+
+                    let mut log = StatusTracker::default();
+                    let fetched =
+                        validate_fetched_ocsp(&der, &wrong_chain, &policy, None, &mut log);
+
+                    if !fetched.ocsp_der.is_empty() || !log.logged_items().is_empty() {
+                        accepted.push(("fetched", delegated, revoked, pinned_responder));
+                    }
+
+                    let mut log = StatusTracker::default();
+                    let stapled = check_stapled_ocsp_response(
+                        &sign1_with_x5chain(&wrong_chain),
+                        &der,
+                        b"payload",
+                        &policy,
+                        None,
+                        &mut log,
+                        Context::new().settings(),
+                    )
+                    .unwrap();
+
+                    if !stapled.ocsp_der.is_empty()
+                        || log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED)
+                        || log.has_status(SIGNING_CREDENTIAL_REVOKED)
+                    {
+                        accepted.push(("stapled", delegated, revoked, pinned_responder));
+                    }
+                }
+            }
+        }
+
+        assert!(accepted.is_empty(), "incorrectly accepted: {accepted:?}");
     }
 
     #[test]
