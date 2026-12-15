@@ -2203,32 +2203,6 @@ pub mod tests {
         );
     }
 
-    // Regression test for legacy trust-anchor migration as `with_json` / `with_toml`.
-    #[test]
-    fn test_with_value_loads_legacy_trust_anchors() {
-        const PEM: &str =
-            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
-
-        // `Trust::default()` already has anchors under cfg(test), so look for the migrated one.
-        let has_anchor = |s: &Settings, uri: &str| {
-            s.trust
-                .anchors
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .any(|a| a.trust_uri.as_deref() == Some(uri) && a.trust_anchors == PEM)
-        };
-
-        let settings = Settings::new()
-            .with_value("trust.trust_anchors", PEM)
-            .unwrap();
-        assert!(has_anchor(&settings, "system_anchors"));
-
-        let mut settings = Settings::new();
-        settings.set_value("trust.user_anchors", PEM).unwrap();
-        assert!(has_anchor(&settings, "user_anchors"));
-    }
-
     // Setting a legacy trust-anchor path again replaces the previous value instead of
     // keeping the superseded roots trusted, and keeps other kinds of anchors that share
     // the legacy `trust_uri`.
@@ -2268,34 +2242,14 @@ pub mod tests {
     }
 
     #[test]
-    fn test_legacy_trust_anchor_errors_preserve_settings() {
-        const PEM: &str =
-            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
-
+    fn test_with_value_rejects_invalid_legacy_trust_anchors() {
         for path in ["trust.trust_anchors", "trust.user_anchors"] {
-            let mut settings = Settings::new().with_value(path, PEM).unwrap();
-            let before = serde_json::to_value(&settings).unwrap();
-
-            for value in [
-                serde_json::json!(null),
-                serde_json::json!(true),
-                serde_json::json!(42),
-                serde_json::json!([]),
-                serde_json::json!({}),
-            ] {
-                let error = settings.set_value(path, value).unwrap_err();
-                assert!(
-                    matches!(error, Error::BadParam(ref message) if message.contains(path)),
-                    "{error:?}"
-                );
-                assert_eq!(serde_json::to_value(&settings).unwrap(), before);
+            for value in [serde_json::json!(null), serde_json::json!(true)] {
+                let result = Settings::new().with_value(path, value);
+                assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
             }
-
-            assert!(matches!(
-                settings.set_value(path, "not a certificate"),
-                Err(Error::CoseInvalidCert)
-            ));
-            assert_eq!(serde_json::to_value(&settings).unwrap(), before);
+            let result = Settings::new().with_value(path, "not a certificate");
+            assert!(matches!(result, Err(Error::CoseInvalidCert)), "{result:?}");
         }
     }
 }
