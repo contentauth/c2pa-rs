@@ -12,7 +12,11 @@
 // each license.
 
 use async_generic::async_generic;
-use contentauth_pki::sdk_compat::{cose::ocsp_response, parse_certificate};
+use contentauth_pki::{
+    ocsp::checking::{check_chain, CheckingOutcome, CheckingReply, CheckingRequest},
+    sdk_compat::{cose::ocsp_response, parse_certificate},
+};
+use contentauth_sans_io_core::{Step, Workflow};
 use coset::CoseSign1;
 
 use crate::{
@@ -733,24 +737,70 @@ pub(crate) fn fetch_and_check_ocsp_response(
         .map(|tst_info| tst_info.gen_time.clone().into()),
     };
 
-    // C2PA 2.4 section 15.9: a revoked issuing CA makes the credential untrusted.
-    // Query each CA against its own AIA responder (subject = certs[i], issuer =
-    // certs[i + 1]); the self-signed anchor at the end has no in-chain issuer.
-    for i in 1..certs.len().saturating_sub(1) {
-        let ca_der = if _sync {
-            crate::crypto::ocsp::fetch_ocsp_response(&certs, i, context)
-        } else {
-            crate::crypto::ocsp::fetch_ocsp_response_async(&certs, i, context).await
-        };
-        let Some(ca_der) = ca_der else {
-            continue;
+    let mut workflow = check_chain(certs.len());
+    let mut leaf_response = OcspResponse::default();
+    let workflow_error =
+        |error| CoseError::InternalError(format!("OCSP checking workflow: {error}"));
+
+    let outcome = loop {
+        match workflow.advance().map_err(workflow_error)? {
+            Step::Complete => break workflow.finish().map_err(workflow_error)?,
+            Step::AwaitHost => {}
+            step => {
+                return Err(CoseError::InternalError(format!(
+                    "unexpected OCSP checking workflow step: {step:?}"
+                )));
+            }
+        }
+
+        let operation = workflow.outstanding_requests().first().ok_or_else(|| {
+            CoseError::InternalError("OCSP checking workflow has no host request".into())
+        })?;
+        let id = operation.id;
+
+        let reply = match &operation.kind {
+            CheckingRequest::Fetch { subject_index } => {
+                let response = if _sync {
+                    crate::crypto::ocsp::fetch_ocsp_response(&certs, *subject_index, context)
+                } else {
+                    crate::crypto::ocsp::fetch_ocsp_response_async(&certs, *subject_index, context)
+                        .await
+                };
+
+                CheckingReply::Fetched(response)
+            }
+            CheckingRequest::Check {
+                subject_index,
+                response,
+            } => {
+                let checked = if *subject_index == 0 {
+                    validate_fetched_ocsp(response, &certs, ctp, signing_time, validation_log)
+                } else {
+                    let mut ca_log = StatusTracker::default();
+
+                    validate_fetched_ocsp(
+                        response,
+                        &certs[*subject_index..],
+                        ctp,
+                        signing_time,
+                        &mut ca_log,
+                    )
+                };
+                let revoked = checked.revoked_at.is_some();
+
+                if *subject_index == 0 {
+                    leaf_response = checked;
+                }
+
+                CheckingReply::Checked { revoked }
+            }
         };
 
-        let mut ca_log = StatusTracker::default();
-        let ca_response =
-            validate_fetched_ocsp(&ca_der, &certs[i..], ctp, signing_time, &mut ca_log);
+        workflow.fulfill(id, reply).map_err(workflow_error)?;
+    };
 
-        if ca_response.revoked_at.is_some() {
+    match outcome {
+        CheckingOutcome::IssuerRevoked { .. } => {
             log_item!("", "issuing CA revoked", "fetch_and_check_ocsp_response")
                 .validation_status(SIGNING_CREDENTIAL_UNTRUSTED)
                 .failure_no_throw(validation_log, CertificateTrustError::CertificateNotTrusted);
@@ -759,39 +809,26 @@ pub(crate) fn fetch_and_check_ocsp_response(
                 CertificateTrustError::CertificateNotTrusted,
             ));
         }
+        CheckingOutcome::LeafUnavailable => {
+            log_item!(
+                "",
+                "signing cert not fetched".to_string(),
+                "fetch_and_check_ocsp_response"
+            )
+            .validation_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE)
+            .informational(validation_log);
+
+            return Ok(OcspResponse::default());
+        }
+        CheckingOutcome::LeafChecked => {}
     }
 
-    let ocsp_der = if _sync {
-        crate::crypto::ocsp::fetch_ocsp_response(&certs, 0, context)
-    } else {
-        crate::crypto::ocsp::fetch_ocsp_response_async(&certs, 0, context).await
-    };
-
-    let Some(ocsp_response_der) = ocsp_der else {
-        log_item!(
-            "",
-            "signing cert not fetched".to_string(),
-            "fetch_and_check_ocsp_response"
-        )
-        .validation_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE)
-        .informational(validation_log);
-
-        return Ok(OcspResponse::default());
-    };
-
-    let response = validate_fetched_ocsp(
-        &ocsp_response_der,
-        &certs,
-        ctp,
-        signing_time,
-        validation_log,
-    );
-    if response.revoked_at.is_some() {
+    if leaf_response.revoked_at.is_some() {
         return Err(CoseError::CertificateTrustError(
             CertificateTrustError::CertificateNotTrusted,
         ));
     }
-    Ok(response)
+    Ok(leaf_response)
 }
 
 /// Validate a fetched OCSP response for the certificate identified by
