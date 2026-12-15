@@ -78,18 +78,44 @@ impl TimestampContainer {
     }
 }
 
-/// Encode a CounterSignature Sig_structure using the exact protected map bytes.
+/// Borrowed encoded protected-header bytes, without parsing or authentication.
 ///
-/// `data` is encoded as a byte string, not interpreted as CBOR. External AAD is
-/// empty. Hosts choose whether data is the payload or an encoded signature.
-pub fn countersignature_input(protected_header: &[u8], data: &[u8]) -> Vec<u8> {
-    countersignature_input_for_header(
-        &ProtectedHeader {
-            original_data: Some(protected_header.to_vec()),
-            ..Default::default()
-        },
-        data,
-    )
+/// Keeping the header on the receiver prevents interchanging header and data
+/// arguments when constructing a CounterSignature input.
+pub struct ProtectedHeaderBytes<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> ProtectedHeaderBytes<'a> {
+    /// Borrow the exact protected map encoding, excluding its CBOR byte-string wrapper.
+    ///
+    /// An empty slice represents an absent protected map. Bytes are not decoded,
+    /// canonicalized, or validated; noncanonical encodings are preserved.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+
+    /// Encode a CounterSignature Sig_structure using this header's exact bytes.
+    ///
+    /// `data` is encoded as a byte string, not interpreted as CBOR. External AAD
+    /// is empty. Hosts choose whether data is a payload or an encoded signature.
+    /// This does not sign, verify, or prepare a Sign1 signature.
+    ///
+    /// Header and message roles are not interchangeable:
+    /// ```compile_fail
+    /// use contentauth_pki::cose::headers::ProtectedHeaderBytes;
+    /// let header = ProtectedHeaderBytes::new(&[0xa0]);
+    /// b"payload".countersignature_input(header);
+    /// ```
+    pub fn countersignature_input(&self, data: &[u8]) -> Vec<u8> {
+        countersignature_input_for_header(
+            &ProtectedHeader {
+                original_data: Some(self.bytes.to_vec()),
+                ..Default::default()
+            },
+            data,
+        )
+    }
 }
 
 /// Encode an `rVals` map, retaining response order, duplicates, and empty values.
@@ -305,6 +331,43 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "sdk-compat")]
+    #[test]
+    fn timestamp_tokens_survive_container_header_and_bridge_roundtrips() -> TestResult {
+        use coset::TaggedCborSerializable;
+
+        let binary: Vec<u8> = (0..=255).cycle().take(65536).collect();
+        for token in [
+            include_bytes!("../../tests/fixtures/time_stamp/ps256.tst").as_slice(),
+            include_bytes!("../../tests/fixtures/time_stamp/unsorted_signed_attrs.tst").as_slice(),
+            binary.as_slice(),
+            &[],
+        ] {
+            for label in ["sigTst", "sigTst2"] {
+                let container = TimestampContainer::new(token).to_cbor()?;
+                let value: Value = coset::cbor::from_reader(container.as_slice())?;
+                let sign1 = CoseSign1 {
+                    unprotected: Header {
+                        rest: vec![(Label::Text(label.into()), value)],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let envelope = sign1.to_tagged_vec()?;
+                let decoded = CoseSign1::from_tagged_slice(&envelope)?;
+                let value = &decoded.unprotected.rest[0].1;
+                let extracted = crate::sdk_compat::cose::timestamp_token(value)
+                    .ok_or("timestamp lost in bridge")?;
+                assert_eq!(extracted, token, "{label}");
+
+                let reencoded = TimestampContainer::new(&extracted).to_cbor()?;
+                assert_eq!(reencoded, container, "{label}");
+            }
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn timestamp_container_golden_and_legacy_serde_acceptance() -> TestResult {
         let encoded = TimestampContainer::new(&[1, 2]).to_cbor()?;
@@ -350,7 +413,7 @@ mod tests {
     fn countersignature_golden_preserves_original_and_mutable_headers() {
         let original = [0xbf, 1, 0x26, 0xff];
         assert_eq!(
-            hex::encode(countersignature_input(&original, &[0x41, 7])),
+            hex::encode(ProtectedHeaderBytes::new(&original).countersignature_input(&[0x41, 7])),
             "8470436f756e7465725369676e617475726544bf0126ff40424107"
         );
 
@@ -363,16 +426,16 @@ mod tests {
             .build();
         assert_eq!(
             countersignature_input_for_header(&protected, b"data"),
-            countersignature_input(&original, b"data")
+            ProtectedHeaderBytes::new(&original).countersignature_input(b"data")
         );
         protected.original_data = None;
         assert_eq!(
             countersignature_input_for_header(&protected, b"data"),
-            countersignature_input(&[0xa1, 1, 0x27], b"data")
+            ProtectedHeaderBytes::new(&[0xa1, 1, 0x27]).countersignature_input(b"data")
         );
         assert_eq!(
             countersignature_input_for_header(&ProtectedHeader::default(), b""),
-            countersignature_input(&[], b"")
+            ProtectedHeaderBytes::new(&[]).countersignature_input(b"")
         );
     }
 
@@ -401,6 +464,7 @@ mod tests {
         sign1.unprotected.rest.remove(0);
         assert_eq!(ocsp_response(&sign1), Some(&[2][..]));
         sign1.unprotected.rest[0].1 = Value::Map(vec![
+            (Value::Text("other".into()), Value::Bytes(vec![9])),
             (
                 Value::Text("ocspVals".into()),
                 Value::Array(vec![Value::Null, Value::Bytes(vec![9])]),

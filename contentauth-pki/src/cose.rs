@@ -519,6 +519,45 @@ mod tests {
     }
 
     #[test]
+    fn parsed_ocsp_staples_roundtrip_without_becoming_authenticated() -> TestResult {
+        let response = include_bytes!("../../sdk/tests/fixtures/crypto/ocsp/response_good.der");
+        let mut sign1 = signed(SigningAlg::Es256, Algorithm::ES256, ES256, ES256_KEY)?;
+        let parsed = ParsedSign1::from_tagged_slice(&sign1.clone().to_tagged_vec()?)?;
+        assert!(parsed.ocsp_response().is_none());
+
+        sign1.unprotected.rest.push((
+            Label::Text("rVals".into()),
+            headers::ocsp_header(vec![response.to_vec(), vec![7], response.to_vec()]),
+        ));
+        let parsed = ParsedSign1::from_tagged_slice(&sign1.clone().to_tagged_vec()?)?;
+        assert_eq!(parsed.ocsp_response(), Some(response.as_slice()));
+        assert_eq!(
+            parsed
+                .verify_signature(Payload::Embedded, b"aad", POLICY)?
+                .payload(),
+            b"payload"
+        );
+
+        // Unprotected metadata can change without invalidating the signature.
+        let last = sign1.unprotected.rest.last_mut().ok_or("missing staple")?;
+        last.1 = headers::ocsp_header(vec![b"not an OCSP response".to_vec()]);
+        let parsed = ParsedSign1::from_tagged_slice(&sign1.clone().to_tagged_vec()?)?;
+        assert_eq!(
+            parsed.ocsp_response(),
+            Some(b"not an OCSP response".as_slice())
+        );
+        assert!(parsed
+            .verify_signature(Payload::Embedded, b"aad", POLICY)
+            .is_ok());
+
+        sign1.unprotected.rest.last_mut().ok_or("missing staple")?.1 = Value::Null;
+        let parsed = ParsedSign1::from_tagged_slice(&sign1.to_tagged_vec()?)?;
+        assert!(parsed.ocsp_response().is_none());
+
+        Ok(())
+    }
+
+    #[test]
     fn all_supported_algorithms_verify_and_bind_payload_and_aad() -> TestResult {
         for (alg, label, cert, key) in [
             (SigningAlg::Es256, Algorithm::ES256, ES256, ES256_KEY),
