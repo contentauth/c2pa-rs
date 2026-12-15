@@ -70,9 +70,8 @@ pub(crate) use sign1::{
 
 mod sigtst;
 pub(crate) use sigtst::{
-    add_sigtst_header, add_sigtst_header_async, get_cose_tst_info,
-    timestamp_token_bytes_from_sign1, timestamp_token_from_response, validate_cose_tst_info,
-    validate_cose_tst_info_async,
+    get_cose_tst_info, timestamp_token_bytes_from_sign1, timestamp_token_from_response,
+    validate_cose_tst_info, validate_cose_tst_info_async,
 };
 
 mod time_stamp_storage;
