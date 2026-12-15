@@ -1041,7 +1041,11 @@ impl Settings {
     /// This overlays the parsed configuration on top of the current Settings
     /// instance without touching thread-local state.
     fn with_string(&self, settings_str: &str, format: &str) -> Result<Self> {
-        let mut overlay = parse_to_value(settings_str, format)?;
+        self.with_overlay(parse_to_value(settings_str, format)?)
+    }
+
+    /// Overlays a parsed settings JSON value on top of this Settings instance.
+    fn with_overlay(&self, mut overlay: Value) -> Result<Self> {
         let mut merged =
             serde_json::to_value(self).map_err(|err| Error::OtherError(Box::new(err)))?;
 
@@ -1213,6 +1217,24 @@ impl Settings {
     /// # }
     /// ```
     pub fn with_value<T: Into<Value>>(&self, path: &str, value: T) -> Result<Self> {
+        // `trust.trust_anchors` / `trust.user_anchors` are legacy aliases with no backing
+        // field. Replace the anchor they previously produced, then migrate them the same
+        // way `with_json` / `with_toml` do.
+        let legacy_uri = match path {
+            "trust.trust_anchors" => Some("system_anchors"),
+            "trust.user_anchors" => Some("user_anchors"),
+            _ => None,
+        };
+        if let Some(uri) = legacy_uri {
+            let mut base = self.clone();
+            if let Some(anchors) = &mut base.trust.anchors {
+                anchors.retain(|a| a.trust_uri.as_deref() != Some(uri));
+            }
+            let mut overlay = Value::Null;
+            set_at_path(&mut overlay, path, value.into())?;
+            return base.with_overlay(overlay);
+        }
+
         let mut merged =
             serde_json::to_value(self).map_err(|err| Error::OtherError(Box::new(err)))?;
         set_at_path(&mut merged, path, value.into())
@@ -2172,5 +2194,54 @@ pub mod tests {
             has_system_trust_anchor,
             "Expected system trust anchor to be present"
         );
+    }
+
+    // Regression test for #2742: `with_value` / `set_value` must apply the same
+    // legacy trust-anchor migration as `with_json` / `with_toml`.
+    #[test]
+    fn test_with_value_loads_legacy_trust_anchors() {
+        const PEM: &str =
+            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
+
+        // `Trust::default()` already has anchors under cfg(test), so look for the migrated one.
+        let has_anchor = |s: &Settings, uri: &str| {
+            s.trust
+                .anchors
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|a| a.trust_uri.as_deref() == Some(uri) && a.trust_anchors == PEM)
+        };
+
+        let settings = Settings::new()
+            .with_value("trust.trust_anchors", PEM)
+            .unwrap();
+        assert!(has_anchor(&settings, "system_anchors"));
+
+        let mut settings = Settings::new();
+        settings.set_value("trust.user_anchors", PEM).unwrap();
+        assert!(has_anchor(&settings, "user_anchors"));
+    }
+
+    // Setting a legacy trust-anchor path again replaces the previous value instead of
+    // keeping the superseded roots trusted.
+    #[test]
+    fn test_with_value_replaces_legacy_trust_anchors() {
+        const OLD: &str =
+            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
+        const NEW: &str = include_str!("../../tests/fixtures/certs/es256.pub");
+
+        let mut settings = Settings::new();
+        settings.set_value("trust.trust_anchors", OLD).unwrap();
+        settings.set_value("trust.trust_anchors", NEW).unwrap();
+
+        let anchors = settings.trust.anchors.as_deref().unwrap_or_default();
+        let migrated: Vec<_> = anchors
+            .iter()
+            .filter(|a| a.trust_uri.as_deref() == Some("system_anchors"))
+            .map(|a| a.trust_anchors.as_str())
+            .collect();
+        assert_eq!(migrated, [NEW]);
+        assert!(anchors.contains(&TrustAnchor::default()));
     }
 }
