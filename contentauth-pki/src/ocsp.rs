@@ -44,6 +44,9 @@ use crate::{
 
 mod asn1;
 
+pub mod acquisition;
+pub mod checking;
+
 const SHA1_OID: &str = "1.3.14.3.2.26";
 const SHA256_OID: &str = "2.16.840.1.101.3.4.2.1";
 const SHA384_OID: &str = "2.16.840.1.101.3.4.2.2";
