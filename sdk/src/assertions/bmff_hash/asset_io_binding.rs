@@ -40,6 +40,7 @@ impl BmffHash {
     pub(crate) const BINDING: BindingKind = BindingKind {
         from_claim,
         default_for,
+        prepare_asset: None,
     };
 }
 

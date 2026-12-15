@@ -29,8 +29,8 @@ use async_generic::async_generic;
 
 use crate::{
     assertions::asset_binding::{
-        asset_io_error, binding_from_claim, default_binding, AssetBinding, BindingHasher,
-        BuiltAssertion, PlannedAsset, ProgressSink,
+        asset_io_error, binding_from_claim, default_binding, prepare_asset, AssetBinding,
+        BindingHasher, BuiltAssertion, PlannedAsset, ProgressSink,
     },
     asset_handlers::asset_io_adapter::{read_c2pa_from_structure, MANIFEST_PLACEHOLDER},
     asset_io::{ReadSeek, ReadWriteSeek},
@@ -395,9 +395,7 @@ impl Store {
     ) -> Result<Vec<u8>> {
         let io = context.io();
         let handler = io.container_handler(format);
-        // ZIP's collection binding is handled by the existing signing flow,
-        // which still uses the registry's asset-io adapter for container I/O.
-        if io.is_zip_format(format) || (handler.is_none() && io.handler(format).is_some()) {
+        if handler.is_none() && io.handler(format).is_some() {
             return if _sync {
                 self.save_to_stream(format, input, output, signer, context)
             } else {
@@ -439,7 +437,7 @@ impl Store {
         }
 
         // An asset with no container handler is copied unchanged.
-        let structure = match (handler, parsed) {
+        let mut structure = match (handler, parsed) {
             (Some(_), Some(structure)) => {
                 input.rewind()?;
                 structure
@@ -447,6 +445,17 @@ impl Store {
             (handler, _) => {
                 open_structure(handler.unwrap_or_else(|| Arc::new(OpaqueHandler)), input)?
             }
+        };
+        let mut prepared_source = prepare_asset(&structure, input, claim, context)?;
+        let input: &mut dyn ReadSeek = match prepared_source.as_mut() {
+            Some(prepared) => {
+                structure = open_structure(
+                    io.container_handler(format).ok_or(Error::UnsupportedType)?,
+                    prepared,
+                )?;
+                &mut **prepared
+            }
+            None => input,
         };
         let manifest_only = structure.container_id() == ::asset_io::containers::c2pa::ID;
         let xmp = provenance_xmp(&structure, input, remote_url.as_deref())?;
@@ -748,7 +757,7 @@ mod tests {
     use super::open_structure;
     use crate::{
         assertion::AssertionBase,
-        assertions::{Action, Actions, BmffHash, BoxHash, DataHash, Ingredient},
+        assertions::{Action, Actions, BmffHash, BoxHash, CollectionHash, DataHash, Ingredient},
         claim::Claim,
         error::Error,
         hashed_uri::HashedUri,
@@ -3221,7 +3230,7 @@ mod tests {
         assert!(!manifest.is_empty());
         assert_valid_manifest("image/jpeg", &manifest, &mut output);
 
-        // ZIP uses asset-io for I/O and the existing collection-hash signing flow.
+        // ZIP uses asset-io for I/O and a direct collection binding.
         let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
         assert!(context.io().container_handler("zip").is_some());
         assert!(context.io().handler("zip").is_some());
@@ -3239,6 +3248,182 @@ mod tests {
 
         // ISO BMFF is served by asset-io by default.
         assert!(context.io().container_handler("video/mp4").is_some());
+    }
+
+    #[test]
+    fn direct_asset_io_zip_collection_is_hashed_during_the_write() {
+        let context = test_context()
+            .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
+            .unwrap()
+            .with_signer(test_signer(SigningAlg::Ed25519));
+        for (format, source) in [
+            (
+                "zip",
+                include_bytes!("../../tests/fixtures/sample1.zip").as_slice(),
+            ),
+            (
+                "docx",
+                include_bytes!("../../tests/fixtures/sample1.docx").as_slice(),
+            ),
+            (
+                "odt",
+                include_bytes!("../../tests/fixtures/sample1.odt").as_slice(),
+            ),
+        ] {
+            for embed in [false, true] {
+                let mut input = source.to_vec();
+                for _ in 0..2 {
+                    let mut store = unsigned_store(&context);
+                    let claim = store.provenance_claim_mut().unwrap();
+                    claim.set_compressed_manifest(true);
+                    if !embed {
+                        claim.set_external_manifest();
+                    }
+                    let mut output = TrackedOutput::default();
+                    let manifest = store
+                        .save_to_stream_asset_io(
+                            format,
+                            &mut Cursor::new(&input),
+                            &mut output,
+                            &context,
+                        )
+                        .unwrap();
+                    let claim = store.provenance_claim().unwrap();
+                    let bindings = claim.collection_hash_assertions();
+                    assert_eq!(bindings.len(), 1);
+                    assert!(claim.data_hash_assertions().is_empty());
+                    assert_eq!(claim.compressed(), !embed);
+                    let binding = CollectionHash::from_assertion(bindings[0].assertion()).unwrap();
+                    binding
+                        .verify_zip_stream_hash(&mut output.stream, None)
+                        .unwrap();
+                    let structure = ::asset_io::containers::zip::handler()
+                        .parse(&mut output.stream)
+                        .unwrap();
+                    binding
+                        .verify_zip_structure_hash(&mut output.stream, &structure, None, &context)
+                        .unwrap();
+                    let mutable = if embed {
+                        ::asset_io::containers::zip::manifest_mutable_ranges(&structure).unwrap()
+                    } else {
+                        Vec::new()
+                    };
+                    let in_manifest = |offset, len| {
+                        mutable.iter().any(|range| {
+                            offset >= range.offset() && offset + len as u64 <= range.end()
+                        })
+                    };
+                    for &(offset, len) in &output.reads {
+                        assert!(in_manifest(offset, len), "{format}: reread output payload");
+                    }
+                    let mut end = 0;
+                    for &(offset, len) in &output.writes {
+                        if offset == end {
+                            end += len as u64;
+                        } else {
+                            assert!(in_manifest(offset, len), "{format}: rewrote hashed bytes");
+                        }
+                    }
+                    assert_eq!(end, structure.total_size());
+                    assert_eq!(structure.c2pa_item().unwrap().is_some(), embed);
+                    assert_valid_manifest(format, &manifest, &mut output.stream);
+                    if format == "docx" && embed {
+                        let mut archive = zip::ZipArchive::new(&mut output.stream).unwrap();
+                        let mut types = String::new();
+                        archive
+                            .by_name("[Content_Types].xml")
+                            .unwrap()
+                            .read_to_string(&mut types)
+                            .unwrap();
+                        assert!(types.contains("application/c2pa"));
+                    }
+                    input = output.stream.into_inner();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_zip_requested_binding_and_tampering() {
+        let context = test_context()
+            .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
+            .unwrap()
+            .with_signer(test_signer(SigningAlg::Ed25519));
+        let mut store = unsigned_store(&context);
+        store
+            .provenance_claim_mut()
+            .unwrap()
+            .add_assertion(&CollectionHash::new("sha384".to_owned()))
+            .unwrap();
+        let mut output = Cursor::new(Vec::new());
+        let manifest = store
+            .save_to_stream_asset_io(
+                "zip",
+                &mut Cursor::new(include_bytes!("../../tests/fixtures/sample1.zip")),
+                &mut output,
+                &context,
+            )
+            .unwrap();
+        let bindings = store
+            .provenance_claim()
+            .unwrap()
+            .collection_hash_assertions();
+        let binding = CollectionHash::from_assertion(bindings[0].assertion()).unwrap();
+        assert_eq!(binding.alg, "sha384");
+        assert_valid_manifest("zip", &manifest, &mut output);
+        binding.verify_zip_stream_hash(&mut output, None).unwrap();
+        let structure = ::asset_io::containers::zip::handler()
+            .parse(&mut output)
+            .unwrap();
+        binding
+            .verify_zip_structure_hash(&mut output, &structure, None, &context)
+            .unwrap();
+        let member = ::asset_io::containers::zip::entry_ranges(&structure)
+            .unwrap()
+            .next()
+            .unwrap()
+            .1;
+        let central = ::asset_io::containers::zip::central_directory_ranges(&structure).unwrap()[0];
+        for offset in [member.offset(), central.offset()] {
+            let mut tampered = output.clone();
+            tampered.get_mut()[offset as usize] ^= 1;
+            assert!(matches!(
+                binding.verify_zip_structure_hash(&mut tampered, &structure, None, &context),
+                Err(Error::HashMismatch(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_zip_preserves_supplied_collection_binding() {
+        let context = test_context()
+            .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
+            .unwrap()
+            .with_signer(test_signer(SigningAlg::Ed25519));
+        let source = include_bytes!("../../tests/fixtures/sample1.zip");
+        let mut binding = CollectionHash::new("sha384".to_owned());
+        binding
+            .gen_hash_from_zip_stream(&mut Cursor::new(source))
+            .unwrap();
+        let expected = binding.to_assertion().unwrap();
+        let mut store = unsigned_store(&context);
+        store
+            .provenance_claim_mut()
+            .unwrap()
+            .add_assertion(&binding)
+            .unwrap();
+        let mut output = Cursor::new(Vec::new());
+        store
+            .save_to_stream_asset_io("zip", &mut Cursor::new(source), &mut output, &context)
+            .unwrap();
+        let bindings = store
+            .provenance_claim()
+            .unwrap()
+            .collection_hash_assertions();
+        assert_eq!(bindings[0].assertion().data(), expected.data());
+        // The supplied hash covers the original central directory, not the
+        // embedded manifest. It must not be silently recomputed.
+        assert!(binding.verify_zip_stream_hash(&mut output, None).is_err());
     }
 
     #[test]

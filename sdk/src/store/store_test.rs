@@ -5924,7 +5924,7 @@ fn test_sign_zip_generates_valid_collection_hash() {
 
     assert!(
         report.has_status(validation_status::ASSERTION_COLLECTIONHASH_MATCH),
-        "the generated collection hash should verify against the signed ZIP"
+        "the generated collection hash should verify against the signed ZIP: {report:?}"
     );
 }
 
@@ -5952,7 +5952,7 @@ fn test_sign_zip_twice_generates_valid_collection_hash() {
 
         assert!(
             report.has_status(validation_status::ASSERTION_COLLECTIONHASH_MATCH),
-            "the generated collection hash should verify against the signed ZIP"
+            "the generated collection hash should verify against the signed ZIP: {report:?}"
         );
         assert!(!report.has_status(validation_status::ASSERTION_COLLECTIONHASH_MISMATCH));
 

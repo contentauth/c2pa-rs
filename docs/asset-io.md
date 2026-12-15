@@ -24,8 +24,8 @@ as it would on its own.
 
 ### Hard bindings
 
-This path preserves an explicitly supplied DataHash, BoxHash, or BMFF binding and its
-hash algorithm. Without a binding it chooses: BMFF for ISO BMFF, BoxHash for a
+This path preserves an explicitly supplied CollectionHash, DataHash, BoxHash, or BMFF binding and its
+hash algorithm. Without a binding it chooses: CollectionHash for ZIP, BMFF for ISO BMFF, BoxHash for a
 container made entirely of named boxes when `builder.prefer_box_hash` is `true`,
 otherwise DataHash. The setting defaults to `false`, as with `save_to_stream`.
 Container-owned DataHash exclusions are recalculated for the
@@ -72,8 +72,13 @@ the asset as unnamed payload bytes. They share the normal write-and-hash pipelin
 but cannot embed a manifest or write XMP.
 
 ZIP and ZIP-based formats use asset-io for container reads and writes. Signing
-retains the existing collection-hash flow, including OPC content-type declarations,
-rather than the single-pass DataHash/BoxHash/BMFF pipeline.
+hashes the members and central directory from asset-io's planned ranges in the
+write pass, then patches the manifest and repairs its ZIP CRCs. OPC content-type
+declarations are prepared before planning; only packages needing that change use
+an intermediate stream. ZIP update manifests remain unsupported.
+The collection binding owns these format-specific preparation and validation
+rules through the binding registry's preparation hook; store orchestration only
+reparses a replacement source when one is returned.
 
 ### Merkle trees
 

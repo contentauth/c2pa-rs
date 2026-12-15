@@ -48,6 +48,7 @@ impl BoxHash {
     pub(crate) const BINDING: BindingKind = BindingKind {
         from_claim,
         default_for,
+        prepare_asset: None,
     };
 
     /// Match the box map to the output's `boxes`, filling in each entry's range
