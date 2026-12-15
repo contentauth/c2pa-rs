@@ -100,6 +100,15 @@ impl AssetIoAdapter {
         Arc::clone(handler).parse(&mut input).map_err(err)
     }
 
+    /// A parse for reading metadata only. Containers may skip their media data
+    /// (JPEG stops at the first scan), so the result must not be used to locate,
+    /// hash or write anything.
+    fn parse_metadata(&self, input: &mut dyn ReadSeek) -> Result<Structure> {
+        let mut input = input;
+        let handler = self.handler()?;
+        Arc::clone(handler).parse_metadata(&mut input).map_err(err)
+    }
+
     /// Whether `asset_type` is read only: camera raw formats served by the TIFF
     /// handler.
     fn is_read_only(&self, asset_type: &str) -> bool {
@@ -249,12 +258,12 @@ fn placeholder_fill<'s>(
 
 impl C2paReader for AssetIoAdapter {
     fn read_c2pa(&self, input_stream: &mut dyn ReadSeek) -> Result<Vec<u8>> {
-        let s = self.parse(input_stream)?;
+        let s = self.parse_metadata(input_stream)?;
         read_c2pa_from_structure(&s, input_stream)
     }
 
     fn read_xmp(&self, input_stream: &mut dyn ReadSeek) -> Option<String> {
-        let s = self.parse(&mut *input_stream).ok()?;
+        let s = self.parse_metadata(&mut *input_stream).ok()?;
         read_xmp_from_structure(&s, input_stream)
     }
 }
