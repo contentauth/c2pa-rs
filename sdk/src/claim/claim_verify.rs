@@ -1609,6 +1609,9 @@ impl Claim {
                             }
                             ClaimAssetData::Stream(stream_data, _) => collection_hash
                                 .verify_zip_stream_hash(*stream_data, Some(claim.alg())),
+                            #[cfg(feature = "unstable_asset_io")]
+                            ClaimAssetData::ParsedStream(stream_data, _, _) => collection_hash
+                                .verify_zip_stream_hash(*stream_data, Some(claim.alg())),
                             _ => return Err(Error::UnsupportedType),
                         }
                     } else {

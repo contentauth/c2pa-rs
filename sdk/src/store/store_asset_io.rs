@@ -395,7 +395,9 @@ impl Store {
     ) -> Result<Vec<u8>> {
         let io = context.io();
         let handler = io.container_handler(format);
-        if handler.is_none() && io.handler(format).is_some() {
+        // ZIP's collection binding is handled by the existing signing flow,
+        // which still uses the registry's asset-io adapter for container I/O.
+        if io.is_zip_format(format) || (handler.is_none() && io.handler(format).is_some()) {
             return if _sync {
                 self.save_to_stream(format, input, output, signer, context)
             } else {
@@ -3219,9 +3221,9 @@ mod tests {
         assert!(!manifest.is_empty());
         assert_valid_manifest("image/jpeg", &manifest, &mut output);
 
-        // A format the context serves with a legacy handler is saved through it.
+        // ZIP uses asset-io for I/O and the existing collection-hash signing flow.
         let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
-        assert!(context.io().container_handler("zip").is_none());
+        assert!(context.io().container_handler("zip").is_some());
         assert!(context.io().handler("zip").is_some());
         let mut store = unsigned_store(&context);
         let mut output = Cursor::new(Vec::new());

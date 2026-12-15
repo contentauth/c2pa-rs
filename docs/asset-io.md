@@ -71,6 +71,10 @@ Unknown formats use a private, unregistered pass-through handler that describes
 the asset as unnamed payload bytes. They share the normal write-and-hash pipeline
 but cannot embed a manifest or write XMP.
 
+ZIP and ZIP-based formats use asset-io for container reads and writes. Signing
+retains the existing collection-hash flow, including OPC content-type declarations,
+rather than the single-pass DataHash/BoxHash/BMFF pipeline.
+
 ### Merkle trees
 
 When `core.merkle_tree_chunk_size_in_kb` is set, a default ISO BMFF hash covers the
