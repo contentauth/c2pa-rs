@@ -3414,6 +3414,128 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "unstable_asset_io")]
+    fn test_tiff_stream_signing_with_signed_ingredient() {
+        let mut ingredient_source =
+            TestStream::new(include_bytes!(fixture_path!("IMG_0003.jpg")).to_vec());
+        let mut ingredient_stream = TestStream::new(Vec::new());
+        let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+        let mut ingredient_manifest = std::ptr::null();
+        unsafe {
+            assert_eq!(
+                c2pa_builder_set_intent(
+                    builder,
+                    C2paBuilderIntent::Create,
+                    C2paDigitalSourceType::DigitalCreation,
+                ),
+                0
+            );
+            let len = c2pa_builder_sign(
+                builder,
+                c"image/jpeg".as_ptr(),
+                ingredient_source.as_ptr(),
+                ingredient_stream.as_ptr(),
+                signer,
+                &mut ingredient_manifest,
+            );
+            assert!(len > 0, "{:?}", CimplError::last_message());
+            assert_eq!(c2pa_free(ingredient_manifest.cast()), 0);
+            assert_eq!(c2pa_free(builder.cast()), 0);
+            assert_eq!(c2pa_free(signer.cast()), 0);
+        }
+        let ingredient_label = {
+            let mut stream = ingredient_stream.stream_mut();
+            stream.rewind().unwrap();
+            c2pa::Reader::default()
+                .with_stream("image/jpeg", &mut *stream)
+                .expect("read signed JPEG ingredient")
+                .active_label()
+                .expect("signed ingredient label")
+                .to_owned()
+        };
+        let fixtures: [(&str, &[u8]); 3] = [
+            (
+                "TUSCANY.TIF",
+                include_bytes!("../../sdk/tests/fixtures/TUSCANY.TIF"),
+            ),
+            (
+                "test.tiff",
+                include_bytes!("../../sdk/tests/fixtures/test.tiff"),
+            ),
+            (
+                "MultiPage.tif",
+                include_bytes!("../../sdk/tests/fixtures/MultiPage.tif"),
+            ),
+        ];
+        for (name, bytes) in fixtures {
+            for format in ["tif", "tiff", "image/tiff"] {
+                let (signer, builder) = setup_signer_and_builder_for_signing_tests();
+                let mut source = TestStream::new(bytes.to_vec());
+                let mut output = TestStream::new(Vec::new());
+                let format_c = CString::new(format).unwrap();
+                ingredient_stream.stream_mut().rewind().unwrap();
+                let mut manifest = std::ptr::null();
+                unsafe {
+                    assert_eq!(
+                        c2pa_builder_set_intent(
+                            builder,
+                            C2paBuilderIntent::Edit,
+                            C2paDigitalSourceType::Empty,
+                        ),
+                        0
+                    );
+                    assert_eq!(
+                        c2pa_builder_add_ingredient_from_stream(
+                            builder,
+                            c"{\"title\":\"Signed JPEG ingredient\"}".as_ptr(),
+                            c"image/jpeg".as_ptr(),
+                            ingredient_stream.as_ptr(),
+                        ),
+                        0,
+                        "{name}/{format}: {:?}",
+                        CimplError::last_message()
+                    );
+                    let len = c2pa_builder_sign(
+                        builder,
+                        format_c.as_ptr(),
+                        source.as_ptr(),
+                        output.as_ptr(),
+                        signer,
+                        &mut manifest,
+                    );
+                    assert!(len > 0, "{name}/{format}: {:?}", CimplError::last_message());
+                    assert_eq!(c2pa_free(manifest.cast()), 0);
+                    assert_eq!(c2pa_free(builder.cast()), 0);
+                    assert_eq!(c2pa_free(signer.cast()), 0);
+                }
+                let mut stream = output.stream_mut();
+                stream.rewind().unwrap();
+                let reader = c2pa::Reader::default()
+                    .with_stream(format, &mut *stream)
+                    .expect("read embedded TIFF manifest");
+                let active = reader.active_manifest().expect("embedded active manifest");
+                assert!(
+                    active.ingredients().iter().any(|ingredient| {
+                        ingredient.active_manifest() == Some(ingredient_label.as_str())
+                    }),
+                    "{name}/{format}: missing signed ingredient reference"
+                );
+                assert!(
+                    reader.manifests().contains_key(&ingredient_label),
+                    "{name}/{format}: missing ingredient manifest"
+                );
+                assert_ne!(
+                    reader.validation_state(),
+                    c2pa::ValidationState::Invalid,
+                    "{name}/{format}: {:?}",
+                    reader.validation_results()
+                );
+                println!("{name}/{format}: embedded manifest and signed ingredient validated");
+            }
+        }
+    }
+
+    #[test]
     fn builder_create_intent_digital_creation_and_sign() {
         let source_image = include_bytes!(fixture_path!("IMG_0003.jpg"));
         let mut source_stream = TestStream::new(source_image.to_vec());
