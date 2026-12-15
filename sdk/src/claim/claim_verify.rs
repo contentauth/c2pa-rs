@@ -1653,24 +1653,15 @@ impl Claim {
                             #[cfg(feature = "file_io")]
                             ClaimAssetData::Path(asset_path) => {
                                 let mut file = std::fs::File::open(asset_path)?;
-                                collection_hash.verify_zip_stream_hash(&mut file, None)
+                                collection_hash.verify_zip_stream_hash(&mut file, Some(claim.alg()))
                             }
                             ClaimAssetData::Bytes(asset_bytes, _) => {
                                 let mut cursor = std::io::Cursor::new(*asset_bytes);
-                                collection_hash.verify_zip_stream_hash(&mut cursor, None)
+                                collection_hash
+                                    .verify_zip_stream_hash(&mut cursor, Some(claim.alg()))
                             }
-                            ClaimAssetData::Stream(stream_data, _) => {
-                                collection_hash.verify_zip_stream_hash(*stream_data, None)
-                            }
-                            #[cfg(feature = "unstable_asset_io")]
-                            ClaimAssetData::ParsedStream(stream_data, _, structure) => {
-                                collection_hash.verify_zip_structure_hash(
-                                    *stream_data,
-                                    structure,
-                                    None,
-                                    context,
-                                )
-                            }
+                            ClaimAssetData::Stream(stream_data, _) => collection_hash
+                                .verify_zip_stream_hash(*stream_data, Some(claim.alg())),
                             _ => return Err(Error::UnsupportedType),
                         }
                     } else {

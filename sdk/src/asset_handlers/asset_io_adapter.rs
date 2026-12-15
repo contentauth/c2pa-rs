@@ -819,7 +819,6 @@ impl AssetIO for AssetIoAdapter {
                     aio::containers::tiff::ID
                         | aio::containers::id3::ID
                         | aio::containers::bmff::ID
-                        | aio::containers::zip::ID
                 )
             })
             .map(|_| self as &dyn AssetBoxHash)
@@ -974,15 +973,17 @@ mod tests {
         let context = crate::Context::new();
         for format in [
             "jpg", "png", "gif", "svg", "webp", "wav", "avi", "tif", "dng", "mp3", "flac", "mp4",
-            "mov", "heic", "avif", "m4a", "c2pa", "zip", "docx", "epub", "odt", "oxps",
+            "mov", "heic", "avif", "m4a", "c2pa",
         ] {
             assert!(
                 context.io().container_handler(format).is_some(),
                 "{format} is served by asset-io"
             );
         }
-        assert!(context.io().handler("jxl").is_some(), "jxl is served");
-        assert!(context.io().container_handler("jxl").is_none(), "jxl");
+        for format in ["jxl", "zip", "docx"] {
+            assert!(context.io().handler(format).is_some(), "{format} is served");
+            assert!(context.io().container_handler(format).is_none(), "{format}");
+        }
         // Read-only camera raw formats are read through the TIFF container.
         assert!(context.io().handler("arw").is_some());
         assert!(context.io().writer("arw").is_none());

@@ -31,7 +31,7 @@ use ::asset_io::{
 
 use crate::{
     assertion::{Assertion, AssertionBase},
-    asset_io::{ReadSeek, ReadWriteSeek},
+    asset_io::ReadSeek,
     claim::Claim,
     context::{Context, ProgressPhase},
     error::{Error, Result},
@@ -240,38 +240,15 @@ pub(crate) struct BindingKind {
     /// A new binding of this kind for a structure, using the context's settings,
     /// the claim and the default algorithm, if it is the right default.
     pub default_for: fn(&Structure, &Context, &Claim, &str) -> MaybeBinding,
-    /// Validate format-specific save restrictions and optionally replace the
-    /// source before planning, including saves without a hard binding.
-    pub prepare_asset: Option<PrepareAsset>,
 }
-
-type PrepareAsset =
-    fn(&Structure, &mut dyn ReadSeek, &Claim, &Context) -> Result<Option<Box<dyn ReadWriteSeek>>>;
 
 /// Every binding direct saving supports, in the order a default is chosen: the
 /// most specific first.
 pub(crate) const BINDINGS: &[&BindingKind] = &[
-    &crate::assertions::CollectionHash::BINDING,
     &crate::assertions::BmffHash::BINDING,
     &crate::assertions::BoxHash::BINDING,
     &crate::assertions::DataHash::BINDING,
 ];
-
-pub(crate) fn prepare_asset(
-    structure: &Structure,
-    input: &mut dyn ReadSeek,
-    claim: &Claim,
-    context: &Context,
-) -> Result<Option<Box<dyn ReadWriteSeek>>> {
-    for kind in BINDINGS {
-        if let Some(prepare) = kind.prepare_asset {
-            if let Some(source) = prepare(structure, input, claim, context)? {
-                return Ok(Some(source));
-            }
-        }
-    }
-    Ok(None)
-}
 
 /// The claim's hard binding, if any. More than one, or one direct saving does not
 /// support, is an error.

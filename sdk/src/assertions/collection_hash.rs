@@ -412,10 +412,6 @@ impl AssertionBase for CollectionHash {
 
 impl AssertionCbor for CollectionHash {}
 
-#[cfg(feature = "unstable_asset_io")]
-#[path = "collection_hash_asset_io.rs"]
-mod asset_io_binding;
-
 /// Deserialization support for [`CollectionHash::uris`].
 ///
 /// C2PA requires `uris` to be encoded as an array of objects, but older versions of the

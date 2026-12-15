@@ -28,10 +28,10 @@ use crate::asset_handlers::tiff_io::TiffIO;
 #[cfg(not(feature = "unstable_asset_io"))]
 use crate::asset_handlers::{
     bmff_io::BmffIO, c2pa_io::C2paIO, flac_io::FlacIO, gif_io::GifIO, jpeg_io::JpegIO,
-    mp3_io::Mp3IO, png_io::PngIO, riff_io::RiffIO, svg_io::SvgIO, zip_io::ZipIO,
+    mp3_io::Mp3IO, png_io::PngIO, riff_io::RiffIO, svg_io::SvgIO,
 };
 use crate::{
-    asset_handlers::jpegxl_io::JpegXlIO,
+    asset_handlers::{jpegxl_io::JpegXlIO, zip_io::ZipIO},
     asset_io::{AssetIO, C2paReader, C2paWriter, HandlerRegistry, ReadSeek, ReadWriteSeek},
     error::{Error, Result},
     utils::mime::normalize_format,
@@ -59,7 +59,6 @@ fn handler_prototypes() -> Vec<Box<dyn AssetIO>> {
         Box::new(Mp3IO::new("")),
         Box::new(GifIO::new("")),
         Box::new(FlacIO::new("")),
-        Box::new(ZipIO::new("")),
     ];
     handlers.extend([
         Box::new(JpegXlIO::new("")) as Box<dyn AssetIO>,
@@ -67,6 +66,7 @@ fn handler_prototypes() -> Vec<Box<dyn AssetIO>> {
         Box::new(StructuredTextIO::new("")),
         #[cfg(feature = "unstable_plain_text")]
         Box::new(PlainTextIO::new("")),
+        Box::new(ZipIO::new("")),
     ]);
     handlers
 }
@@ -265,7 +265,7 @@ pub mod tests {
     #[cfg(feature = "unstable_asset_io")]
     use crate::asset_handlers::{
         bmff_io::BmffIO, c2pa_io::C2paIO, flac_io::FlacIO, gif_io::GifIO, jpeg_io::JpegIO,
-        mp3_io::Mp3IO, png_io::PngIO, riff_io::RiffIO, svg_io::SvgIO, zip_io::ZipIO,
+        mp3_io::Mp3IO, png_io::PngIO, riff_io::RiffIO, svg_io::SvgIO,
     };
     use crate::{
         utils::{test::create_test_store, test_signer::test_signer},
