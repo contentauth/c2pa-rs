@@ -13,7 +13,8 @@
 
 use asn1_rs::FromDer;
 use async_generic::async_generic;
-use coset::{cbor::value::Value, CoseSign1, Label};
+use contentauth_pki::sdk_compat::cose::ocsp_response;
+use coset::CoseSign1;
 use x509_parser::prelude::X509Certificate;
 
 use crate::{
@@ -142,12 +143,12 @@ pub(crate) fn check_ocsp_status(
         }
     }
 
-    if let Some(ocsp_response_der) = get_ocsp_der(sign1) {
+    if let Some(ocsp_response_der) = ocsp_response(sign1) {
         let mut ocsp_log = StatusTracker::default();
         let result = if _sync {
             check_stapled_ocsp_response(
                 sign1,
-                &ocsp_response_der,
+                ocsp_response_der,
                 data,
                 ctp,
                 tst_info,
@@ -157,7 +158,7 @@ pub(crate) fn check_ocsp_status(
         } else {
             check_stapled_ocsp_response_async(
                 sign1,
-                &ocsp_response_der,
+                ocsp_response_der,
                 data,
                 ctp,
                 tst_info,
@@ -862,37 +863,6 @@ fn validate_fetched_ocsp(
     // Only append usable OCSP responses to validation_log.
     validation_log.append(&current_validation_log);
     ocsp_data
-}
-
-/// Returns the DER-encoded OCSP response from the "rVals" unprotected header in a COSE_Sign1 message.
-pub(crate) fn get_ocsp_der(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
-    let der = sign1
-        .unprotected
-        .rest
-        .iter()
-        .find_map(|x: &(Label, Value)| {
-            if x.0 == Label::Text("rVals".to_string()) {
-                Some(x.1.clone())
-            } else {
-                None
-            }
-        })?;
-
-    let Value::Map(rvals_map) = der else {
-        return None;
-    };
-
-    // Find OCSP value if available.
-    rvals_map.iter().find_map(|x: &(Value, Value)| {
-        if x.0 == Value::Text("ocspVals".to_string()) {
-            x.1.as_array()
-                .and_then(|ocsp_rsp_val| ocsp_rsp_val.first())
-                .and_then(Value::as_bytes)
-                .cloned()
-        } else {
-            None
-        }
-    })
 }
 
 #[cfg(test)]
@@ -2172,8 +2142,8 @@ mod tests {
     }
 
     #[test]
-    fn get_ocsp_der_requires_rvals_map_array_and_first_byte_string() {
-        assert!(get_ocsp_der(&CoseSign1::default()).is_none());
+    fn ocsp_response_requires_rvals_map_array_and_first_byte_string() {
+        assert!(ocsp_response(&CoseSign1::default()).is_none());
         for value in [
             Value::Null,
             Value::Map(vec![(Value::Text("other".into()), Value::Array(vec![]))]),
@@ -2186,7 +2156,7 @@ mod tests {
         ] {
             let mut sign1 = CoseSign1::default();
             staple(&mut sign1, value);
-            assert!(get_ocsp_der(&sign1).is_none());
+            assert!(ocsp_response(&sign1).is_none());
         }
 
         let mut sign1 = CoseSign1::default();
@@ -2201,7 +2171,7 @@ mod tests {
                 ),
             ]),
         );
-        assert_eq!(get_ocsp_der(&sign1), Some(vec![1, 2]));
+        assert_eq!(ocsp_response(&sign1), Some([1, 2].as_slice()));
     }
 
     #[test]
@@ -2679,8 +2649,8 @@ mod tests {
                 parse_cose_sign1(claim.signature_val(), &data, &mut StatusTracker::default())
                     .unwrap();
 
-            let der = get_ocsp_der(&sign1).unwrap();
-            let outer = crate::crypto::ocsp::asn1::Response::from_der(&der).unwrap();
+            let der = ocsp_response(&sign1).unwrap();
+            let outer = crate::crypto::ocsp::asn1::Response::from_der(der).unwrap();
             let basic = crate::crypto::ocsp::asn1::BasicOcspResponse::from_der(
                 outer.response_bytes.unwrap().response.as_bytes(),
             )
@@ -2718,7 +2688,7 @@ mod tests {
             let mut log = StatusTracker::default();
             let parsed = check_stapled_ocsp_response(
                 &sign1,
-                &der,
+                der,
                 &data,
                 &ctp,
                 Some(&timestamp),

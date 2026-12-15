@@ -745,7 +745,8 @@ mod tests {
         let signature_cbor = coset::cbor::Value::Bytes(sign1.signature.clone());
         let mut bytes = Vec::new();
         coset::cbor::into_writer(&signature_cbor, &mut bytes).unwrap();
-        let data = super::super::sigtst::cose_countersign_data(&bytes, &sign1.protected);
+        let data =
+            contentauth_pki::sdk_compat::cose::countersignature_input(&sign1.protected, &bytes);
         let token = build_token_at(&data, time);
         let cert = crate::crypto::time_stamp::tsa_signer_certificate_from_token(&token)
             .unwrap()

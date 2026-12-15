@@ -111,6 +111,34 @@ pub mod cose {
         CertificateHeaderPolicy, ParsedSign1, SignatureVerifiedPayload, VerificationError,
     };
 
+    /// Encode CounterSignature input without reparsing a mutable legacy header.
+    ///
+    /// Original protected bytes win over decoded fields, exactly as in coset.
+    pub fn countersignature_input(header: &coset::ProtectedHeader, data: &[u8]) -> Vec<u8> {
+        crate::cose::headers::countersignature_input_for_header(header, data)
+    }
+
+    /// Borrow the legacy first stapled response without reserializing the envelope.
+    pub fn ocsp_response(sign1: &CoseSign1) -> Option<&[u8]> {
+        crate::cose::headers::ocsp_response(sign1)
+    }
+
+    /// Construct the `rVals` value, preserving response order and duplicates.
+    pub fn ocsp_header(responses: Vec<Vec<u8>>) -> coset::cbor::value::Value {
+        crate::cose::headers::ocsp_header(responses)
+    }
+
+    /// Extract the first raw token using the legacy container decoder.
+    ///
+    /// This does not impose the SDK validation path's single-token restriction.
+    pub fn timestamp_token(value: &coset::cbor::value::Value) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        c2pa_cbor::to_writer(&mut bytes, value).ok()?;
+        let container = crate::cose::headers::TimestampContainer::from_cbor(&bytes).ok()?;
+        let token = container.tokens().next()?.to_vec();
+        Some(token)
+    }
+
     /// Parse tagged Sign1 into the legacy SDK structural representation.
     #[deprecated(
         since = "0.93.0",

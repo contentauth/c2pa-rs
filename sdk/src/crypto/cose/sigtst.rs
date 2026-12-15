@@ -12,10 +12,10 @@
 // each license.
 
 use async_generic::async_generic;
-use coset::{
-    cbor::value::Value, sig_structure_data, HeaderBuilder, Label, ProtectedHeader, SignatureContext,
+use contentauth_pki::{
+    cose::headers::TimestampContainer, sdk_compat::cose::countersignature_input,
 };
-use serde::{Deserialize, Serialize};
+use coset::{cbor::value::Value, HeaderBuilder, Label, ProtectedHeader};
 use serde_bytes::ByteBuf;
 
 use crate::{
@@ -52,11 +52,7 @@ pub(crate) fn get_cose_tst_info(sign1: &coset::CoseSign1) -> Option<(&Value, Tim
 /// sigTst/sigTst2 if present.
 pub(crate) fn timestamp_token_bytes_from_sign1(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
     let (sigtst, _tss) = get_cose_tst_info(sign1)?;
-    let mut time_cbor: Vec<u8> = vec![];
-    coset::cbor::into_writer(sigtst, &mut time_cbor).ok()?;
-    let tst_container: TstContainer = coset::cbor::from_reader(time_cbor.as_slice()).ok()?;
-    let token = tst_container.tst_tokens.first()?;
-    Some(token.val.clone())
+    contentauth_pki::sdk_compat::cose::timestamp_token(sigtst)
 }
 
 /// Given a COSE signature, retrieve the `sigTst` header from it and validate
@@ -137,13 +133,13 @@ pub(crate) fn parse_and_validate_sigtst(
     validation_log: &mut StatusTracker,
     verify_trust: bool,
 ) -> Result<Vec<TstInfo>, CoseError> {
-    let tst_container: TstContainer = coset::cbor::from_reader(sigtst_cbor)
+    let tst_container = TimestampContainer::from_cbor(sigtst_cbor)
         .map_err(|err| CoseError::CborParsingError(err.to_string()))?;
 
     let mut tstinfos: Vec<TstInfo> = vec![];
 
     // Only a single value is allowed in tstTokens.
-    if tst_container.tst_tokens.len() > 1 {
+    if tst_container.tokens().len() > 1 {
         log_item!(
             "",
             "only a single timestamp response is allowed in a manifest",
@@ -154,13 +150,13 @@ pub(crate) fn parse_and_validate_sigtst(
         return Err(CoseError::NoTimeStampToken);
     }
 
-    for token in &tst_container.tst_tokens {
-        let tbs = cose_countersign_data(data, p_header);
+    for token in tst_container.tokens() {
+        let tbs = countersignature_input(p_header, data);
 
         let tst_info_res = if _sync {
-            verify_time_stamp(&token.val, &tbs, ctp, validation_log, verify_trust)
+            verify_time_stamp(token, &tbs, ctp, validation_log, verify_trust)
         } else {
-            verify_time_stamp_async(&token.val, &tbs, ctp, validation_log, verify_trust).await
+            verify_time_stamp_async(token, &tbs, ctp, validation_log, verify_trust).await
         };
 
         if let Ok(tst_info) = tst_info_res {
@@ -172,42 +168,6 @@ pub(crate) fn parse_and_validate_sigtst(
         Err(CoseError::NoTimeStampToken)
     } else {
         Ok(tstinfos)
-    }
-}
-
-/// Given an arbitrary message and a COSE protected header, generate the binary
-/// blob to be signed as part of the COSE signature.
-pub fn cose_countersign_data(data: &[u8], p_header: &ProtectedHeader) -> Vec<u8> {
-    let aad: Vec<u8> = vec![];
-
-    sig_structure_data(
-        SignatureContext::CounterSignature,
-        p_header.clone(),
-        None,
-        &aad,
-        data,
-    )
-}
-
-/// Raw contents of an [RFC 3161] time stamp.
-///
-/// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct TstToken {
-    #[allow(missing_docs)]
-    #[serde(with = "serde_bytes")]
-    pub val: Vec<u8>,
-}
-
-#[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-struct TstContainer {
-    #[serde(rename = "tstTokens")]
-    tst_tokens: Vec<TstToken>,
-}
-
-impl TstContainer {
-    pub(crate) fn add_token(&mut self, token: TstToken) {
-        self.tst_tokens.push(token);
     }
 }
 
@@ -234,7 +194,7 @@ pub(crate) fn add_sigtst_header(
     tss: TimeStampStorage,
     context: &crate::Context,
 ) -> Result<HeaderBuilder, CoseError> {
-    let sd = cose_countersign_data(data, p_header);
+    let sd = countersignature_input(p_header, data);
 
     let maybe_cts = if _sync {
         ts_provider.send_time_stamp_request(&sd, context)
@@ -254,10 +214,8 @@ pub(crate) fn add_sigtst_header(
             })?;
         }
 
-        let cts = make_cose_timestamp(&cts);
-
-        let mut sigtst_vec: Vec<u8> = vec![];
-        coset::cbor::into_writer(&cts, &mut sigtst_vec)
+        let sigtst_vec = TimestampContainer::new(&cts)
+            .to_cbor()
             .map_err(|e| CoseError::CborGenerationError(e.to_string()))?;
 
         let sigtst_cbor: Value = coset::cbor::from_reader(sigtst_vec.as_slice())
@@ -274,18 +232,6 @@ pub(crate) fn add_sigtst_header(
     }
 
     Ok(header_builder)
-}
-
-// Wrap RFC 3161 TimeStampRsp in COSE sigTst object.
-fn make_cose_timestamp(ts_data: &[u8]) -> TstContainer {
-    let token = TstToken {
-        val: ts_data.to_vec(),
-    };
-
-    let mut container = TstContainer::default();
-    container.add_token(token);
-
-    container
 }
 
 pub(crate) fn timestamp_token_from_response(ts: &[u8]) -> Result<Vec<u8>> {
@@ -348,6 +294,34 @@ mod tests {
             assert_eq!(timestamp_token_bytes_from_sign1(&sign1).unwrap(), b"first");
             for malformed in [Value::Null, timestamp_value(&[])] {
                 sign1.unprotected.rest[1].1 = malformed;
+                assert!(timestamp_token_bytes_from_sign1(&sign1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn timestamp_selection_keeps_first_header_even_when_malformed() {
+        for first in ["sigTst", "sigTst2"] {
+            for second in ["sigTst", "sigTst2"] {
+                let mut sign1 = coset::CoseSign1::default();
+                sign1.unprotected.rest = vec![
+                    (Label::Text(first.into()), Value::Null),
+                    (Label::Text(second.into()), timestamp_value(&[b"later"])),
+                ];
+                assert!(timestamp_token_bytes_from_sign1(&sign1).is_none());
+                sign1.unprotected.rest[0].1 = timestamp_value(&[b"first", b"second"]);
+                assert_eq!(
+                    timestamp_token_bytes_from_sign1(&sign1),
+                    Some(b"first".to_vec())
+                );
+
+                // Decoding checks the entire container, even for first-token extraction.
+                if let Value::Map(fields) = &mut sign1.unprotected.rest[0].1 {
+                    if let Value::Array(tokens) = &mut fields[0].1 {
+                        tokens[1] = Value::Null;
+                    }
+                }
+
                 assert!(timestamp_token_bytes_from_sign1(&sign1).is_none());
             }
         }
@@ -481,7 +455,7 @@ mod tests {
             let token = build_token(
                 OID_SHA256,
                 MessageDigest::sha256(),
-                &cose_countersign_data(data, &protected),
+                &countersignature_input(&protected, data),
             );
             signer.timestamp = Some(crate::crypto::time_stamp::response_der(0, Some(&token)));
             assert_eq!(

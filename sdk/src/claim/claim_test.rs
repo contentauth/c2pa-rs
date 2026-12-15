@@ -38,6 +38,46 @@ use crate::{
 };
 
 #[test]
+fn claim_ocsp_presence_uses_first_staple_unless_assertion_is_present() -> Result<()> {
+    use contentauth_pki::sdk_compat::cose::ocsp_header;
+    use coset::{
+        cbor::value::Value as CborValue, CoseSign1, Header, Label, TaggedCborSerializable,
+    };
+
+    let mut claim = create_test_claim()?;
+    assert!(!claim.has_ocsp_vals());
+    let encode = |values| {
+        CoseSign1 {
+            unprotected: Header {
+                rest: values,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .to_tagged_vec()
+        .unwrap()
+    };
+    claim.set_signature_val(encode(vec![]));
+    assert!(!claim.has_ocsp_vals());
+    for (value, present) in [
+        (CborValue::Null, false),
+        (ocsp_header(vec![]), false),
+        (ocsp_header(vec![vec![]]), true),
+        (ocsp_header(vec![b"opaque OCSP".to_vec(), vec![1]]), true),
+    ] {
+        claim.set_signature_val(encode(vec![(Label::Text("rVals".into()), value)]));
+        assert_eq!(claim.has_ocsp_vals(), present);
+    }
+
+    claim.add_assertion(&assertions::CertificateStatus::new(vec![
+        b"assertion OCSP".to_vec()
+    ]))?;
+    assert!(!claim.has_ocsp_vals());
+
+    Ok(())
+}
+
+#[test]
 fn test_build_claim() {
     // Create a new claim.
     let mut claim = create_test_claim().expect("create test claim");

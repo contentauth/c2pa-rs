@@ -307,7 +307,6 @@ pub(crate) fn get_signing_info(
 #[cfg(test)]
 pub mod tests {
     use c2pa_raw_crypto::{signer_from_private_key, RawSigner};
-    use coset::{cbor::value::Value, Label};
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
     use x509_cert::{
@@ -644,43 +643,8 @@ pub mod tests {
         .unwrap();
 
         let cose_sign1 = parse_cose_sign1(&cose_bytes, &claim_bytes, &mut validation_log).unwrap();
-        let ocsp_stapled = get_ocsp_der(&cose_sign1).unwrap();
+        let ocsp_stapled = contentauth_pki::sdk_compat::cose::ocsp_response(&cose_sign1).unwrap();
 
-        assert_eq!(ocsp_rsp_data, ocsp_stapled.as_slice());
-    }
-
-    // get OCSP der
-    fn get_ocsp_der(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
-        if let Some(der) = sign1
-            .unprotected
-            .rest
-            .iter()
-            .find_map(|x: &(Label, Value)| {
-                if x.0 == Label::Text("rVals".to_string()) {
-                    Some(x.1.clone())
-                } else {
-                    None
-                }
-            })
-        {
-            match der {
-                Value::Map(rvals_map) => {
-                    // find OCSP value if available
-                    rvals_map.iter().find_map(|x: &(Value, Value)| {
-                        if x.0 == Value::Text("ocspVals".to_string()) {
-                            x.1.as_array()
-                                .and_then(|ocsp_rsp_val| ocsp_rsp_val.first())
-                                .and_then(Value::as_bytes)
-                                .map(|b| b.to_vec())
-                        } else {
-                            None
-                        }
-                    })
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
+        assert_eq!(ocsp_rsp_data, ocsp_stapled);
     }
 }

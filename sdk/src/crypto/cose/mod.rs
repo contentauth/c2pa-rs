@@ -53,7 +53,7 @@ pub use ocsp::OcspFetchPolicy;
 pub(crate) use ocsp::{
     check_ocsp_status as check_ocsp_status_for_sdk,
     check_ocsp_status_async as check_ocsp_status_for_sdk_async, fetch_and_check_ocsp_response,
-    fetch_and_check_ocsp_response_async, get_ocsp_der as get_ocsp_der_for_sdk,
+    fetch_and_check_ocsp_response_async,
 };
 
 mod sign;
