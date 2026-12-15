@@ -1186,9 +1186,10 @@ impl Settings {
     ///
     /// The legacy paths `trust.trust_anchors` and `trust.user_anchors` take a PEM string
     /// and are converted into a manifest entry in `trust.anchors` whose `trust_uri` is
-    /// `system_anchors` or `user_anchors`. Setting a legacy path a second time replaces
-    /// that entry instead of adding to it, and setting it to `null` removes it; other
-    /// entries are kept. Prefer setting `trust.anchors` directly.
+    /// `system_anchors` or `user_anchors`.
+    /// Setting a legacy path a second time replaces that entry instead of adding to it,
+    /// and setting it to `null` removes i, while; other entries are kept.
+    /// Prefer setting `trust.anchors` directly.
     ///
     /// # Arguments
     ///
@@ -1253,10 +1254,7 @@ impl Settings {
 
     /// Sets a value at the specified path, modifying this Settings instance in place.
     ///
-    /// This is a mutable alternative to [`with_value`](Settings::with_value), including
-    /// its handling of the legacy `trust.trust_anchors` and `trust.user_anchors` paths:
-    /// setting one a second time replaces the certificates it set earlier instead of
-    /// adding to them.
+    /// This is a mutable alternative to [`with_value`](Settings::with_value).
     ///
     /// # Arguments
     ///
