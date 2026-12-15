@@ -14,11 +14,12 @@ permissions:
 
 jobs:
   notify:
-    uses: contentauth/ci-workflows/.github/workflows/ci-slack.yml@7b8900a81224878b0671d1a60018939048572716
+    uses: contentauth/ci-workflows/.github/workflows/ci-slack.yml@34de9b38c56a74b0508373d4e785fdc0c294b1a3
     with:
       branch: main
       workflow-names: '["*"]'
       caller-workflow-path: .github/workflows/main-ci-slack.yml
+      reminder-snoozes: ${{ vars.CI_SLACK_REMINDER_SNOOZES }}
       test-delivery: ${{ github.event_name == 'workflow_dispatch' }}
     secrets:
       slack-webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}

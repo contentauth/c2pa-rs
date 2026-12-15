@@ -107,7 +107,7 @@ pub struct TrustAnchor {
     /// When validating CAWG X.509 identity signatures.
     ///
     /// Under the CAWG interim trust model (CAWG identity assertion spec §8.2.4.1,
-    /// valid for assertions issued on or before 31 March 2027 and carrying a
+    /// valid for assertions issued on or before 31 December 2027 and carrying a
     /// trusted time stamp), these are the CAWG-recognized trust anchors – the
     /// Mozilla Root Store with the Email (S/MIME) trust bit enabled
     /// (<https://ccadb.my.salesforce-sites.com/mozilla/IncludedRootsPEMTxt?TrustBitsInclude=Email>)
@@ -139,7 +139,7 @@ pub struct TrustAnchor {
     ///
     /// These six policy OIDs are enforced by CAWG X.509 validation, not parsed
     /// from this EKU-only setting. An emailProtection certificate is trusted
-    /// under the interim model only through 31 March 2027 (inclusive, UTC), or
+    /// under the interim model only through 31 December 2027 (inclusive, UTC), or
     /// when a trusted, associated timestamp attests to issuance by that date.
     /// Assertion-local timestamps must be v2 (`sigTst2`). Manifest timestamps
     /// and timestamp assertions are accepted only after checking their binding

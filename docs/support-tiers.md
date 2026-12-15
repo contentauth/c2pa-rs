@@ -50,6 +50,10 @@ a reviewed commit.
 * **Retries:** Slack errors fail without advancing state. Fix delivery, then rerun
   the notifier. Delivery and state upload are not atomic; failed uploads after
   accepted delivery can cause duplicates on retry.
+* **Reminder snoozes:** The optional `CI_SLACK_REMINDER_SNOOZES` repository
+  variable is passed as `reminder-snoozes` to the shared notifier. It is a JSON
+  object keyed by workflow ID, with `failing_since`, `until` (UTC), and `reason`
+  for each entry.
 * **Secret:** Set `SLACK_WEBHOOK_URL` to the channel's incoming webhook URL.
   Repository secrets override org secrets. Remove the repository override only
   after granting this repository access to the org secret.
@@ -81,7 +85,7 @@ The [Tier 1A workflow](https://github.com/contentauth/c2pa-rs/blob/main/.github/
 * **Ubuntu:** `x86_64-unknown-linux-gnu`, Rust `stable`, `all` features, `openssl` | `rust_native_crypto`, `glibc`
 * **Windows (ARM):** `aarch64-pc-windows-msvc`, Rust `stable`, `all` features, `openssl` | `rust_native_crypto`
 * **Wasm:** `wasm32-unknown-unknown`, Rust `stable`, `fetch_remote_manifests` feature, `rust_native_crypto`
-* **WASI:** `wasm32-wasip2`, Rust `nightly-2026-01-16`, `all` features
+* **WASI:** `wasm32-wasip3`, Rust `stable` (1.100.0 or later), `all` features
 
 ### Tier 1A for c2pa-c-ffi
 
