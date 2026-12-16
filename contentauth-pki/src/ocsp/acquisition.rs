@@ -1,12 +1,14 @@
 // Copyright 2026 Adobe. All rights reserved.
-// This file is licensed to you under the Apache License, Version 2.0
-// (http://www.apache.org/licenses/LICENSE-2.0) or the MIT license
-// (http://opensource.org/licenses/MIT), at your option.
-//
-// Unless required by applicable law or agreed to in writing, this software is
-// distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY
-// KIND, either express or implied. See the LICENSE-MIT and LICENSE-APACHE files
-// for the specific language governing permissions and limitations under each
+// This file is licensed to you under the Apache License,
+// Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+// or the MIT license (http://opensource.org/licenses/MIT),
+// at your option.
+
+// Unless required by applicable law or agreed to in writing,
+// this software is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR REPRESENTATIONS OF ANY KIND, either express or
+// implied. See the LICENSE-MIT and LICENSE-APACHE files for the
+// specific language governing permissions and limitations under
 // license.
 
 //! Ordered, bounded, host-driven OCSP acquisition.
@@ -24,13 +26,7 @@ use http::{header, Request as HttpRequest, Response as HttpResponse};
 use thiserror::Error;
 use url::Url;
 
-use crate::{ocsp, x509::ParsedCertificate};
-
-/// Maximum accepted body size, independent of `Content-Length`.
-///
-/// Hosts must bound their reads to this limit plus one byte to detect overflow.
-/// Buffering performed by the host's HTTP client is outside this guarantee.
-pub const MAX_RESPONSE_BYTES: usize = 1_000_000;
+use crate::{ocsp, x509::ParsedCertificate, MAX_RESPONSE_BYTES};
 
 /// Failures preparing or driving acquisition, not certificate validity verdicts.
 #[derive(Debug, Error)]
@@ -65,9 +61,11 @@ pub enum AcquisitionRequest {
     Progress {
         /// One-based responder attempt, including duplicate URIs.
         step: u32,
+
         /// Total syntactically valid responder URIs.
         total: u32,
     },
+
     /// Perform this GET using host transport, credentials, and network policy.
     ///
     /// Read only successful (200) bodies, ignoring `Content-Length`.
@@ -92,6 +90,7 @@ impl fmt::Debug for AcquisitionRequest {
 pub enum AcquisitionReply {
     /// Whether host policy permits this responder attempt.
     Continue(bool),
+
     /// A bounded response, including non-200 status, or a host failure.
     Http(Result<HttpResponse<Vec<u8>>, FetchFailure>),
 }
@@ -254,6 +253,126 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn public_acquisition_prepares_subject_request_and_rejects_invalid_issuer() {
+        let chain: Vec<_> = pem::parse_many(include_bytes!(
+            "../../../sdk/tests/fixtures/crypto/ocsp/ocsp_ca_chain.pem"
+        ))
+        .unwrap()
+        .into_iter()
+        .map(pem::Pem::into_contents)
+        .collect();
+
+        let subject = ParsedCertificate::from_der(&chain[0]).unwrap();
+        assert!(matches!(
+            acquire(&subject, b"invalid issuer"),
+            Err(AcquisitionError::Request(
+                ocsp::RequestError::MalformedIssuer
+            ))
+        ));
+
+        let mut workflow = acquire(&subject, &chain[1]).unwrap();
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        let id = workflow.outstanding_requests()[0].id;
+        workflow
+            .fulfill(id, AcquisitionReply::Continue(true))
+            .unwrap();
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+
+        let AcquisitionRequest::HttpGet(request) = &workflow.outstanding_requests()[0].kind else {
+            unreachable!()
+        };
+
+        assert_eq!(request.headers()[header::HOST], "leaf-ocsp.test");
+        let encoded = STANDARD.encode(ocsp::request_der(&chain[0], &chain[1]).unwrap());
+        let responder = Url::parse(&subject.ocsp_responder_uris().unwrap()[0]).unwrap();
+        assert_eq!(
+            request.uri().to_string(),
+            responder.join(&encoded).unwrap().as_str()
+        );
+
+        let id = workflow.outstanding_requests()[0].id;
+        workflow
+            .fulfill(
+                id,
+                AcquisitionReply::Http(Ok(HttpResponse::new(vec![1, 2, 3]))),
+            )
+            .unwrap();
+        assert_eq!(workflow.advance().unwrap(), Step::Complete);
+        assert_eq!(workflow.finish().unwrap().unwrap().into_der(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn wrong_replies_preserve_requests_and_fail_if_host_checks_are_bypassed() {
+        for http_stage in [false, true] {
+            let mut workflow = workflow();
+
+            if http_stage {
+                permit(&mut workflow, 1);
+            }
+
+            assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+            let operation = &workflow.outstanding_requests()[0];
+            let id = operation.id;
+            let expected = operation.kind.expected_reply();
+            let wrong_reply = || {
+                if http_stage {
+                    AcquisitionReply::Continue(true)
+                } else {
+                    AcquisitionReply::Http(Err(FetchFailure::Transport))
+                }
+            };
+
+            assert!(matches!(
+                workflow.fulfill(id, wrong_reply()),
+                Err(AcquisitionError::Protocol(
+                    ProtocolError::ReplyMismatch { .. }
+                ))
+            ));
+            assert_eq!(workflow.outstanding_requests()[0].id, id);
+            workflow.fulfill_unchecked(id, wrong_reply());
+            assert!(matches!(
+                workflow.advance(),
+                Err(AcquisitionError::Protocol(ProtocolError::ReplyMismatch {
+                    expected: actual, ..
+                })) if actual == expected
+            ));
+            assert!(workflow.outstanding_requests().is_empty());
+            assert!(workflow.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn acquisition_diagnostics_never_expose_http_secrets_or_response_bytes() {
+        let secret = "private-response-and-credentials";
+        let mut request = HttpRequest::get(format!("https://user:{secret}@example.test/{secret}"))
+            .header(header::AUTHORIZATION, secret)
+            .body(secret.as_bytes().to_vec())
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::COOKIE, secret.parse().unwrap());
+
+        let response = HttpResponse::builder()
+            .header(header::SET_COOKIE, secret)
+            .body(secret.as_bytes().to_vec())
+            .unwrap();
+
+        let diagnostics = [
+            format!("{:?}", AcquisitionRequest::HttpGet(request)),
+            format!("{:?}", AcquisitionRequest::Progress { step: 1, total: 2 }),
+            format!("{:?}", AcquisitionReply::Continue(false)),
+            format!("{:?}", AcquisitionReply::Http(Ok(response))),
+            format!("{:?}", AcquisitionReply::Http(Err(FetchFailure::Transport))),
+            format!("{:?}", UnverifiedOcspResponse(secret.as_bytes().to_vec())),
+        ];
+
+        for diagnostic in diagnostics {
+            assert!(!diagnostic.contains(secret));
+            assert!(!diagnostic.contains(&format!("{:?}", secret.as_bytes())));
+        }
+    }
+
     fn workflow() -> AcquisitionWorkflow {
         acquire_from_responders(
             vec![
@@ -361,5 +480,40 @@ mod tests {
             .unwrap();
         assert_eq!(workflow.advance().unwrap(), Step::Complete);
         assert!(workflow.finish().unwrap().is_none());
+    }
+
+    #[test]
+    fn empty_exhausted_and_unrepresentable_requests_finish_without_response() {
+        let mut empty = acquire_from_responders(Vec::new(), "request".into());
+        assert_eq!(empty.advance().unwrap(), Step::Complete);
+        assert!(empty.finish().unwrap().is_none());
+
+        let mut exhausted = workflow();
+        for step in 1..=2 {
+            permit(&mut exhausted, step);
+            reply(
+                &mut exhausted,
+                AcquisitionReply::Http(Ok(HttpResponse::builder()
+                    .status(404)
+                    .body(Vec::new())
+                    .unwrap())),
+            );
+        }
+        assert_eq!(exhausted.advance().unwrap(), Step::Complete);
+        assert!(exhausted.finish().unwrap().is_none());
+
+        let mut oversized_uri = acquire_from_responders(
+            vec![Url::parse("https://example.test/").unwrap()],
+            "x".repeat(100_000),
+        );
+        reply(&mut oversized_uri, AcquisitionReply::Continue(true));
+        assert_eq!(oversized_uri.advance().unwrap(), Step::Complete);
+        assert!(oversized_uri.finish().unwrap().is_none());
+
+        let mut hostless =
+            acquire_from_responders(vec![Url::parse("file:///ocsp/").unwrap()], "request".into());
+        reply(&mut hostless, AcquisitionReply::Continue(true));
+        assert_eq!(hostless.advance().unwrap(), Step::Complete);
+        assert!(hostless.finish().unwrap().is_none());
     }
 }

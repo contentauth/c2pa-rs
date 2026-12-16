@@ -30,8 +30,10 @@
 //!     io::{self, Read},
 //! };
 //!
-//! use contentauth_pki::timestamp::acquisition::{
-//!     acquire, AcquisitionReply, AcquisitionRequest, Nonce, UnverifiedTimeStampResponse,
+//! use contentauth_pki::{
+//!     timestamp::acquisition::{
+//!         acquire, AcquisitionReply, AcquisitionRequest, Nonce, UnverifiedTimeStampResponse,
+//!     },
 //!     MAX_RESPONSE_BYTES,
 //! };
 //! use contentauth_sans_io_core::{Step, Workflow};
@@ -95,11 +97,7 @@ use http::{header, HeaderMap, HeaderValue, Request as HttpRequest, Response as H
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{asn1, asn1::rfc3161::TimeStampReq, timestamp::response};
-
-/// Maximum accepted response size. Hosts must read at most this limit plus one
-/// byte to detect overflow, without trusting `Content-Length`.
-pub const MAX_RESPONSE_BYTES: usize = 1_000_000;
+use crate::{asn1, asn1::rfc3161::TimeStampReq, timestamp::response, MAX_RESPONSE_BYTES};
 
 /// A nonce for a standard timestamp request, supplied by the host.
 ///
