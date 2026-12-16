@@ -77,6 +77,11 @@ pub mod ocsp;
 pub mod timestamp;
 pub mod x509;
 
+/// Maximum accepted timestamp or OCSP acquisition body size, independent of
+/// `Content-Length`. Hosts must read at most this limit plus one byte to detect
+/// overflow; buffering performed by the HTTP client is outside this guarantee.
+pub const MAX_RESPONSE_BYTES: usize = 1_000_000;
+
 mod asn1;
 
 #[cfg(feature = "sdk-compat")]

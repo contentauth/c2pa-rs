@@ -17,10 +17,9 @@ use async_generic::async_generic;
 #[cfg(test)]
 use contentauth_pki::ocsp;
 use contentauth_pki::{
-    ocsp::acquisition::{
-        acquire, AcquisitionReply, AcquisitionRequest, FetchFailure, MAX_RESPONSE_BYTES,
-    },
+    ocsp::acquisition::{acquire, AcquisitionReply, AcquisitionRequest, FetchFailure},
     sdk_compat::parse_certificate,
+    MAX_RESPONSE_BYTES,
 };
 use contentauth_sans_io_core::{Step, Workflow};
 #[cfg(test)]

@@ -1,12 +1,14 @@
 // Copyright 2026 Adobe. All rights reserved.
-// This file is licensed to you under the Apache License, Version 2.0
-// (http://www.apache.org/licenses/LICENSE-2.0) or the MIT license
-// (http://opensource.org/licenses/MIT), at your option.
-//
-// Unless required by applicable law or agreed to in writing, this software is
-// distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY
-// KIND, either express or implied. See the LICENSE-MIT and LICENSE-APACHE files
-// for the specific language governing permissions and limitations under each
+// This file is licensed to you under the Apache License,
+// Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+// or the MIT license (http://opensource.org/licenses/MIT),
+// at your option.
+
+// Unless required by applicable law or agreed to in writing,
+// this software is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR REPRESENTATIONS OF ANY KIND, either express or
+// implied. See the LICENSE-MIT and LICENSE-APACHE files for the
+// specific language governing permissions and limitations under
 // license.
 
 //! Resumable issuer-before-leaf acquisition and checking.
@@ -30,10 +32,12 @@ pub enum CheckingRequest {
         /// Subject position in the host's original chain.
         subject_index: usize,
     },
+
     /// Check acquired bytes against the corresponding subject chain.
     Check {
         /// Subject position; zero identifies the leaf.
         subject_index: usize,
+
         /// Original, unverified bytes. Do not commit diagnostics before acceptance.
         response: Vec<u8>,
     },
@@ -64,6 +68,7 @@ impl fmt::Debug for CheckingRequest {
 pub enum CheckingReply {
     /// Original bytes, or no response (including cancelled acquisition).
     Fetched(Option<Vec<u8>>),
+
     /// Whether the host's accepted evidence identifies this subject as revoked.
     Checked {
         /// An accepted revocation verdict, not merely a parsed status.
@@ -110,8 +115,10 @@ impl Request for CheckingRequest {
 pub enum CheckingOutcome {
     /// Leaf acquisition produced no response.
     LeafUnavailable,
+
     /// The host checked the leaf; its result and diagnostics remain host-owned.
     LeafChecked,
+
     /// The host accepted an issuer revocation; no later fetch was requested.
     IssuerRevoked {
         /// Revoked issuer's position in the original chain.
@@ -191,6 +198,71 @@ mod tests {
     use contentauth_sans_io_core::{Step, Workflow};
 
     use super::*;
+
+    #[test]
+    fn wrong_replies_preserve_requests_and_fail_if_host_checks_are_bypassed() {
+        for check_stage in [false, true] {
+            let mut workflow = check_chain(3);
+
+            if check_stage {
+                fetch(&mut workflow, 1, Some(vec![1, 2, 3]));
+            }
+
+            assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+            let operation = &workflow.outstanding_requests()[0];
+            let id = operation.id;
+            let expected = operation.kind.expected_reply();
+            let wrong_reply = || {
+                if check_stage {
+                    CheckingReply::Fetched(None)
+                } else {
+                    CheckingReply::Checked { revoked: false }
+                }
+            };
+
+            assert!(matches!(
+                workflow.fulfill(id, wrong_reply()),
+                Err(ProtocolError::ReplyMismatch { .. })
+            ));
+            assert_eq!(workflow.outstanding_requests()[0].id, id);
+            workflow.fulfill_unchecked(id, wrong_reply());
+            assert!(matches!(
+                workflow.advance(),
+                Err(ProtocolError::ReplyMismatch { expected: actual, .. }) if actual == expected
+            ));
+            assert!(workflow.outstanding_requests().is_empty());
+            assert!(workflow.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn checking_diagnostics_retain_subject_but_never_expose_response_contents() {
+        let secret = b"private-ocsp-response";
+        let requests = [
+            CheckingRequest::Fetch { subject_index: 1 },
+            CheckingRequest::Check {
+                subject_index: 1,
+                response: secret.to_vec(),
+            },
+        ];
+
+        for request in requests {
+            let diagnostic = format!("{request:?}");
+            assert!(diagnostic.contains("subject_index: 1"));
+            assert!(!diagnostic.contains("private"));
+            assert!(!diagnostic.contains(&format!("{secret:?}")));
+        }
+
+        for reply in [
+            CheckingReply::Fetched(Some(secret.to_vec())),
+            CheckingReply::Fetched(None),
+            CheckingReply::Checked { revoked: true },
+        ] {
+            let diagnostic = format!("{reply:?}");
+            assert!(!diagnostic.contains("private"));
+            assert!(!diagnostic.contains(&format!("{secret:?}")));
+        }
+    }
 
     fn fetch(workflow: &mut CheckingWorkflow, index: usize, response: Option<Vec<u8>>) {
         assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
