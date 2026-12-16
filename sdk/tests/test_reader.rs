@@ -149,7 +149,7 @@ fn test_reader_validation_state_uses_context_settings() -> Result<()> {
 
 /// Regression test for #2742: `with_value("trust.trust_anchors", pem)` trusts `pem`.
 #[test]
-fn test_reader_trusts_legacy_trust_anchors_from_with_value() -> Result<()> {
+fn test_reader_trusts_with_value_legacy_trust_anchors() -> Result<()> {
     use std::io::Cursor;
 
     const PEM: &str = include_str!("fixtures/certs/trust/test_cert_root_bundle.pem");
