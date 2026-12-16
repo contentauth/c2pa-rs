@@ -32,7 +32,7 @@ pub use certificate_trust_policy::{
 };
 
 mod certificate_profile;
-pub(crate) use certificate_profile::CertificateRole;
+pub(crate) use certificate_profile::{CertificateInput, CertificateRole};
 pub use contentauth_pki::x509::profile::CertificateProfileError;
 
 mod deprecated;

@@ -170,10 +170,9 @@ fn signing_cert_valid(signing_cert: &[u8], settings: &Settings) -> Result<()> {
     }
 
     Ok(CertificateRole::ClaimSigner.check_profile(
-        signing_cert,
+        crate::crypto::cose::CertificateInput::Der(signing_cert),
         &passthrough_cap,
         &mut cose_log,
-        None,
         None,
     )?)
 }

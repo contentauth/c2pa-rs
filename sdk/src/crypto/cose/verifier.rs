@@ -28,8 +28,9 @@ use crate::{
         asn1::rfc3161::TstInfo,
         cose::{
             certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
-            signing_algorithm_from_sign1_for_sdk, CertificateInfo, CertificateRole,
-            CertificateTrustError, CertificateTrustPolicy, CoseError, TrustAnchorType,
+            signing_algorithm_from_sign1_for_sdk, CertificateInfo, CertificateInput,
+            CertificateRole, CertificateTrustError, CertificateTrustPolicy, CoseError,
+            TrustAnchorType,
         },
     },
     log_item,
@@ -351,7 +352,12 @@ impl Verifier<'_> {
             effective_policy.to_mut().add_valid_ekus(ekus.as_bytes());
         }
 
-        Ok(effective_policy.check_profile(&certs[0], validation_log, tst_info, true, None)?)
+        Ok(effective_policy.check_profile(
+            CertificateInput::Der(&certs[0]),
+            validation_log,
+            tst_info,
+            true,
+        )?)
     }
 
     /// Verify certificate trust if so configured.

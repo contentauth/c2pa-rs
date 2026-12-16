@@ -23,7 +23,7 @@ use contentauth_pki::{
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
-        cose::{CertificateRole, CertificateTrustPolicy, TrustAnchorType},
+        cose::{CertificateInput, CertificateRole, CertificateTrustPolicy, TrustAnchorType},
         time_stamp::TimeStampError,
     },
     log_item,
@@ -171,11 +171,10 @@ pub fn verify_time_stamp(
             let mut profile_log = StatusTracker::default();
 
             let profile_result = CertificateRole::TimestampSigner.check_profile(
-                &ordered_cert_ders[0],
+                CertificateInput::Parsed(&leaf),
                 &CertificateTrustPolicy::new(),
                 &mut profile_log,
                 Some(&tst),
-                Some(&leaf),
             );
 
             let profile_failed = profile_result.is_err()

@@ -547,11 +547,10 @@ fn ocsp_responder_authorized(
     // Only delegated responders require the OCSP signing EKU.
     if crate::crypto::cose::CertificateRole::DelegatedOcspResponder
         .check_profile(
-            first_cert,
+            crate::crypto::cose::CertificateInput::Der(first_cert),
             &CertificateTrustPolicy::new(),
             profile_log,
             responder_tst_info,
-            None,
         )
         .is_err()
     {

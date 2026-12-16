@@ -226,6 +226,9 @@ ordering, including unrelated entries. Envelope parsing still eagerly rejects ma
 embedded certificates before message-imprint or trust decisions. Normal parsed contexts
 remain strict; the SDK explicitly opts reused contexts into its legacy profile rules
 through `sdk_compat::legacy_certificate`, without decoding their DER again.
+SDK profile adapters accept either DER or a parsed certificate as one exclusive
+input, never independent encodings that could identify different certificates.
+DER decoding stays at its existing validation stage, preserving error precedence.
 
 Trust evaluation still owns its parsed-chain context and backend preflights. The SDK
 does not reuse timestamp candidate ordering as trust evidence, eagerly parse unused
