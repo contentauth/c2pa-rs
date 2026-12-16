@@ -14,20 +14,21 @@
 //! [`DataHash`] as a binding of an asset-io planned output: every byte except
 //! the ranges the container excludes for the embedded manifest store.
 
-use ::asset_io::Structure;
+use ::asset_io::{ByteRange, Structure};
 
 use super::DataHash;
 use crate::{
     assertion::{Assertion, AssertionBase},
     assertions::asset_binding::{
-        asset_io_error, is_computed, normalize_ranges, AssetBinding, BindingKind, HashSpan,
-        MaybeBinding, PlannedAsset, SuppliedBinding,
+        asset_io_error, hash_structure, is_computed, normalize_ranges, AssetBinding, BindingKind,
+        HashSpan, MaybeBinding, PlannedAsset, SuppliedBinding,
     },
+    asset_io::ReadSeek,
     claim::Claim,
     context::Context,
     error::{Error, Result},
     hash_utils::HashRange,
-    utils::hash_utils::hash_size_by_alg,
+    utils::hash_utils::{hash_size_by_alg, vec_compare},
 };
 
 /// The name a new data hash gives the manifest exclusion.
@@ -58,6 +59,50 @@ impl DataHash {
 
     fn resolved_alg(&self, default_alg: &str) -> String {
         self.alg.clone().unwrap_or_else(|| default_alg.to_owned())
+    }
+
+    pub(crate) fn verify_structure_hash(
+        &self,
+        reader: &mut dyn ReadSeek,
+        structure: &Structure,
+        alg: Option<&str>,
+        context: &Context,
+    ) -> Result<()> {
+        if self.is_remote_hash() {
+            return Err(Error::BadParam("asset hash is remote".to_owned()));
+        }
+        let alg = self
+            .alg
+            .as_deref()
+            .or(alg)
+            .ok_or_else(|| Error::HashMismatch("no alg specified".to_owned()))?;
+        let exclusions = self
+            .exclusions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|range| {
+                let range =
+                    ByteRange::new(range.start(), range.length()).map_err(asset_io_error)?;
+                if range.end() > structure.total_size() {
+                    return Err(Error::BadParam(
+                        "hash range exceeds the asset length".into(),
+                    ));
+                }
+                Ok(range)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let span = HashSpan::new(
+            ByteRange::new(0, structure.total_size()).map_err(asset_io_error)?,
+            alg,
+        )
+        .excluding(exclusions)?;
+        let digests = hash_structure(structure, reader, vec![span], context)?;
+        if vec_compare(&self.hash, &digests[0]) {
+            Ok(())
+        } else {
+            Err(Error::HashMismatch("Hashes do not match".to_owned()))
+        }
     }
 }
 

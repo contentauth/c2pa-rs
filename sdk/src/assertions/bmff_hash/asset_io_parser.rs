@@ -31,7 +31,15 @@ use crate::{
 pub(crate) fn layout<R: Read + Seek + ?Sized>(reader: &mut R) -> Result<BmffLayout> {
     let mut src = reader;
     let structure = parse(&mut src)?;
-    let tree = BoxTree::walk(&structure, &mut src)?;
+    layout_from_structure(&structure, &mut src)
+}
+
+pub(crate) fn layout_from_structure<R: Read + Seek + ?Sized>(
+    structure: &Structure,
+    reader: &mut R,
+) -> Result<BmffLayout> {
+    let mut src = reader;
+    let tree = BoxTree::walk(structure, &mut src)?;
     let mut box_infos: Vec<BoxInfoLite> =
         tree.roots.iter().map(|&i| tree.nodes[i].info()).collect();
     box_infos.sort_by_key(|b| b.offset);
@@ -76,7 +84,16 @@ pub(crate) fn exclusions<R: Read + Seek + ?Sized>(
 ) -> Result<Vec<HashRange>> {
     let mut src = reader;
     let structure = parse(&mut src)?;
-    let excluded = excluded(&structure, &mut src, exclusions, bmff_v2)?;
+    exclusions_from_structure(&structure, &mut src, exclusions, bmff_v2)
+}
+
+pub(crate) fn exclusions_from_structure<R: Read + Seek + ?Sized>(
+    structure: &Structure,
+    reader: &mut R,
+    exclusions: &[ExclusionsMap],
+    bmff_v2: bool,
+) -> Result<Vec<HashRange>> {
+    let excluded = excluded(structure, reader, exclusions, bmff_v2)?;
     let mut ranges: Vec<HashRange> = excluded
         .ranges
         .iter()

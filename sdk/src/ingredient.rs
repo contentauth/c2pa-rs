@@ -31,6 +31,7 @@ use crate::{
         self, labels, AssertionMetadata, AssetType, CertificateStatus, DigitalSourceType,
         EmbeddedData, Relationship,
     },
+    asset_io::ParsedAsset,
     claim::Claim,
     context::Context,
     crypto::base64,
@@ -801,15 +802,40 @@ impl Ingredient {
     /// Format will be overridden only if it is the default (application/octet-stream).
     #[async_generic]
     pub(crate) fn with_stream<S: Into<String>>(
+        self,
+        format: S,
+        stream: &mut dyn ReadSeek,
+        context: &Context,
+    ) -> Result<Self> {
+        if _sync {
+            self.with_parsed_stream(format, stream, None, context)
+        } else {
+            self.with_parsed_stream_async(format, stream, None, context)
+                .await
+        }
+    }
+
+    /// [`with_stream`](Self::with_stream) with `stream` already parsed by the
+    /// context's container handler for `format`, if `parsed` is given, so it is
+    /// not parsed again.
+    #[async_generic]
+    pub(crate) fn with_parsed_stream<S: Into<String>>(
         mut self,
         format: S,
         stream: &mut dyn ReadSeek,
+        parsed: Option<&ParsedAsset>,
         context: &Context,
     ) -> Result<Self> {
         let format = format.into();
 
         // try to get xmp info, if this fails all XmpInfo fields will be None
-        let xmp_info = XmpInfo::from_source_with_context(stream, &format, context);
+        let xmp_info = match parsed {
+            #[cfg(feature = "unstable_asset_io")]
+            Some(structure) => XmpInfo::from_xmp(
+                crate::asset_handlers::asset_io_adapter::read_xmp_from_structure(structure, stream),
+            ),
+            _ => XmpInfo::from_source_with_context(stream, &format, context),
+        };
 
         if self.instance_id.is_none() {
             self.instance_id = xmp_info.instance_id;
@@ -836,9 +862,9 @@ impl Ingredient {
         stream.rewind()?;
 
         if _sync {
-            self.add_stream_internal(&format, stream, context)
+            self.add_stream_internal(&format, stream, parsed, context)
         } else {
-            self.add_stream_internal_async(&format, stream, context)
+            self.add_stream_internal_async(&format, stream, parsed, context)
                 .await
         }
     }
@@ -849,6 +875,7 @@ impl Ingredient {
         mut self,
         format: &str,
         stream: &mut dyn ReadSeek,
+        parsed: Option<&ParsedAsset>,
         context: &Context,
     ) -> Result<Self> {
         let mut validation_log = StatusTracker::default();
@@ -856,9 +883,16 @@ impl Ingredient {
         // retrieve the manifest bytes from embedded or remote and convert to store if found;
         // also track whether the bytes came from parsing `stream` itself (embedded) as
         // opposed to `manifest_data()` or a remote fallback (not embedded).
-        let jumbf_result = match self.manifest_data() {
-            Some(data) => Ok((data.into_owned(), false)),
-            None => if _sync {
+        let jumbf_result = match (self.manifest_data(), parsed) {
+            (Some(data), _) => Ok((data.into_owned(), false)),
+            #[cfg(feature = "unstable_asset_io")]
+            (None, Some(structure)) => if _sync {
+                Store::load_jumbf_from_structure(stream, structure, context)
+            } else {
+                Store::load_jumbf_from_structure_async(stream, structure, context).await
+            }
+            .map(|(manifest_bytes, remote_url)| (manifest_bytes, remote_url.is_none())),
+            (None, _) => if _sync {
                 Store::load_jumbf_from_stream(format, stream, context)
             } else {
                 Store::load_jumbf_from_stream_async(format, stream, context).await
@@ -867,8 +901,34 @@ impl Ingredient {
         };
 
         // We can't use functional combinators since we can't use async callbacks (https://github.com/rust-lang/rust/issues/62290)
-        let (mut result, manifest_bytes) = match jumbf_result {
-            Ok((manifest_bytes, embedded)) => {
+        let (mut result, manifest_bytes) = match (jumbf_result, parsed) {
+            // Validate the hard binding through the same parse.
+            #[cfg(feature = "unstable_asset_io")]
+            (Ok((manifest_bytes, embedded)), Some(structure)) => {
+                stream.rewind()?;
+                let mut asset =
+                    crate::claim::ClaimAssetData::ParsedStream(&mut *stream, format, structure);
+                let result = if _sync {
+                    Store::from_manifest_data_and_asset(
+                        &manifest_bytes,
+                        &mut asset,
+                        &mut validation_log,
+                        context,
+                        embedded,
+                    )
+                } else {
+                    Store::from_manifest_data_and_asset_async(
+                        &manifest_bytes,
+                        &mut asset,
+                        &mut validation_log,
+                        context,
+                        embedded,
+                    )
+                    .await
+                };
+                (result, Some(manifest_bytes))
+            }
+            (Ok((manifest_bytes, embedded)), _) => {
                 let result = if _sync {
                     Store::from_manifest_data_and_stream_with_embedded(
                         &manifest_bytes,
@@ -891,7 +951,7 @@ impl Ingredient {
                 };
                 (result, Some(manifest_bytes))
             }
-            Err(err) => (Err(err), None),
+            (Err(err), _) => (Err(err), None),
         };
 
         // Fetch ocsp responses and store it with the ingredient

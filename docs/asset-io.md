@@ -16,6 +16,12 @@ Pass an empty destination stream. Optional post-sign verification may reread
 the output, and container checksum repair may read manifest segments; the
 write-time hash does not require rereading the output.
 
+`Builder::sign` parses the source once and shares that `Structure`: the source's
+XMP instance ID, the auto-added parent ingredient (its XMP, embedded or remote
+manifest, and the validation of its hard binding) and the save all use it. A
+source the container can't parse is left to each step, which fails or falls back
+as it would on its own.
+
 ### Hard bindings
 
 This path preserves an explicitly supplied DataHash, BoxHash, or BMFF binding and its
@@ -101,10 +107,34 @@ is synchronous; async signers use `save_to_stream_async`.
 
 For callback behavior, see [Progress and cancellation API](progress_callbacks.md#typical-phase-sequences).
 
+## Direct read
+
+With `unstable_asset_io`, `Reader::with_stream` and the underlying
+`Store::from_stream` parse an asset-io container once. The same `Structure`
+supplies the embedded JUMBF, manifest location, BoxHash map, and BMFF exclusion
+selectors and Merkle proof boxes used during store verification. If no embedded
+manifest is present, the remote reference is read from that structure's XMP.
+Existing manifest and signature validation still runs.
+
+Verification plans the binding's hash spans before reading payload bytes.
+`Structure::read` then delivers those bytes to the same `SpanHasher` sink used
+for direct saves. All box hashes, or a BMFF file hash and its Merkle leaves, are
+computed together in one read pass; excluded regions the sink does not need are
+skipped. Expected digests and Merkle proofs are checked after that pass.
+
+This is a single container parse and payload-hashing pass, not forward-only I/O:
+building the structure and reading metadata may seek. Timed-media sample tables
+still use `BmffSampleReader`, as described below, but sample payloads are hashed
+by the sink. Formats served only by legacy handlers retain their existing read
+path. Progress and cancellation are reported while the sink consumes bytes.
+
+BMFF verification rejects hash plans whose estimated storage exceeds 32 MiB,
+before expanding their leaf or chunk tables. This bounds planning allocations,
+not total parser memory or process memory.
+
 ## BMFF hashing and verification
 
-`BmffHash` (`sdk/src/assertions/bmff_hash/`) keeps its hashing, Merkle and
-verification code in one copy and reads boxes through one of two parsers:
+`BmffHash` (`sdk/src/assertions/bmff_hash/`) reads boxes through one of two parsers:
 
 - `asset_io_parser.rs`, with `unstable_asset_io`: the box tree from `Structure::walk`
   and the Merkle proof boxes from the structure's items. Exclusion selectors,
@@ -115,8 +145,8 @@ verification code in one copy and reads boxes through one of two parsers:
 
 Tests build both and require them to report the same boxes, Merkle proof
 boxes and exclusion ranges on every BMFF fixture, on assets with flat-file
-Merkle proof boxes and on signed fragments. Since everything downstream is
-shared, the two paths then produce the same hashes, proofs and results.
+Merkle proof boxes and on signed fragments. The direct-read sink and stream
+verification paths must produce the same hashes, proofs and results.
 
 Still read through `bmff_io.rs` either way, until asset-io provides them:
 timed-media sample tables (`BmffSampleReader`), and the framing of Merkle
