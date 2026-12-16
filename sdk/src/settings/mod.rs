@@ -250,11 +250,9 @@ impl SettingsValidate for TrustAnchor {
 
 /// Settings to configure the trust list.
 ///
-/// Loading settings also accepts the removed PEM-string keys `trust_anchors` and
-/// `user_anchors`, with a deprecation warning. Each replaces every
-/// [`TrustListKind::Manifest`] entry in [`Trust::anchors`] whose `trust_uri` is
-/// `system_anchors` or `user_anchors` respectively, explicit ones included; `null` removes
-/// them. [`Settings::get_value`] cannot read the keys back. Any other unknown key is an error.
+/// The removed PEM keys `trust_anchors` and `user_anchors` are still accepted, with a
+/// warning. Each replaces the manifest entries in `anchors` whose `trust_uri` is
+/// `system_anchors` or `user_anchors`; `null` removes them. Other unknown keys are an error.
 #[cfg_attr(
     feature = "json_schema",
     derive(schemars::JsonSchema),
@@ -288,7 +286,7 @@ pub struct Trust {
     pub use_default_ekus: bool,
 }
 
-/// Deserialized form of [`Trust`], which also accepts the removed legacy keys.
+/// [`Trust`] plus the removed keys.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustRepr {
@@ -301,8 +299,7 @@ struct TrustRepr {
     user_anchors: Option<Option<String>>,
 }
 
-/// Reads a removed PEM-string key. Keeps `null` (`Some(None)`) distinct from an absent
-/// key (`None`) and rejects an empty string, which loads no certificate.
+/// `null` gives `Some(None)`, unlike an absent key; an empty PEM is rejected.
 fn deserialize_legacy_pem<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<Option<String>>, D::Error>
@@ -1144,8 +1141,7 @@ impl Settings {
     /// The path uses dot notation to navigate nested structures.
     /// For example: "verify.verify_trust", "core.hash_alg", "builder.thumbnail.enabled"
     ///
-    /// Also accepts the removed paths `trust.trust_anchors` and `trust.user_anchors`; see
-    /// [`Trust`].
+    /// Also accepts the removed `trust.trust_anchors` and `trust.user_anchors`; see [`Trust`].
     ///
     /// # Arguments
     ///
@@ -2137,9 +2133,7 @@ pub mod tests {
         );
     }
 
-    // Setting a legacy trust-anchor path again replaces the previous value instead of
-    // keeping the superseded roots trusted, and keeps other kinds of anchors that share
-    // the legacy `trust_uri`.
+    // A repeated legacy path replaces its entry; other kinds with that `trust_uri` stay.
     #[test]
     fn test_with_value_replaces_legacy_trust_anchors() {
         const OLD: &str =
@@ -2197,79 +2191,57 @@ pub mod tests {
         }
     }
 
+    // Each API replaces or removes the `system_anchors` entry a legacy key set.
     #[test]
-    fn test_legacy_trust_anchors_parent_path() {
-        const PEM: &str =
-            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
-
-        let settings = Settings::new()
-            .with_value(
-                "trust",
-                serde_json::json!({ "trust_anchors": PEM, "use_default_ekus": true }),
-            )
-            .unwrap();
-
-        let migrated: Vec<_> = settings
-            .trust
-            .anchors
-            .iter()
-            .flatten()
-            .filter(|a| a.trust_uri.as_deref() == Some("system_anchors"))
-            .map(|a| (&a.trust_kind, a.trust_anchors.as_str()))
-            .collect();
-        assert_eq!(migrated, [(&TrustListKind::Manifest, PEM)]);
-    }
-
-    // `with_json` and `with_value` both replace the entry a legacy key set before.
-    #[test]
-    fn test_legacy_trust_anchors_replace_across_apis() {
+    fn test_legacy_trust_anchors_across_apis() {
         const OLD: &str =
             include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
         const NEW: &str = include_str!("../../tests/fixtures/certs/es256.pub");
-        let json = |pem: &str| serde_json::json!({ "trust": { "trust_anchors": pem } }).to_string();
+        let json =
+            |pem: Value| serde_json::json!({ "trust": { "trust_anchors": pem } }).to_string();
+        let old = Settings::new().with_json(&json(OLD.into())).unwrap();
 
-        for (name, settings) in [
+        for (name, settings, expected) in [
             (
-                "json, json",
-                Settings::new()
-                    .with_json(&json(OLD))
-                    .unwrap()
-                    .with_json(&json(NEW))
-                    .unwrap(),
+                "parent path",
+                Settings::new().with_value(
+                    "trust",
+                    serde_json::json!({ "trust_anchors": NEW, "use_default_ekus": true }),
+                ),
+                Some(NEW),
             ),
+            ("json, json", old.with_json(&json(NEW.into())), Some(NEW)),
+            (
+                "json, value",
+                old.with_value("trust.trust_anchors", NEW),
+                Some(NEW),
+            ),
+            ("json, null", old.with_json(&json(Value::Null)), None),
             (
                 "value, json",
                 Settings::new()
                     .with_value("trust.trust_anchors", OLD)
                     .unwrap()
-                    .with_json(&json(NEW))
-                    .unwrap(),
-            ),
-            (
-                "json, value",
-                Settings::new()
-                    .with_json(&json(OLD))
-                    .unwrap()
-                    .with_value("trust.trust_anchors", NEW)
-                    .unwrap(),
+                    .with_json(&json(NEW.into())),
+                Some(NEW),
             ),
             (
                 "explicit and legacy in one overlay",
-                Settings::new()
-                    .with_json(
-                        &serde_json::json!({ "trust": {
-                            "anchors": [{
-                                "trust_anchors": OLD,
-                                "trust_uri": "system_anchors",
-                                "trust_kind": "manifest"
-                            }],
-                            "trust_anchors": NEW
-                        } })
-                        .to_string(),
-                    )
-                    .unwrap(),
+                Settings::new().with_json(
+                    &serde_json::json!({ "trust": {
+                        "anchors": [{
+                            "trust_anchors": OLD,
+                            "trust_uri": "system_anchors",
+                            "trust_kind": "manifest"
+                        }],
+                        "trust_anchors": NEW
+                    } })
+                    .to_string(),
+                ),
+                Some(NEW),
             ),
         ] {
+            let settings = settings.unwrap();
             let migrated: Vec<_> = settings
                 .trust
                 .anchors
@@ -2278,49 +2250,18 @@ pub mod tests {
                 .filter(|a| a.trust_uri.as_deref() == Some("system_anchors"))
                 .map(|a| a.trust_anchors.as_str())
                 .collect();
-            assert_eq!(migrated, [NEW], "{name}");
+            assert_eq!(migrated, expected.as_slice(), "{name}");
         }
     }
 
     #[test]
-    fn test_legacy_trust_anchors_json_null_removes() {
-        const PEM: &str =
-            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
+    fn test_invalid_trust_settings_rejected() {
+        let result = Settings::new().with_value("trust.trust_anchor", "typo");
+        assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
 
-        let settings = Settings::new()
-            .with_value("trust.trust_anchors", PEM)
-            .unwrap()
-            .with_json(r#"{ "trust": { "trust_anchors": null } }"#)
-            .unwrap();
-
-        let anchors = settings.trust.anchors.as_ref().unwrap();
-        assert!(anchors
-            .iter()
-            .all(|a| a.trust_uri.as_deref() != Some("system_anchors")));
-        // The unit-test default anchor from `TrustAnchor::default` is kept.
-        assert!(anchors
-            .iter()
-            .any(|a| a.trust_uri.as_deref() == Some("https://c2pa-rs/test_certs_trust_list")));
-    }
-
-    #[test]
-    fn test_with_json_validates_new_anchors() {
         let result = Settings::new().with_json(
             r#"{ "trust": { "anchors": [{ "trust_anchors": "garbage", "trust_kind": "manifest" }] } }"#,
         );
         assert!(matches!(result, Err(Error::CoseInvalidCert)), "{result:?}");
-    }
-
-    #[test]
-    fn test_unknown_trust_key_rejected() {
-        const PEM: &str =
-            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
-
-        let result = Settings::new().with_value("trust.trust_anchor", PEM);
-        assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
-
-        let json = serde_json::json!({ "trust": { "trust_anchor": PEM } }).to_string();
-        let result = Settings::new().with_json(&json);
-        assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
     }
 }

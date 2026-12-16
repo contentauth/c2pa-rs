@@ -147,9 +147,7 @@ fn test_reader_validation_state_uses_context_settings() -> Result<()> {
     Ok(())
 }
 
-/// Regression test for #2742: trust anchors set through the legacy
-/// `trust.trust_anchors` path with `Settings::with_value` must be used for
-/// validation, as they are when set through `with_toml` / `with_json`.
+/// Regression test for #2742: `with_value("trust.trust_anchors", pem)` trusts `pem`.
 #[test]
 fn test_reader_trusts_legacy_trust_anchors_from_with_value() -> Result<()> {
     use std::io::Cursor;
