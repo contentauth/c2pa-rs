@@ -21,7 +21,10 @@ use coset::CoseSign1;
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
-        cose::{ocsp, sign1, sigtst, CertificateTrustPolicy, CoseError, OcspFetchPolicy},
+        cose::{
+            ocsp, sign1, sigtst, CertificateInput, CertificateTrustPolicy, CoseError,
+            OcspFetchPolicy,
+        },
         ocsp::OcspResponse,
     },
     status_tracker::StatusTracker,
@@ -45,7 +48,12 @@ pub fn check_end_entity_certificate_profile(
     validation_log: &mut StatusTracker,
     timestamp: Option<&TstInfo>,
 ) -> Result<(), CertificateProfileError> {
-    ctp.check_profile(certificate_der, validation_log, timestamp, true, None)
+    ctp.check_profile(
+        CertificateInput::Der(certificate_der),
+        validation_log,
+        timestamp,
+        true,
+    )
 }
 
 /// Check the certificate profile with SDK-selected policy, time, and reporting.
@@ -65,7 +73,12 @@ pub fn check_certificate_profile(
     validation_log: &mut StatusTracker,
     timestamp: Option<&TstInfo>,
 ) -> Result<(), CertificateProfileError> {
-    ctp.check_profile(certificate_der, validation_log, timestamp, false, None)
+    ctp.check_profile(
+        CertificateInput::Der(certificate_der),
+        validation_log,
+        timestamp,
+        false,
+    )
 }
 
 /// Parse tagged COSE bytes and bind the supplied payload for SDK processing.

@@ -54,8 +54,10 @@
 
 pub mod chain;
 pub mod eku;
+pub mod pem;
 pub mod profile;
 
 pub(crate) mod certificate;
 
 pub use certificate::ParsedCertificate;
+pub use chain::CertificateChain;

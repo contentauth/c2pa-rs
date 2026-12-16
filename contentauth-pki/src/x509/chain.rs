@@ -29,6 +29,30 @@ mod native;
 #[cfg(all(feature = "openssl", not(feature = "rust_native_crypto")))]
 mod openssl;
 
+/// A nonempty, leaf-first sequence assembled by certificate name matching.
+///
+/// Created by [`ParsedCertificate::candidate_chain`]. These parsed candidates
+/// establish no issuance, signature, CA authority, profile, validity, or trust.
+/// Unlike [`ParsedChain`], this type records discovery order, not a context for
+/// backend path evaluation.
+#[derive(Debug)]
+pub struct CertificateChain<'a> {
+    pub(crate) leaf: ParsedCertificate<'a>,
+    pub(crate) issuers: Vec<ParsedCertificate<'a>>,
+}
+
+impl<'a> CertificateChain<'a> {
+    /// The leaf from which discovery started, without a trust guarantee.
+    pub fn leaf(&self) -> &ParsedCertificate<'a> {
+        &self.leaf
+    }
+
+    /// Parsed candidates in discovery order, preserving duplicate occurrences.
+    pub fn certificates(&self) -> impl DoubleEndedIterator<Item = &ParsedCertificate<'a>> + Clone {
+        std::iter::once(&self.leaf).chain(self.issuers.iter())
+    }
+}
+
 /// A cryptographically verified sequence of certificate signatures.
 ///
 /// This does not establish CA authorization, validity periods, certificate

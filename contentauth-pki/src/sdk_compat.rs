@@ -23,6 +23,7 @@ pub use crate::{
         EncapsulatedContentInfo, IssuerAndSerialNumber, SignedData, SignerIdentifier, SignerInfo,
         SignerInfos,
     },
+    x509::certificate::legacy_certificate,
 };
 
 /// Timestamp structures still consumed by SDK timestamp, OCSP, and acquisition adapters.

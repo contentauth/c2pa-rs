@@ -64,7 +64,10 @@ use crate::{
         signed_data_and_bytes_from_time_stamp_response, signed_data_from_time_stamp_response,
         tst_info_from_signed_data, ContentInfo, SignedData, SignerIdentifier, SignerInfo,
     },
-    x509::certificate::subject_key_identifier_matches,
+    x509::{
+        certificate::subject_key_identifier_matches, profile::ProfileError, CertificateChain,
+        ParsedCertificate,
+    },
 };
 
 /// Stage at which a candidate failed, independent of host status-code policy.
@@ -258,8 +261,8 @@ impl ParsedTimestamp {
                 )
             })?;
 
-        let (_, cert) = x509_parser::parse_x509_certificate(&self.certificates[signer_index])
-            .map_err(|_| {
+        let certificate =
+            ParsedCertificate::from_der(&self.certificates[signer_index]).map_err(|_| {
                 VerificationError::new(
                     VerificationStage::Certificates,
                     VerificationErrorKind::DecodeError(
@@ -268,6 +271,8 @@ impl ParsedTimestamp {
                     "could not parse timestamp data",
                 )
             })?;
+
+        let cert = certificate.parsed();
 
         let tst = tst_info_from_signed_data(&self.signed_data)
             .map_err(|_| {
@@ -331,10 +336,7 @@ impl ParsedTimestamp {
             tst,
             certificates: &self.certificates,
             signer_index,
-            validity: (
-                cert.validity().not_before.timestamp(),
-                cert.validity().not_after.timestamp(),
-            ),
+            certificate,
         })
     }
 }
@@ -348,7 +350,7 @@ pub struct SignatureVerifiedTimestamp<'a> {
     tst: TstInfo,
     certificates: &'a [Vec<u8>],
     signer_index: usize,
-    validity: (i64, i64),
+    certificate: ParsedCertificate<'a>,
 }
 
 impl<'a> SignatureVerifiedTimestamp<'a> {
@@ -364,12 +366,42 @@ impl<'a> SignatureVerifiedTimestamp<'a> {
 
     /// Signer certificate validity bounds as Unix seconds (notBefore, notAfter).
     pub fn signer_validity(&self) -> (i64, i64) {
-        self.validity
+        let validity = self.certificate.parsed().validity();
+
+        (
+            validity.not_before.timestamp(),
+            validity.not_after.timestamp(),
+        )
     }
 
     /// Selected signer certificate as DER, without profile or trust validation.
     pub fn signer_certificate(&self) -> &[u8] {
         &self.certificates[self.signer_index]
+    }
+
+    /// The selected signer, decoded during signature verification.
+    ///
+    /// Reusing this context establishes no profile validity or trust.
+    pub fn parsed_signer_certificate(&self) -> &ParsedCertificate<'a> {
+        &self.certificate
+    }
+
+    /// Assemble the signer's untrusted candidate chain by decoded name matching.
+    ///
+    /// All embedded certificates are decoded before ordering, including unrelated
+    /// entries. The signer is reused without decoding it again. Certificates
+    /// retain the strict parsing already required by the timestamp envelope.
+    /// No path is authenticated.
+    pub fn certificate_candidates(&self) -> Result<CertificateChain<'a>, ProfileError> {
+        let candidates = self
+            .certificates
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != self.signer_index)
+            .map(|(_, der)| ParsedCertificate::from_der(der))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(self.certificate.clone().candidate_chain(candidates))
     }
 
     /// All embedded certificates as DER, preserving decoded order.
@@ -793,13 +825,21 @@ fn certificate_der(choice: &Any) -> Option<Vec<u8>> {
 }
 
 fn signer_certificate_matches(choice: &Any, sid: &SignerIdentifier) -> bool {
-    let Some(bytes) = certificate_der(choice) else {
+    if choice.tag() != der::Tag::Sequence {
+        return false;
+    }
+
+    let Ok(bytes) = choice.to_der() else {
         return false;
     };
 
-    let Ok((_, cert)) = x509_parser::parse_x509_certificate(&bytes) else {
+    let Ok((remaining, cert)) = x509_parser::parse_x509_certificate(&bytes) else {
         return false;
     };
+
+    if !remaining.is_empty() {
+        return false;
+    }
 
     match sid {
         SignerIdentifier::IssuerAndSerialNumber(sn) => {
