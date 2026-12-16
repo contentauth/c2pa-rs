@@ -32,6 +32,11 @@ Container-owned DataHash exclusions are recalculated for the
 output; requested box maps and BMFF selectors must be supported rather than
 silently replaced.
 
+For validation, the adapter uses the container's DataHash exclusion for the
+manifest. The manifest must fit in one contiguous exclusion; a manifest split
+across disjoint exclusions is not supported. Other disjoint exclusions, such as a
+TIFF count field, are separate from the manifest location.
+
 An update manifest has no hard binding; it is signed and written once, and ISO
 BMFF keeps the original store in place beside the update. A compressed manifest
 needs a binding that does not depend on the store's size (BoxHash); with any
