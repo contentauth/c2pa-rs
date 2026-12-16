@@ -29,12 +29,12 @@ use std::{
 };
 
 use c2pa_macros::c2pa_test_async;
+use contentauth_pki::x509::eku::Eku;
 #[cfg(feature = "file_io")]
 use memchr::memmem;
 use serde::Serialize;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 use wasm_bindgen_test::wasm_bindgen_test;
-use x509_parser::extensions::ExtendedKeyUsage;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use super::store_core::MAX_INGREDIENT_DEPTH;
@@ -6900,28 +6900,6 @@ fn test_from_context_single_eku_certs() {
     const DOCUMENT_SIGNING: &str = "1.3.6.1.5.5.7.3.36";
     const EMAIL_PROTECTION: &str = "1.3.6.1.5.5.7.3.4";
 
-    fn eku(oid: &str) -> ExtendedKeyUsage<'static> {
-        let mut eku = ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: false,
-            time_stamping: false,
-            ocsp_signing: false,
-            other: Vec::new(),
-        };
-
-        match oid {
-            EMAIL_PROTECTION => eku.email_protection = true,
-            DOCUMENT_SIGNING => eku.other.push(asn1_rs::oid!(1.3.6 .1 .5 .5 .7 .3 .36)),
-            C2PA_CLAIM_SIGNING => eku.other.push(asn1_rs::oid!(1.3.6 .1 .4 .1 .62558 .2 .1)),
-            other => panic!("unhandled OID {other}"),
-        }
-
-        eku
-    }
-
     let cases = [
         ("C2PA claim signing", C2PA_CLAIM_SIGNING),
         ("documentSigning", DOCUMENT_SIGNING),
@@ -6931,7 +6909,9 @@ fn test_from_context_single_eku_certs() {
     let defaults = CertificateTrustPolicy::default();
     for (name, oid) in cases {
         assert!(
-            defaults.has_allowed_eku(&eku(oid)).is_some(),
+            defaults
+                .has_allowed_eku(&[Eku::new(oid).unwrap()])
+                .is_some(),
             "{name} ({oid}) should be accepted by the built-in EKU list"
         );
     }
@@ -6957,7 +6937,10 @@ fn test_from_context_single_eku_certs() {
                     || configured == Some(oid)
                     || (oid == EMAIL_PROTECTION && configured.unwrap_or_default().is_empty());
                 assert_eq!(
-                    store.ctp.has_allowed_eku(&eku(oid)).is_some(),
+                    store
+                        .ctp
+                        .has_allowed_eku(&[Eku::new(oid).unwrap()])
+                        .is_some(),
                     expected,
                     "{name}: defaults={use_defaults}, configured={configured:?}"
                 );
@@ -6968,36 +6951,20 @@ fn test_from_context_single_eku_certs() {
 
 #[test]
 fn test_from_context_without_default_ekus() {
-    fn eku(oid: asn1_rs::Oid<'static>) -> ExtendedKeyUsage<'static> {
-        ExtendedKeyUsage {
-            any: false,
-            server_auth: false,
-            client_auth: false,
-            code_signing: false,
-            email_protection: false,
-            time_stamping: false,
-            ocsp_signing: false,
-            other: vec![oid],
-        }
-    }
-
-    let document_signing = asn1_rs::oid!(1.3.6 .1 .5 .5 .7 .3 .36);
-    let c2pa_claim_signing = asn1_rs::oid!(1.3.6 .1 .4 .1 .62558 .2 .1);
+    let document_signing = Eku::new("1.3.6.1.5.5.7.3.36").unwrap();
+    let c2pa_claim_signing = Eku::new("1.3.6.1.4.1.62558.2.1").unwrap();
 
     // disabling the built-in EKUs only accepts those configured in `trust_config`
     let mut settings = Settings::default();
-    settings.trust.trust_config = Some(document_signing.to_string());
+    settings.trust.trust_config = Some(document_signing.as_str().to_owned());
     settings.trust.anchors = None;
     settings.trust.use_default_ekus = false;
 
     let context = Context::new().with_settings(settings).unwrap();
     let store = Store::from_context(&context);
 
-    assert!(store.ctp.has_allowed_eku(&eku(document_signing)).is_some());
-    assert!(store
-        .ctp
-        .has_allowed_eku(&eku(c2pa_claim_signing))
-        .is_none());
+    assert!(store.ctp.has_allowed_eku(&[document_signing]).is_some());
+    assert!(store.ctp.has_allowed_eku(&[c2pa_claim_signing]).is_none());
 }
 
 #[test]

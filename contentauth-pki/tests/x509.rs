@@ -544,6 +544,9 @@ fn parsed_certificate_rejects_trailing_der_and_preserves_parse_diagnostics() {
     assert_eq!(error.kind, CertificateProfileError::InvalidCertificate);
     assert_eq!(error.diagnostic, Some("certificate contains trailing DER"));
     assert!(ParsedChain::from_der(&chain[0], &[der.clone()]).is_err());
+    assert!(
+        ParsedChain::from_leaf(ParsedCertificate::from_der(&chain[0]).unwrap(), &[der],).is_err()
+    );
 }
 
 #[test]
@@ -567,8 +570,74 @@ fn sdk_compat_retains_trailing_der_and_original_signed_bytes() {
 
     assert_eq!(valid.certificate_der(), der);
 
-    let context = contentauth_pki::sdk_compat::parse_chain(&der, &chain[1..]).unwrap();
+    let context = ParsedChain::from_leaf(certificate, &chain[1..]).unwrap();
+    assert_eq!(context.leaf().certificate_der(), der);
     assert!(context.verify_chain_signatures().is_ok());
+}
+
+#[test]
+fn decoded_purposes_distinguish_absent_empty_and_invalid_extensions() {
+    let chain = certificates();
+    let first_custom = Eku::new("1.2.3.98765.4321").unwrap();
+    let second_custom = Eku::new("1.2.3.4").unwrap();
+    let der = with_ekus(
+        &chain[0],
+        &[
+            &[1, 2, 3, 98765, 4321],
+            &[1, 3, 6, 1, 5, 5, 7, 3, 9],
+            &[2, 5, 29, 37, 0],
+            &[1, 3, 6, 1, 5, 5, 7, 3, 4],
+            &[1, 3, 6, 1, 5, 5, 7, 3, 1],
+            &[1, 3, 6, 1, 5, 5, 7, 3, 2],
+            &[1, 3, 6, 1, 5, 5, 7, 3, 3],
+            &[1, 2, 3, 4],
+            &[1, 3, 6, 1, 5, 5, 7, 3, 8],
+        ],
+    );
+    let certificate = ParsedCertificate::from_der(&der).unwrap();
+    assert_eq!(
+        certificate.extended_key_usage().unwrap(),
+        Some(vec![
+            Eku::ANY,
+            Eku::SERVER_AUTH,
+            Eku::CLIENT_AUTH,
+            Eku::CODE_SIGNING,
+            Eku::EMAIL_PROTECTION,
+            Eku::TIME_STAMPING,
+            Eku::OCSP_SIGNING,
+            first_custom,
+            second_custom,
+        ])
+    );
+    assert!(certificate.check_disallowed_ekus(&[Eku::ANY]).is_err());
+
+    for mode in ["absent", "empty", "malformed", "duplicate"] {
+        let mut certificate: Certificate = DerDecode::from_der(&chain[0]).unwrap();
+        let extensions = certificate.tbs_certificate.extensions.as_mut().unwrap();
+        let index = extensions
+            .iter()
+            .position(|extension| extension.extn_id.to_string() == "2.5.29.37")
+            .unwrap();
+
+        match mode {
+            "absent" => {
+                extensions.remove(index);
+            }
+            "empty" => extensions[index].extn_value = OctetString::new([0x30, 0x00]).unwrap(),
+            "malformed" => extensions[index].extn_value = OctetString::new([0x05, 0x00]).unwrap(),
+            "duplicate" => extensions.push(extensions[index].clone()),
+            _ => unreachable!(),
+        }
+
+        let der = DerEncode::to_der(&certificate).unwrap();
+        let parsed = ParsedCertificate::from_der(&der).unwrap();
+        let expected = match mode {
+            "absent" => Ok(None),
+            "empty" => Ok(Some(Vec::new())),
+            _ => Err(CertificateProfileError::InvalidCertificate),
+        };
+        assert_eq!(parsed.extended_key_usage(), expected, "{mode}");
+    }
 }
 
 #[test]

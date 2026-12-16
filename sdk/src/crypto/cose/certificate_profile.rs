@@ -27,9 +27,6 @@ use crate::{
     validation_results::validation_codes::*,
 };
 
-const TIMESTAMP_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.8";
-const OCSP_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.9";
-
 /// One authoritative certificate input; DER decoding remains lazy.
 #[derive(Clone, Copy)]
 pub(crate) enum CertificateInput<'a> {
@@ -71,15 +68,15 @@ impl CertificateRole {
                 policy.clear_ekus();
 
                 policy.add_mandatory_ekus(match self {
-                    Self::TimestampSigner => TIMESTAMP_SIGNING_EKU.as_bytes(),
-                    _ => OCSP_SIGNING_EKU.as_bytes(),
+                    Self::TimestampSigner => Eku::TIME_STAMPING.as_str().as_bytes(),
+                    _ => Eku::OCSP_SIGNING.as_str().as_bytes(),
                 });
             }
         }
 
         policy.check_profile(
             certificate
-                .as_ref()
+                .as_deref()
                 .map(CertificateInput::Parsed)
                 .unwrap_or(input),
             validation_log,
@@ -113,12 +110,12 @@ impl CertificateRole {
 fn check_claim_signing_eku<'a>(
     input: CertificateInput<'a>,
     validation_log: &mut StatusTracker,
-) -> Result<ParsedCertificate<'a>, CertificateProfileError> {
+) -> Result<Cow<'a, ParsedCertificate<'a>>, CertificateProfileError> {
     let result = match input {
-        CertificateInput::Der(der) => {
-            contentauth_pki::sdk_compat::parse_certificate(der).map_err(|error| error.kind)
-        }
-        CertificateInput::Parsed(certificate) => Ok(certificate.clone()),
+        CertificateInput::Parsed(certificate) => Ok(Cow::Borrowed(certificate)),
+        CertificateInput::Der(der) => contentauth_pki::sdk_compat::parse_certificate(der)
+            .map(Cow::Owned)
+            .map_err(|error| error.kind),
     }
     .and_then(|certificate| {
         certificate.check_disallowed_ekus(&[Eku::TIME_STAMPING, Eku::OCSP_SIGNING])?;
@@ -161,17 +158,7 @@ impl CertificateTrustPolicy {
         let time = time::OffsetDateTime::from_unix_timestamp(seconds)
             .map_err(|_| CertificateProfileError::InvalidCertificate)?;
 
-        let translate = |values: &std::collections::HashSet<String>| {
-            values
-                .iter()
-                .map(|oid| contentauth_pki::sdk_compat::configured_eku(oid))
-                .collect::<Result<std::collections::HashSet<_>, _>>()
-                .map_err(|_| CertificateProfileError::InvalidEku)
-        };
-
-        let allowed = translate(self.allowed_ekus())?;
-        let mandatory = translate(self.mandatory_ekus())?;
-        let mut policy = ProfilePolicy::new(&allowed, &mandatory);
+        let mut policy = ProfilePolicy::new(self.allowed_ekus(), self.mandatory_ekus());
         policy.allow_email_protection_when_empty = true;
         policy.allow_specialty_purposes = true;
         policy.end_entity = end_entity;
@@ -209,6 +196,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use bcder::decode::Constructed;
+    use contentauth_pki::x509::eku::Eku;
     use der::{Decode, Encode};
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -221,7 +209,7 @@ mod tests {
     };
     use x509_parser::{extensions::ParsedExtension, pem::Pem, prelude::FromDer};
 
-    use super::{CertificateInput, OCSP_SIGNING_EKU, TIMESTAMP_SIGNING_EKU};
+    use super::CertificateInput;
     use crate::{
         crypto::cose::CertificateTrustPolicy,
         status_tracker::StatusTracker,
@@ -231,7 +219,60 @@ mod tests {
         },
     };
 
+    const TIMESTAMP_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.8";
+    const OCSP_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.9";
     const DOCUMENT_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.36";
+
+    #[test]
+    fn claim_purpose_checks_borrow_the_supplied_certificate() {
+        let der = DerEncode::to_der(&profile_cert()).unwrap();
+        let parsed = contentauth_pki::sdk_compat::parse_certificate(&der).unwrap();
+        let mut log = StatusTracker::default();
+        let checked =
+            super::check_claim_signing_eku(CertificateInput::Parsed(&parsed), &mut log).unwrap();
+        assert!(
+            matches!(checked, std::borrow::Cow::Borrowed(certificate) if std::ptr::eq(certificate, &parsed))
+        );
+
+        assert_eq!(
+            super::CertificateRole::ClaimSigner.check_profile(
+                CertificateInput::Parsed(&parsed),
+                &CertificateTrustPolicy::default(),
+                &mut log,
+                None,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn configured_spelling_is_preserved_in_actual_profile_checks() {
+        let der = DerEncode::to_der(&profile_cert()).unwrap();
+
+        for spelling in ["1.3.6.1.5.5.7.3.4", "1.3.6.1.5.5.7.3.04", "3.1.1", "1.2"] {
+            let mut policy = CertificateTrustPolicy::new();
+            policy.add_valid_ekus(spelling.as_bytes());
+            let mut log = StatusTracker::default();
+            let expected = spelling == Eku::EMAIL_PROTECTION.as_str();
+            assert_eq!(
+                policy
+                    .check_profile(CertificateInput::Der(&der), &mut log, None, true)
+                    .is_ok(),
+                expected,
+                "allowed purpose {spelling}"
+            );
+
+            policy.clear_ekus();
+            policy.add_mandatory_ekus(spelling.as_bytes());
+            assert_eq!(
+                policy
+                    .check_profile(CertificateInput::Der(&der), &mut log, None, true)
+                    .is_ok(),
+                expected,
+                "mandatory purpose {spelling}"
+            );
+        }
+    }
 
     #[test]
     #[cfg_attr(

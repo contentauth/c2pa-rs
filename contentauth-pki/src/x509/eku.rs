@@ -79,6 +79,26 @@ impl Eku {
         &self.0
     }
 
+    pub(super) fn decode(eku: &ExtendedKeyUsage<'_>) -> Vec<Self> {
+        [
+            (eku.any, Self::ANY),
+            (eku.server_auth, Self::SERVER_AUTH),
+            (eku.client_auth, Self::CLIENT_AUTH),
+            (eku.code_signing, Self::CODE_SIGNING),
+            (eku.email_protection, Self::EMAIL_PROTECTION),
+            (eku.time_stamping, Self::TIME_STAMPING),
+            (eku.ocsp_signing, Self::OCSP_SIGNING),
+        ]
+        .into_iter()
+        .filter_map(|(present, purpose)| present.then_some(purpose))
+        .chain(
+            eku.other
+                .iter()
+                .map(|oid| Self(Cow::Owned(oid.to_id_string()))),
+        )
+        .collect()
+    }
+
     pub(super) fn is_present(&self, eku: &ExtendedKeyUsage<'_>) -> bool {
         match self.as_str() {
             "1.3.6.1.5.5.7.3.1" => eku.server_auth,

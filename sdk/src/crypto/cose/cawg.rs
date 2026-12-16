@@ -13,12 +13,9 @@
 
 use asn1_rs::FromDer;
 use async_generic::async_generic;
+use contentauth_pki::x509::eku::Eku;
 use coset::CoseSign1;
-use x509_parser::{
-    der_parser::oid,
-    extensions::{ExtendedKeyUsage, ParsedExtension},
-    prelude::X509Certificate,
-};
+use x509_parser::{extensions::ParsedExtension, prelude::X509Certificate};
 
 use crate::{
     crypto::{
@@ -63,22 +60,14 @@ fn interim_certificate_is_acceptable(
 
     // Either accepted purpose can establish trust; documentSigning is not an
     // interim purpose, including when a certificate also has emailProtection.
-    let document_signing = ExtendedKeyUsage {
-        any: false,
-        server_auth: false,
-        client_auth: false,
-        code_signing: false,
-        email_protection: false,
-        time_stamping: false,
-        ocsp_signing: false,
-        other: vec![oid!(1.3.6 .1 .5 .5 .7 .3 .36)],
-    };
+    let document_signing =
+        Eku::new(DOCUMENT_SIGNING).map_err(|_| CertificateTrustError::InvalidEku)?;
     if eku
         .value
         .other
         .iter()
         .any(|oid| oid.to_id_string() == DOCUMENT_SIGNING)
-        && policy.has_allowed_eku(&document_signing).is_some()
+        && policy.has_allowed_eku(&[document_signing]).is_some()
     {
         return Ok(true);
     }

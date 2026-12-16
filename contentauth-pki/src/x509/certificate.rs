@@ -197,6 +197,19 @@ impl<'a> ParsedCertificate<'a> {
             .filter_map(|attribute| attribute.as_str().ok())
     }
 
+    /// Decode extended key purposes without applying profile or trust policy.
+    ///
+    /// `None` means the extension is missing; `Some` with an empty vector means
+    /// it is present but empty. Malformed or duplicate extensions are errors.
+    /// Named standard purposes precede custom purposes, whose relative encoded
+    /// order is preserved. `Eku::ANY` is metadata, not permission for any role.
+    pub fn extended_key_usage(&self) -> Result<Option<Vec<Eku>>, CertificateProfileError> {
+        self.certificate
+            .extended_key_usage()
+            .map(|eku| eku.map(|eku| Eku::decode(eku.value)))
+            .map_err(|_| CertificateProfileError::InvalidCertificate)
+    }
+
     /// Reject certificate purposes explicitly forbidden by a host-selected role.
     ///
     /// This checks exclusions only, not a full profile. Missing EKUs are

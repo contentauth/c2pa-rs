@@ -13,7 +13,7 @@
 
 //! SDK trust selection and association; deterministic mechanics live in contentauth-pki.
 
-use contentauth_pki::x509::chain::{AnchorList, ChainError};
+use contentauth_pki::x509::chain::{AnchorList, ChainError, ParsedChain};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::cose::{CertificateTrustError, CertificateTrustPolicy, TrustAnchorType};
@@ -26,7 +26,14 @@ impl CertificateTrustPolicy {
         cert_der: &[u8],
         signing_time_epoch: Option<i64>,
     ) -> Result<(TrustAnchorType, String), CertificateTrustError> {
-        let anchors = self.anchor_sets_for_certificate(anchor_type, cert_der)?;
+        if self.anchor_sets_of_type(anchor_type).next().is_none() {
+            return Err(CertificateTrustError::CertificateNotTrusted);
+        }
+
+        let certificate = contentauth_pki::sdk_compat::parse_certificate(cert_der)
+            .map_err(|_| CertificateTrustError::InvalidCertificate)?;
+
+        let anchors = self.anchor_sets_for_certificate(anchor_type, &certificate)?;
 
         let time = match signing_time_epoch {
             Some(time) => time,
@@ -43,7 +50,7 @@ impl CertificateTrustPolicy {
             let context = match &context {
                 Some(context) => context,
                 None => context.insert(
-                    contentauth_pki::sdk_compat::parse_chain(cert_der, chain_der)
+                    ParsedChain::from_leaf(certificate.clone(), chain_der)
                         .map_err(|error| CertificateTrustError::from(error.kind))?,
                 ),
             };
@@ -95,7 +102,7 @@ impl From<ChainError> for CertificateTrustError {
     }
 }
 
-#[cfg(all(test, feature = "rust_native_crypto"))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use c2pa_raw_crypto::SigningAlg;
@@ -143,31 +150,80 @@ mod tests {
             )
             .unwrap();
 
-        for remove_eku in [false, true] {
+        for mode in ["unconfigured", "missing", "empty", "malformed", "duplicate"] {
             let mut cert = certificate();
             let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
 
-            if remove_eku {
+            if mode == "missing" {
                 extensions.retain(|ext| ext.extn_id != oid(&[2, 5, 29, 37]));
             } else {
-                extensions
-                    .iter_mut()
-                    .find(|ext| ext.extn_id == oid(&[2, 5, 29, 37]))
-                    .unwrap()
-                    .extn_value =
-                    OctetString::new(DerEncode::to_der(&vec![oid(&[1, 2, 3, 4])]).unwrap())
-                        .unwrap();
+                let index = extensions
+                    .iter()
+                    .position(|ext| ext.extn_id == oid(&[2, 5, 29, 37]))
+                    .unwrap();
+
+                match mode {
+                    "empty" => extensions[index].extn_value = OctetString::new([0x30, 0]).unwrap(),
+                    "malformed" => {
+                        extensions[index].extn_value = OctetString::new([0x05, 0]).unwrap()
+                    }
+                    "duplicate" => extensions.push(extensions[index].clone()),
+                    _ => {
+                        extensions[index].extn_value =
+                            OctetString::new(DerEncode::to_der(&vec![oid(&[1, 2, 3, 4])]).unwrap())
+                                .unwrap()
+                    }
+                }
             }
 
             assert_eq!(
                 policy.check_chain_trust(None, &[], &DerEncode::to_der(&cert).unwrap(), None),
-                Err(CertificateTrustError::InvalidEku)
+                Err(CertificateTrustError::InvalidEku),
+                "{mode}"
             );
         }
 
         assert_eq!(
             policy.check_chain_trust(None, &[], &[0], None),
             Err(CertificateTrustError::InvalidCertificate)
+        );
+
+        assert_eq!(
+            CertificateTrustPolicy::new().check_chain_trust(None, &[], &[0], None),
+            Err(CertificateTrustError::CertificateNotTrusted)
+        );
+    }
+
+    #[test]
+    fn anchor_configuration_remains_additive_and_list_specific() {
+        let mut policy = CertificateTrustPolicy::new();
+        let root = include_bytes!(
+            "../../../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
+        );
+
+        for (uri, config) in [
+            ("urn:fallback", None),
+            ("urn:custom", Some("1.2.3.4".into())),
+            ("urn:spelling", Some("1.3.6.1.5.5.7.3.04".into())),
+        ] {
+            policy
+                .add_trust_anchors(root, uri, TrustAnchorType::Manifest, config)
+                .unwrap();
+        }
+
+        let cert = DerEncode::to_der(&certificate()).unwrap();
+        let parsed = contentauth_pki::sdk_compat::parse_certificate(&cert).unwrap();
+        let selected = policy.anchor_sets_for_certificate(None, &parsed).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].trust_anchor_uri, "urn:fallback");
+
+        policy.add_valid_ekus(b"1.3.6.1.5.5.7.3.4");
+        assert_eq!(
+            policy
+                .anchor_sets_for_certificate(None, &parsed)
+                .unwrap()
+                .len(),
+            3
         );
     }
 }

@@ -32,6 +32,16 @@ alone do not establish this binding. Other profile, trust, time, status, source,
 and logging rules are unchanged. Same-key reissuance and general multipath
 selection are not addressed.
 
+`ParsedCertificate::extended_key_usage` exposes decoded `Eku` values without
+parser types or acceptance policy. Missing and present-empty extensions remain
+distinct; malformed or duplicate extensions are errors. Standard purposes,
+including `ANY`, are descriptive, and custom purposes retain their relative
+encoded order. The SDK retains matching precedence, legacy email-protection
+fallback, role exclusions, and per-list configuration. Its configured typed
+sets preserve legacy OID spelling and parsing tolerance rather than normalizing
+previously inert values. `ParsedChain::from_leaf` reuses a parsed leaf while
+retaining its strict or SDK-compatible parsing mode and native encoding checks.
+
 The scope is public key infrastructure (PKI) workflows for content authenticity.
 COSE is supporting machinery, not a general-purpose COSE environment.
 
