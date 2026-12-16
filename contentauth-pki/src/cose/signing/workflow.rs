@@ -306,6 +306,235 @@ mod tests {
         Ok(())
     }
 
+    fn empty_reply(operation: &SigningOperation) -> SigningReply {
+        match operation {
+            SigningOperation::Certificates => SigningReply::Certificates(vec![]),
+            SigningOperation::Sign(_) => SigningReply::Signature(vec![7; 64]),
+            SigningOperation::Timestamp(_) => SigningReply::Timestamp(UnprotectedHeader::new()),
+            SigningOperation::Ocsp => SigningReply::Ocsp(vec![]),
+        }
+    }
+
+    #[test]
+    fn diagnostics_never_expose_provider_inputs_or_replies() -> TestResult {
+        let secret = b"private provider data".to_vec();
+        let sensitive_header = UnprotectedHeader::from_cbor(
+            &coset::HeaderBuilder::new()
+                .text_value("private".into(), Value::Bytes(secret.clone()))
+                .build()
+                .to_vec()?,
+        )?;
+
+        let operations = [
+            SigningOperation::Certificates,
+            SigningOperation::Sign(secret.clone()),
+            SigningOperation::Timestamp(secret.clone()),
+            SigningOperation::Ocsp,
+        ];
+
+        let replies = [
+            SigningReply::Certificates(vec![secret.clone()]),
+            SigningReply::Signature(secret.clone()),
+            SigningReply::Timestamp(sensitive_header),
+            SigningReply::Ocsp(vec![secret.clone()]),
+            SigningReply::Failed(String::from_utf8(secret.clone())?),
+        ];
+
+        for debug in operations
+            .iter()
+            .map(|operation| format!("{operation:?}"))
+            .chain(replies.iter().map(|reply| format!("{reply:?}")))
+        {
+            assert!(!debug.contains("private"));
+            assert!(!debug.contains(&format!("{secret:?}")));
+        }
+
+        // Protocol diagnostics must identify the operation without its data.
+        let mut workflow = workflow(SigningOrder::SignatureBeforeTimestamp);
+        assert_eq!(workflow.advance()?, Step::AwaitHost);
+        let id = workflow.outstanding_requests()[0].id;
+        let error = workflow
+            .fulfill(id, SigningReply::Signature(secret))
+            .err()
+            .ok_or("signature was accepted for a certificate request")?;
+
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("Certificates"));
+        assert!(!diagnostic.contains("private"));
+        assert_eq!(workflow.outstanding_requests()[0].id, id);
+
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_content_format_fails_after_certificates_before_other_providers() -> TestResult {
+        for order in ORDERS {
+            let mut workflow = sign(
+                SigningAlg::Ed25519,
+                Some(ContentType::Coap(u16::MAX)),
+                vec![],
+                vec![],
+                order,
+            );
+
+            assert_eq!(workflow.advance()?, Step::AwaitHost);
+            assert!(matches!(
+                workflow.outstanding_requests()[0].kind,
+                SigningOperation::Certificates
+            ));
+
+            fulfill(&mut workflow, SigningReply::Certificates(vec![]))?;
+
+            assert!(matches!(
+                workflow.advance(),
+                Err(SigningWorkflowError::Signing(
+                    SigningError::UnsupportedContentFormat(u16::MAX)
+                ))
+            ));
+
+            assert_eq!(workflow.phase(), "PreparingSigningHeader");
+            assert!(workflow.outstanding_requests().is_empty());
+            assert!(workflow.finish().is_err());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_replies_are_rejected_at_every_stage_even_if_protocol_checks_are_bypassed() -> TestResult
+    {
+        for order in ORDERS {
+            for target in ["Certificates", "Signature", "Timestamp", "Ocsp"] {
+                let mut workflow = workflow(order);
+
+                loop {
+                    assert_eq!(workflow.advance()?, Step::AwaitHost);
+                    let operation = &workflow.outstanding_requests()[0];
+
+                    if operation.kind.expected_reply() != target {
+                        let reply = empty_reply(&operation.kind);
+                        fulfill(&mut workflow, reply)?;
+                        continue;
+                    }
+
+                    let id = operation.id;
+                    let phase = workflow.phase();
+                    let wrong_reply = || match target {
+                        "Certificates" => SigningReply::Signature(vec![]),
+                        _ => SigningReply::Certificates(vec![]),
+                    };
+
+                    assert!(matches!(
+                        workflow.fulfill(id, wrong_reply()),
+                        Err(SigningWorkflowError::Protocol(ProtocolError::ReplyMismatch {
+                            expected, ..
+                        })) if expected == target
+                    ));
+
+                    assert_eq!(workflow.phase(), phase);
+                    assert_eq!(workflow.outstanding_requests()[0].id, id);
+
+                    // The core's test-only hook bypasses accepts(), exercising
+                    // our own decoder rather than just the engine's check.
+                    workflow.fulfill_unchecked(id, wrong_reply());
+
+                    assert!(matches!(
+                        workflow.advance(),
+                        Err(SigningWorkflowError::UnexpectedReply)
+                    ));
+
+                    assert_eq!(workflow.phase(), phase);
+                    assert!(workflow.outstanding_requests().is_empty());
+                    assert!(workflow.advance().is_err());
+                    assert!(workflow.finish().is_err());
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn host_timestamp_metadata_survives_ocsp_collection_and_envelope_encoding() -> TestResult {
+        for order in ORDERS {
+            for with_ocsp in [false, true] {
+                let timestamp_label = match order {
+                    SigningOrder::TimestampBeforeSignature => "sigTst",
+                    SigningOrder::SignatureBeforeTimestamp => "sigTst2",
+                };
+
+                let timestamp = Value::Map(vec![(
+                    Value::Text("tstTokens".into()),
+                    Value::Array(vec![Value::Bytes(vec![1, 2, 3])]),
+                )]);
+
+                // Structural metadata is intentionally not required to be a
+                // trusted or even valid RFC 3161 token.
+                let timestamp_header = coset::HeaderBuilder::new()
+                    .text_value(timestamp_label.into(), timestamp.clone())
+                    .build()
+                    .to_vec()?;
+
+                let mut workflow = workflow(order);
+                let mut last_id = None;
+
+                loop {
+                    match workflow.advance()? {
+                        Step::Complete => break,
+                        Step::AwaitHost => {}
+                        other => return Err(format!("unexpected step: {other:?}").into()),
+                    }
+
+                    let operation = &workflow.outstanding_requests()[0];
+                    last_id = Some(operation.id);
+
+                    let reply = match &operation.kind {
+                        SigningOperation::Timestamp(_) => SigningReply::Timestamp(
+                            UnprotectedHeader::from_cbor(&timestamp_header)?,
+                        ),
+
+                        SigningOperation::Ocsp if with_ocsp => SigningReply::Ocsp(vec![vec![4, 5]]),
+
+                        operation => empty_reply(operation),
+                    };
+
+                    fulfill(&mut workflow, reply)?;
+                }
+
+                assert!(matches!(
+                    workflow.fulfill(
+                        last_id.ok_or("no provider request was issued")?,
+                        SigningReply::Ocsp(vec![])
+                    ),
+                    Err(SigningWorkflowError::Protocol(
+                        ProtocolError::WorkflowComplete
+                    ))
+                ));
+
+                let output = workflow.finish()?;
+
+                for storage in [PayloadStorage::Detached, PayloadStorage::Embedded] {
+                    let encoded = output
+                        .signature()
+                        .to_tagged_vec(output.unprotected_header(), storage)?;
+
+                    let sign1 = CoseSign1::from_tagged_slice(&encoded)?;
+                    let mut expected =
+                        vec![(Label::Text(timestamp_label.into()), timestamp.clone())];
+
+                    if with_ocsp {
+                        expected.push((Label::Text("rVals".into()), ocsp_header(vec![vec![4, 5]])));
+                    }
+
+                    assert_eq!(sign1.unprotected.rest, expected);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn host_suspension_order_and_exact_inputs() -> TestResult {
         for order in ORDERS {
@@ -454,14 +683,7 @@ mod tests {
                         break;
                     }
 
-                    let reply = match request {
-                        SigningOperation::Certificates => SigningReply::Certificates(vec![]),
-                        SigningOperation::Sign(_) => SigningReply::Signature(vec![7; 64]),
-                        SigningOperation::Timestamp(_) => {
-                            SigningReply::Timestamp(UnprotectedHeader::new())
-                        }
-                        SigningOperation::Ocsp => SigningReply::Ocsp(vec![]),
-                    };
+                    let reply = empty_reply(request);
 
                     fulfill(&mut workflow, reply)?;
                 }
