@@ -32,12 +32,14 @@ use crate::{
         asset_io_error, binding_from_claim, default_binding, AssetBinding, BindingHasher,
         BuiltAssertion, PlannedAsset, ProgressSink,
     },
-    asset_handlers::asset_io_adapter::MANIFEST_PLACEHOLDER,
+    asset_handlers::asset_io_adapter::{read_c2pa_from_structure, MANIFEST_PLACEHOLDER},
     asset_io::{ReadSeek, ReadWriteSeek},
     claim::{ClaimAssetData, RemoteManifest},
     context::{Context, ProgressPhase},
     dynamic_assertion::{AsyncDynamicAssertion, DynamicAssertion, PartialClaim},
     error::{Error, Result},
+    log_item,
+    status_tracker::StatusTracker,
     store::Store,
     utils::xmp_inmemory_utils::{add_provenance, extract_provenance, remove_provenance, MIN_XMP},
     AsyncSigner, Signer,
@@ -89,12 +91,98 @@ impl ContainerHandler for OpaqueHandler {
 }
 
 /// Parse `input` with `handler`.
-pub(super) fn open_structure(
+pub(crate) fn open_structure(
     handler: Arc<dyn ContainerHandler>,
     input: &mut dyn ReadSeek,
 ) -> Result<Structure> {
     input.rewind()?;
     handler.parse(&mut &mut *input).map_err(asset_io_error)
+}
+
+impl Store {
+    /// [`load_jumbf_from_stream`](Self::load_jumbf_from_stream) for an asset
+    /// already parsed: its embedded store, or else the remote manifest its XMP
+    /// points to, with that URL.
+    #[async_generic(async_signature(
+        stream: &mut dyn ReadSeek,
+        structure: &Structure,
+        context: &Context,
+    ))]
+    pub(crate) fn load_jumbf_from_structure(
+        stream: &mut dyn ReadSeek,
+        structure: &Structure,
+        context: &Context,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        match read_c2pa_from_structure(structure, stream) {
+            Ok(manifest) => Ok((manifest, None)),
+            Err(Error::JumbfNotFound) => {
+                let mut input = &mut *stream;
+                let remote = structure
+                    .xmp(&mut input)
+                    .map_err(asset_io_error)?
+                    .and_then(|xmp| extract_provenance(&String::from_utf8_lossy(&xmp)));
+                match remote {
+                    Some(url) => {
+                        let manifest = if _sync {
+                            Self::handle_remote_manifest(&url, context)
+                        } else {
+                            Self::handle_remote_manifest_async(&url, context).await
+                        };
+                        manifest.map(|manifest| (manifest, Some(url)))
+                    }
+                    None => Err(Error::JumbfNotFound),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[async_generic(async_signature(
+        format: &str,
+        stream: &mut dyn ReadSeek,
+        structure: &Structure,
+        validation_log: &mut StatusTracker,
+        context: &Context,
+    ))]
+    pub(super) fn from_stream_asset_io(
+        format: &str,
+        stream: &mut dyn ReadSeek,
+        structure: &Structure,
+        validation_log: &mut StatusTracker,
+        context: &Context,
+    ) -> Result<Self> {
+        let loaded = if _sync {
+            Self::load_jumbf_from_structure(stream, structure, context)
+        } else {
+            Self::load_jumbf_from_structure_async(stream, structure, context).await
+        };
+        let (manifest, remote_url) = loaded.inspect_err(|error| {
+            log_item!("asset", "error loading file", "load_from_asset")
+                .failure_no_throw(validation_log, error);
+        })?;
+        stream.rewind()?;
+        let mut asset = ClaimAssetData::ParsedStream(stream, format, structure);
+        let mut store = if _sync {
+            Self::from_manifest_data_and_asset(
+                &manifest,
+                &mut asset,
+                validation_log,
+                context,
+                remote_url.is_none(),
+            )
+        } else {
+            Self::from_manifest_data_and_asset_async(
+                &manifest,
+                &mut asset,
+                validation_log,
+                context,
+                remote_url.is_none(),
+            )
+            .await
+        }?;
+        store.remote_url = remote_url;
+        Ok(store)
+    }
 }
 
 /// The plan for writing `structure` with `updates`. A value the container cannot
@@ -276,6 +364,35 @@ impl Store {
         signer: &dyn Signer,
         context: &Context,
     ) -> Result<Vec<u8>> {
+        if _sync {
+            self.sign_with_parsed_asset_io(format, input, None, output, signer, context)
+        } else {
+            self.sign_with_parsed_asset_io_async(format, input, None, output, signer, context)
+                .await
+        }
+    }
+
+    /// [`sign_with_asset_io`](Self::sign_with_asset_io) with `input` already
+    /// parsed by the context's container handler for `format`, if `parsed` is
+    /// given, so it is not parsed again.
+    #[async_generic(async_signature(
+        &mut self,
+        format: &str,
+        input: &mut dyn ReadSeek,
+        parsed: Option<Structure>,
+        output: &mut dyn ReadWriteSeek,
+        signer: &dyn AsyncSigner,
+        context: &Context,
+    ))]
+    pub(crate) fn sign_with_parsed_asset_io(
+        &mut self,
+        format: &str,
+        input: &mut dyn ReadSeek,
+        parsed: Option<Structure>,
+        output: &mut dyn ReadWriteSeek,
+        signer: &dyn Signer,
+        context: &Context,
+    ) -> Result<Vec<u8>> {
         let io = context.io();
         let handler = io.container_handler(format);
         if handler.is_none() && io.handler(format).is_some() {
@@ -310,10 +427,25 @@ impl Store {
         if update && claim_binding.is_some() {
             return Err(Error::UpdateManifestInvalid);
         }
+        // An update manifest must leave everything the parent's hard binding covers
+        // as it was (C2PA 11.3.3). Moving the store out of the asset (sidecar or
+        // remote) shifts the bytes after it, which breaks a positional binding such
+        // as a data hash. Only an embedded update is supported until that is
+        // checked against the binding of the manifest being updated.
+        if update && !embed {
+            return Err(Error::UpdateManifestInvalid);
+        }
 
         // An asset with no container handler is copied unchanged.
-        let handler = handler.unwrap_or_else(|| Arc::new(OpaqueHandler));
-        let structure = open_structure(handler, input)?;
+        let structure = match (handler, parsed) {
+            (Some(_), Some(structure)) => {
+                input.rewind()?;
+                structure
+            }
+            (handler, _) => {
+                open_structure(handler.unwrap_or_else(|| Arc::new(OpaqueHandler)), input)?
+            }
+        };
         let manifest_only = structure.container_id() == ::asset_io::containers::c2pa::ID;
         let xmp = provenance_xmp(&structure, input, remote_url.as_deref())?;
         // Any existing store is removed, and replaced by `store` if given.
@@ -606,7 +738,10 @@ impl Store {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+    use std::{
+        io::{self, Cursor, Read, Seek, SeekFrom, Write},
+        sync::Arc,
+    };
 
     use super::open_structure;
     use crate::{
@@ -647,13 +782,20 @@ mod tests {
         reads: Vec<(u64, usize)>,
         writes: Vec<(u64, usize)>,
         fail_writes: bool,
+        hashing: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl Read for TrackedOutput {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let offset = self.stream.position();
             let len = self.stream.read(buf)?;
-            self.reads.push((offset, len));
+            if self
+                .hashing
+                .as_ref()
+                .is_none_or(|hashing| hashing.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                self.reads.push((offset, len));
+            }
             Ok(len)
         }
     }
@@ -1097,6 +1239,8 @@ mod tests {
             "multiple",
             "collection",
             "update_with_binding",
+            "update_sidecar",
+            "update_remote",
             "pdf",
         ] {
             let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
@@ -1135,6 +1279,18 @@ mod tests {
                         .add_assertion(&DataHash::new("one", "sha256"))
                         .unwrap();
                 }
+                // Only an embedded update leaves the bytes the parent's binding
+                // covers where they were.
+                "update_sidecar" => {
+                    claim.set_update_manifest(true);
+                    claim.set_external_manifest();
+                }
+                "update_remote" => {
+                    claim.set_update_manifest(true);
+                    claim
+                        .set_remote_manifest("https://example.com/manifest.c2pa")
+                        .unwrap();
+                }
                 _ => {}
             }
             let (format, source): (&str, &[u8]) = match kind {
@@ -1170,8 +1326,11 @@ mod tests {
                 "pdf" => assert!(matches!(error, Error::UnsupportedType), "{kind}: {error}"),
                 "unknown_remote" => assert!(matches!(error, Error::XmpNotSupported), "{error}"),
                 "multiple" => assert!(matches!(error, Error::BadParam(_)), "{error}"),
-                "update_with_binding" => {
-                    assert!(matches!(error, Error::UpdateManifestInvalid), "{error}")
+                "update_with_binding" | "update_sidecar" | "update_remote" => {
+                    assert!(
+                        matches!(error, Error::UpdateManifestInvalid),
+                        "{kind}: {error}"
+                    )
                 }
                 _ => assert!(matches!(error, Error::NotImplemented(_)), "{kind}: {error}"),
             }
@@ -1451,6 +1610,244 @@ mod tests {
                 assert_eq!(media_boxes(&updated), media_boxes(&signed), "{format}");
             }
         }
+    }
+
+    /// Which save path signs: the direct one under test, or the legacy
+    /// `save_to_stream`, as a baseline.
+    #[derive(Clone, Copy)]
+    enum SavePath {
+        Direct,
+        Legacy,
+    }
+
+    /// Sign `source`, then add an update manifest to the result, both with `path`,
+    /// reading each result back with validation. The error names the step that
+    /// failed.
+    fn sign_then_update(
+        path: SavePath,
+        format: &str,
+        source: &[u8],
+        context: &Context,
+    ) -> Result<(), String> {
+        let signer = test_signer(SigningAlg::Ed25519);
+        let save = |mut store: Store, source: &[u8]| -> Result<Vec<u8>, String> {
+            let mut output = Cursor::new(Vec::new());
+            let saved = match path {
+                SavePath::Direct => store
+                    .save_to_stream_asset_io(format, &mut Cursor::new(source), &mut output, context)
+                    .map(|_| ()),
+                SavePath::Legacy => store
+                    .save_to_stream(
+                        format,
+                        &mut Cursor::new(source),
+                        &mut output,
+                        signer.as_ref(),
+                        context,
+                    )
+                    .map(|_| ()),
+            };
+            saved.map_err(|error| error.to_string())?;
+            Ok(output.into_inner())
+        };
+        let read = |bytes: &[u8]| -> Result<Store, String> {
+            let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+            let store =
+                Store::from_stream(format, Cursor::new(bytes), &mut report, &test_context())
+                    .map_err(|error| error.to_string())?;
+            if report.has_any_error() {
+                return Err(format!("{report:?}"));
+            }
+            Ok(store)
+        };
+
+        let signed = save(unsigned_store(context), source).map_err(|e| format!("sign: {e}"))?;
+        let parent_store = read(&signed).map_err(|e| format!("read signed: {e}"))?;
+        let parent = parent_store
+            .provenance_claim()
+            .ok_or("no provenance claim")?;
+
+        let mut claim = Claim::new("direct asset-io", Some("update_manifest"), 1);
+        let (jumbf, _) = Store::load_jumbf_from_stream(format, &mut Cursor::new(&signed), context)
+            .map_err(|e| format!("load parent: {e}"))?;
+        Store::load_ingredient_to_claim(&mut claim, &jumbf, None, context)
+            .map_err(|e| format!("load ingredient: {e}"))?;
+        let mut update = Store::from_jumbf_with_context(
+            &jumbf,
+            &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
+            context,
+        )
+        .map_err(|e| format!("load parent store: {e}"))?;
+        let hashes = update.get_manifest_box_hashes(parent);
+        let parent_uri = HashedUri::new(
+            parent_store.provenance_path().ok_or("no provenance path")?,
+            Some(parent.alg().to_string()),
+            &hashes.manifest_box_hash,
+        );
+        let ingredient = Ingredient::new_v2("parent", format)
+            .set_parent()
+            .set_c2pa_manifest_from_hashed_uri(Some(parent_uri));
+        claim
+            .add_assertion(&ingredient)
+            .map_err(|e| format!("add ingredient: {e}"))?;
+        update
+            .commit_update_manifest(claim)
+            .map_err(|e| format!("commit update: {e}"))?;
+
+        let updated = save(update, &signed).map_err(|e| format!("update: {e}"))?;
+        let read_back = read(&updated).map_err(|e| format!("read updated: {e}"))?;
+        let active = read_back
+            .provenance_claim()
+            .ok_or("no provenance claim after update")?;
+        if !active.update_manifest() {
+            return Err("the active manifest is not an update manifest".into());
+        }
+        Ok(())
+    }
+
+    /// Embedded update manifests across the containers: sign, add an update, and
+    /// validate, by the direct path and by the legacy path.
+    ///
+    /// The table is what works today, and it is the same for both paths: a container
+    /// the direct path cannot update is one the legacy path cannot either, so the
+    /// limit is in how its hard binding survives a larger store, not in this path.
+    /// A change either way fails the test, so a container that gains support is a
+    /// reason to mark it `true` here, and one that loses it is a regression. Run with
+    /// `--nocapture` to see each outcome.
+    ///
+    /// The ones that do not work fail in one of two ways.
+    ///
+    /// TIFF, DNG and PDF fail the check that the parent's exclusion matches where
+    /// the store is: the store is no longer where the parent's binding says. For PDF
+    /// the legacy writer rewrites the whole file when the store changes length.
+    ///
+    /// WebP, WAV, AVI and MP3 pass that check, so the store keeps its offset, but
+    /// bytes outside the store changed. For RIFF that is the size field at offset
+    /// 4, which the legacy handler's exclusions do not cover (C2PA 16.3.1.6 says
+    /// they should). The MP3 cause is likely the ID3 tag size but has not been
+    /// checked.
+    #[test]
+    fn direct_asset_io_update_manifests_across_containers() {
+        let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
+        let bmff = bmff_fixture();
+        // (name, format, source, whether an update manifest works)
+        let cases: &[(&str, &str, &[u8], bool)] = &[
+            ("jpeg", "image/jpeg", FIXTURES[0].1, true),
+            ("png", "image/png", FIXTURES[1].1, true),
+            ("bmff", "video/mp4", bmff.as_slice(), true),
+            (
+                "mp4",
+                "video/mp4",
+                include_bytes!("../../tests/fixtures/video1_no_manifest.mp4"),
+                true,
+            ),
+            ("svg", "image/svg+xml", FIXTURES[2].1, true),
+            (
+                "gif",
+                "image/gif",
+                include_bytes!("../../tests/fixtures/sample1.gif"),
+                true,
+            ),
+            (
+                "jxl",
+                "image/jxl",
+                include_bytes!("../../tests/fixtures/sample1.jxl"),
+                true,
+            ),
+            (
+                "m4a",
+                "audio/mp4",
+                include_bytes!("../../tests/fixtures/sample1.m4a"),
+                true,
+            ),
+            (
+                "avif",
+                "image/avif",
+                include_bytes!("../../tests/fixtures/sample1.avif"),
+                true,
+            ),
+            (
+                "heic",
+                "image/heic",
+                include_bytes!("../../tests/fixtures/sample1.heic"),
+                true,
+            ),
+            (
+                "heif",
+                "image/heif",
+                include_bytes!("../../tests/fixtures/sample1.heif"),
+                true,
+            ),
+            (
+                "mov",
+                "video/quicktime",
+                include_bytes!("../../tests/fixtures/c.mov"),
+                true,
+            ),
+            (
+                "pdf",
+                "application/pdf",
+                include_bytes!("../../tests/fixtures/basic.pdf"),
+                false,
+            ),
+            ("tiff", "image/tiff", FIXTURES[3].1, false),
+            (
+                "dng",
+                "image/x-adobe-dng",
+                include_bytes!("../../tests/fixtures/Foo.dng"),
+                false,
+            ),
+            (
+                "webp",
+                "image/webp",
+                include_bytes!("../../tests/fixtures/sample1.webp"),
+                false,
+            ),
+            (
+                "wav",
+                "audio/wav",
+                include_bytes!("../../tests/fixtures/sample1.wav"),
+                false,
+            ),
+            (
+                "avi",
+                "video/avi",
+                include_bytes!("../../tests/fixtures/test.avi"),
+                false,
+            ),
+            (
+                "mp3",
+                "audio/mpeg",
+                include_bytes!("../../tests/fixtures/sample1.mp3"),
+                false,
+            ),
+        ];
+
+        let describe = |result: &Result<(), String>| match result {
+            Ok(()) => "ok".to_string(),
+            Err(error) => {
+                let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("FAILS ({})", error.chars().take(110).collect::<String>())
+            }
+        };
+        let mut mismatches = Vec::new();
+        for &(name, format, source, works) in cases {
+            let direct = sign_then_update(SavePath::Direct, format, source, &context);
+            let legacy = sign_then_update(SavePath::Legacy, format, source, &context);
+            eprintln!(
+                "update manifest {name:<5} direct: {} legacy: {}",
+                describe(&direct),
+                describe(&legacy)
+            );
+            if direct.is_ok() != works || legacy.is_ok() != works {
+                mismatches.push(format!(
+                    "{name}: expected {}, direct {}, legacy {}",
+                    if works { "ok" } else { "to fail" },
+                    describe(&direct),
+                    describe(&legacy)
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     /// A signer's dynamic assertions are reserved before the manifest is sized,
@@ -2352,6 +2749,431 @@ mod tests {
     /// A JPEG container served under a format only a context registers.
     #[derive(Debug)]
     struct DirectOnlyJpeg(std::sync::Arc<dyn ::asset_io::container_api::ContainerHandler>);
+
+    #[derive(Debug)]
+    struct CountingContainer {
+        handler: Arc<dyn ::asset_io::container_api::ContainerHandler>,
+        parses: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ::asset_io::container_api::ContainerHandler for CountingContainer {
+        fn id(&self) -> &'static str {
+            self.handler.id()
+        }
+
+        fn formats(&self) -> &[::asset_io::container_api::FormatSpec] {
+            self.handler.formats()
+        }
+
+        fn parse_async(
+            self: Arc<Self>,
+            io: ::asset_io::container_api::Io,
+        ) -> ::asset_io::container_api::BoxFuture<'static, ::asset_io::Result<::asset_io::Structure>>
+        {
+            self.parses
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Arc::clone(&self.handler).parse_async(io)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn builder_sign_parses_the_source_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bmff = bmff_fixture_with_mdats(&[4096]);
+        for (format, source) in [FIXTURES[0], FIXTURES[1], ("video/mp4", bmff.as_slice())] {
+            let parses = Arc::new(AtomicUsize::new(0));
+            let context = test_context()
+                .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
+                .unwrap()
+                .with_io_handler(CountingContainer {
+                    handler: ::asset_io::HandlerRegistry::builtin()
+                        .handler(format)
+                        .unwrap()
+                        .clone(),
+                    parses: Arc::clone(&parses),
+                })
+                .into_shared();
+            let signer = test_signer(SigningAlg::Ed25519);
+            let edit = || {
+                let mut builder = crate::Builder::from_shared_context(&context);
+                builder.set_intent(crate::BuilderIntent::Edit);
+                builder
+            };
+
+            // The first edit has no parent manifest; the second validates one.
+            let mut first = Cursor::new(Vec::new());
+            edit()
+                .sign(
+                    signer.as_ref(),
+                    format,
+                    &mut Cursor::new(source),
+                    &mut first,
+                )
+                .unwrap();
+            assert_eq!(parses.swap(0, Ordering::SeqCst), 1, "{format}");
+
+            let mut second = Cursor::new(Vec::new());
+            edit()
+                .sign_async(
+                    crate::utils::test_signer::async_test_signer(SigningAlg::Ed25519).as_ref(),
+                    format,
+                    &mut Cursor::new(first.get_ref()),
+                    &mut second,
+                )
+                .await
+                .unwrap();
+            assert_eq!(parses.swap(0, Ordering::SeqCst), 1, "{format} with parent");
+
+            let reader = Reader::from_context(test_context())
+                .with_stream(format, Cursor::new(second.get_ref()))
+                .unwrap();
+            assert_ne!(
+                reader.validation_state(),
+                ValidationState::Invalid,
+                "{format}: {:?}",
+                reader.validation_status()
+            );
+            let parent = reader.active_manifest().unwrap().ingredients()[0].clone();
+            assert_eq!(
+                parent.validation_results().map(|r| r.validation_state()),
+                Some(ValidationState::Trusted),
+                "{format}: the parent's binding validates through the shared parse"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn direct_asset_io_reads_and_verifies_with_one_parse() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bmff = bmff_fixture_with_mdats(&[4096]);
+        for (format, source) in FIXTURES.into_iter().chain([("video/mp4", bmff.as_slice())]) {
+            for (prefer_box_hash, merkle) in [(false, false), (true, false), (false, true)] {
+                if merkle && format != "video/mp4" {
+                    continue;
+                }
+                let mut context = test_context()
+                    .with_signer(test_signer(SigningAlg::Ed25519))
+                    .with_settings(format!(
+                        r#"{{"builder":{{"prefer_box_hash":{prefer_box_hash}}},"verify":{{"verify_after_sign":false}}}}"#
+                    ))
+                    .unwrap();
+                if merkle {
+                    context = context
+                        .with_settings(r#"{"core":{"merkle_tree_chunk_size_in_kb":1}}"#)
+                        .unwrap();
+                }
+                let mut store = unsigned_store(&context);
+                if merkle {
+                    store = Store::from_context(&context);
+                    store
+                        .commit_claim(crate::utils::test::create_test_claim().unwrap())
+                        .unwrap();
+                }
+                let mut output = Cursor::new(Vec::new());
+                store
+                    .save_to_stream_asset_io(
+                        format,
+                        &mut Cursor::new(source),
+                        &mut output,
+                        &context,
+                    )
+                    .unwrap();
+
+                let handler = ::asset_io::HandlerRegistry::builtin()
+                    .handler(format)
+                    .unwrap()
+                    .clone();
+                let parses = Arc::new(AtomicUsize::new(0));
+                let read_context = || {
+                    test_context()
+                        .with_settings(r#"{"verify":{"verify_after_reading":true}}"#)
+                        .unwrap()
+                        .with_io_handler(CountingContainer {
+                            handler: Arc::clone(&handler),
+                            parses: Arc::clone(&parses),
+                        })
+                };
+                let reader = Reader::from_context(read_context())
+                    .with_stream(format, Cursor::new(output.get_ref()))
+                    .unwrap();
+                assert_ne!(
+                    reader.validation_state(),
+                    ValidationState::Invalid,
+                    "{format}, box hash: {prefer_box_hash}, merkle: {merkle}: {:?}",
+                    reader.validation_status()
+                );
+                assert_eq!(parses.swap(0, Ordering::SeqCst), 1, "{format}");
+
+                let reader = Reader::from_context(read_context())
+                    .with_stream_async(format, Cursor::new(output.get_ref()))
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    reader.validation_state(),
+                    ValidationState::Invalid,
+                    "{format}: {:?}",
+                    reader.validation_status()
+                );
+                assert_eq!(parses.load(Ordering::SeqCst), 1, "{format}");
+
+                if format == "image/tiff" {
+                    parses.store(0, Ordering::SeqCst);
+                    let reader = Reader::from_context(read_context())
+                        .with_stream("arw", Cursor::new(output.get_ref()))
+                        .unwrap();
+                    assert_ne!(
+                        reader.validation_state(),
+                        ValidationState::Invalid,
+                        "{:?}",
+                        reader.validation_status()
+                    );
+                    assert_eq!(parses.load(Ordering::SeqCst), 1, "read-only TIFF");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_hashes_payload_once_through_sink() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let source = bmff_fixture_with_mdats(&[128 * 1024, 192 * 1024]);
+        for merkle in [false, true] {
+            let mut context = test_context()
+                .with_signer(test_signer(SigningAlg::Ed25519))
+                .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
+                .unwrap();
+            if merkle {
+                context = context
+                    .with_settings(
+                        r#"{"core":{"merkle_tree_chunk_size_in_kb":1,"merkle_tree_max_proofs":3}}"#,
+                    )
+                    .unwrap();
+            }
+            let mut store = Store::from_context(&context);
+            store
+                .commit_claim(crate::utils::test::create_test_claim().unwrap())
+                .unwrap();
+            let mut output = Cursor::new(Vec::new());
+            store
+                .save_to_stream_asset_io(
+                    "video/mp4",
+                    &mut Cursor::new(&source),
+                    &mut output,
+                    &context,
+                )
+                .unwrap();
+            let structure = ::asset_io::containers::bmff::handler()
+                .parse(&mut output)
+                .unwrap();
+            let media: Vec<_> = structure
+                .segments()
+                .iter()
+                .filter(|segment| segment.name() == ::asset_io::Name::FourCC(*b"mdat"))
+                .map(|segment| segment.payload())
+                .collect();
+            assert_eq!(media.len(), 2);
+            let manifest: Vec<_> = structure
+                .c2pa_item()
+                .unwrap()
+                .unwrap()
+                .extents()
+                .map(|extent| extent.range())
+                .collect();
+            let hashing = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&hashing);
+            let context = test_context().with_progress_callback(move |phase, _, _| {
+                if phase == ProgressPhase::VerifyingAssetHash {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                true
+            });
+            let mut input = TrackedOutput {
+                stream: output,
+                hashing: Some(hashing),
+                ..Default::default()
+            };
+            let reader = Reader::from_context(context)
+                .with_stream("video/mp4", &mut input)
+                .unwrap();
+            assert_ne!(
+                reader.validation_state(),
+                ValidationState::Invalid,
+                "{:?}",
+                reader.validation_status()
+            );
+            for range in manifest {
+                assert!(
+                    input.reads.iter().all(|&(offset, len)| {
+                        offset >= range.end() || offset + len as u64 <= range.offset()
+                    }),
+                    "the sink must not read excluded manifest bytes"
+                );
+            }
+            for range in media {
+                let mut covered: Vec<_> = input
+                    .reads
+                    .iter()
+                    .filter_map(|&(offset, len)| {
+                        let start = offset.max(range.offset());
+                        let end = (offset + len as u64).min(range.end());
+                        (start < end).then_some((start, end))
+                    })
+                    .collect();
+                covered.sort_unstable();
+                let mut cursor = range.offset();
+                for (start, end) in covered {
+                    assert_eq!(
+                        start, cursor,
+                        "each media byte must reach the sink exactly once"
+                    );
+                    cursor = end;
+                }
+                assert_eq!(cursor, range.end());
+            }
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_sink_cancellation_is_propagated() {
+        for prefer_box_hash in [false, true] {
+            let context = test_context()
+                .with_signer(test_signer(SigningAlg::Ed25519))
+                .with_settings(format!(
+                    r#"{{"builder":{{"prefer_box_hash":{prefer_box_hash}}}}}"#
+                ))
+                .unwrap();
+            let mut store = unsigned_store(&context);
+            let mut output = Cursor::new(Vec::new());
+            store
+                .save_to_stream_asset_io(
+                    "image/png",
+                    &mut Cursor::new(FIXTURES[1].1),
+                    &mut output,
+                    &context,
+                )
+                .unwrap();
+            let context = test_context().with_progress_callback(|phase, step, _| {
+                phase != ProgressPhase::VerifyingAssetHash || step < 2
+            });
+            let error = Reader::from_context(context)
+                .with_stream("image/png", output)
+                .expect_err("the sink's progress callback cancels verification");
+            assert!(matches!(error, Error::OperationCancelled), "{error}");
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_remote_reference_uses_one_parse() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const URL: &str = "https://example.com/manifest.c2pa";
+        let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
+        let bmff = bmff_fixture();
+        for (format, source) in FIXTURES.into_iter().chain([("video/mp4", bmff.as_slice())]) {
+            let mut store = unsigned_store(&context);
+            store
+                .provenance_claim_mut()
+                .unwrap()
+                .set_remote_manifest(URL)
+                .unwrap();
+            let mut output = Cursor::new(Vec::new());
+            store
+                .save_to_stream_asset_io(format, &mut Cursor::new(source), &mut output, &context)
+                .unwrap();
+            let parses = Arc::new(AtomicUsize::new(0));
+            let context = test_context()
+                .with_settings(r#"{"verify":{"remote_manifest_fetch":false}}"#)
+                .unwrap()
+                .with_io_handler(CountingContainer {
+                    handler: ::asset_io::HandlerRegistry::builtin()
+                        .handler(format)
+                        .unwrap()
+                        .clone(),
+                    parses: Arc::clone(&parses),
+                });
+            let error = Reader::from_context(context)
+                .with_stream(format, output)
+                .expect_err("remote fetch is disabled");
+            assert!(matches!(error, Error::RemoteManifestUrl(ref url) if url == URL));
+            assert_eq!(parses.load(Ordering::SeqCst), 1, "{format}");
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_data_hash_detects_changes() {
+        for (format, source) in [FIXTURES[0], FIXTURES[1]] {
+            let context = test_context()
+                .with_signer(test_signer(SigningAlg::Ed25519))
+                .with_settings(r#"{"builder":{"prefer_box_hash":false}}"#)
+                .unwrap();
+            let mut store = unsigned_store(&context);
+            let mut output = Cursor::new(Vec::new());
+            store
+                .save_to_stream_asset_io(format, &mut Cursor::new(source), &mut output, &context)
+                .unwrap();
+            let claim = store.provenance_claim().unwrap();
+            assert_eq!(claim.data_hash_assertions().len(), 1, "{format}");
+            let signed = output.into_inner();
+            let state = |bytes: Vec<u8>| {
+                Reader::from_context(test_context())
+                    .with_stream(format, Cursor::new(bytes))
+                    .expect("signed asset reads")
+                    .validation_state()
+            };
+
+            assert_ne!(state(signed.clone()), ValidationState::Invalid, "{format}");
+
+            // Late in the file, past the manifest, in bytes the parser doesn't check.
+            let mut flipped = signed.clone();
+            let late = flipped.len() - 3;
+            flipped[late] ^= 1;
+            assert_eq!(state(flipped), ValidationState::Invalid, "{format} flipped");
+
+            let mut appended = signed;
+            appended.push(0);
+            assert_eq!(
+                state(appended),
+                ValidationState::Invalid,
+                "{format} appended"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_asset_io_read_rejects_tampered_asset_without_reparsing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let context = test_context().with_signer(test_signer(SigningAlg::Ed25519));
+        let mut store = unsigned_store(&context);
+        let mut output = Cursor::new(Vec::new());
+        store
+            .save_to_stream_asset_io(
+                "video/mp4",
+                &mut Cursor::new(bmff_fixture()),
+                &mut output,
+                &context,
+            )
+            .unwrap();
+        *output.get_mut().last_mut().unwrap() ^= 1;
+        let parses = Arc::new(AtomicUsize::new(0));
+        let context = test_context().with_io_handler(CountingContainer {
+            handler: ::asset_io::HandlerRegistry::builtin()
+                .handler("video/mp4")
+                .unwrap()
+                .clone(),
+            parses: Arc::clone(&parses),
+        });
+        let reader = Reader::from_context(context)
+            .with_stream("video/mp4", output)
+            .unwrap();
+        assert_eq!(reader.validation_state(), ValidationState::Invalid);
+        assert_eq!(parses.load(Ordering::SeqCst), 1);
+    }
 
     impl ::asset_io::container_api::ContainerHandler for DirectOnlyJpeg {
         fn id(&self) -> &'static str {
