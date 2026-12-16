@@ -250,9 +250,9 @@ impl SettingsValidate for TrustAnchor {
 
 /// Settings to configure the trust list.
 ///
-/// The removed PEM keys `trust_anchors` and `user_anchors` are still accepted, with a
-/// warning. Each replaces the manifest entries in `anchors` whose `trust_uri` is
-/// `system_anchors` or `user_anchors`; `null` removes them. Other unknown keys are an error.
+/// The deprecated PEM keys `trust_anchors` and `user_anchors` are accepted with a warning.
+/// Each replaces the manifest entries in `anchors` whose `trust_uri` is `system_anchors` or
+/// `user_anchors` respectively; `null` removes them. Any other unknown key is an error.
 #[cfg_attr(
     feature = "json_schema",
     derive(schemars::JsonSchema),
@@ -286,78 +286,62 @@ pub struct Trust {
     pub use_default_ekus: bool,
 }
 
-/// [`Trust`] plus the removed keys.
+/// [`Trust`] and its deprecated keys, for deserialization.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustRepr {
     anchors: Option<Vec<TrustAnchor>>,
     trust_config: Option<String>,
     use_default_ekus: bool,
-    #[serde(default, deserialize_with = "deserialize_legacy_pem")]
+    // `Some(None)` for `null`, so that `null` removes the entry.
+    #[serde(default, with = "serde_with::rust::double_option")]
     trust_anchors: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_legacy_pem")]
+    #[serde(default, with = "serde_with::rust::double_option")]
     user_anchors: Option<Option<String>>,
 }
 
-/// `null` gives `Some(None)`, unlike an absent key; an empty PEM is rejected.
-fn deserialize_legacy_pem<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<String>::deserialize(deserializer)? {
-        Some(pem) if pem.is_empty() => Err(serde::de::Error::custom(
-            "empty PEM string for a deprecated trust anchor key",
-        )),
-        pem => Ok(Some(pem)),
-    }
-}
-
+// Not `#[serde(try_from = "TrustRepr")]`: schemars would then publish the schema of `TrustRepr`.
 impl<'de> Deserialize<'de> for Trust {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let repr = TrustRepr::deserialize(deserializer)?;
-        let mut trust = Trust {
-            anchors: repr.anchors,
-            trust_config: repr.trust_config,
-            use_default_ekus: repr.use_default_ekus,
-        };
+        let mut anchors = repr.anchors;
         for (key, uri, pem) in [
-            ("trust.trust_anchors", "system_anchors", repr.trust_anchors),
-            ("trust.user_anchors", "user_anchors", repr.user_anchors),
+            ("trust_anchors", "system_anchors", repr.trust_anchors),
+            ("user_anchors", "user_anchors", repr.user_anchors),
         ] {
+            let Some(pem) = pem else { continue };
+            log::warn!("settings key `trust.{key}` is deprecated; add the PEM to `trust.anchors`");
+            if pem.as_deref() == Some("") {
+                return Err(serde::de::Error::custom(format!("`trust.{key}` is empty")));
+            }
+            if let Some(anchors) = &mut anchors {
+                anchors.retain(|a| {
+                    a.trust_kind != TrustListKind::Manifest || a.trust_uri.as_deref() != Some(uri)
+                });
+            }
             if let Some(pem) = pem {
-                trust.replace_legacy_anchors(key, uri, pem);
+                anchors.get_or_insert_with(Vec::new).push(TrustAnchor {
+                    trust_anchors: pem,
+                    trust_uri: Some(uri.to_string()),
+                    trust_kind: TrustListKind::Manifest,
+                    trust_config: None,
+                    allowed_list: None,
+                    trusted_ica_issuers: None,
+                });
             }
         }
-        Ok(trust)
+        Ok(Trust {
+            anchors,
+            trust_config: repr.trust_config,
+            use_default_ekus: repr.use_default_ekus,
+        })
     }
 }
 
 impl Trust {
-    /// Replaces the manifest anchors with `uri` by `pem`; `None` only removes them.
-    fn replace_legacy_anchors(&mut self, key: &str, uri: &str, pem: Option<String>) {
-        log::warn!("settings key `{key}` is deprecated; add the PEM to `trust.anchors`");
-        if let Some(anchors) = &mut self.anchors {
-            anchors.retain(|a| {
-                a.trust_kind != TrustListKind::Manifest || a.trust_uri.as_deref() != Some(uri)
-            });
-        }
-        if let Some(pem) = pem {
-            self.anchors.get_or_insert_with(Vec::new).push(TrustAnchor {
-                trust_anchors: pem,
-                trust_uri: Some(uri.to_string()),
-                trust_kind: TrustListKind::Manifest,
-                trust_config: None,
-                allowed_list: None,
-                trusted_ica_issuers: None,
-            });
-        }
-    }
-
     /// Clear the trusted ICA issuers from all trust anchors.
     #[allow(dead_code)]
     pub(crate) fn clear_trusted_ica_issuers(&mut self) {
@@ -1141,7 +1125,7 @@ impl Settings {
     /// The path uses dot notation to navigate nested structures.
     /// For example: "verify.verify_trust", "core.hash_alg", "builder.thumbnail.enabled"
     ///
-    /// Also accepts the removed `trust.trust_anchors` and `trust.user_anchors`; see [`Trust`].
+    /// Also accepts the deprecated `trust.trust_anchors` and `trust.user_anchors`; see [`Trust`].
     ///
     /// # Arguments
     ///
@@ -2133,7 +2117,7 @@ pub mod tests {
         );
     }
 
-    // A repeated legacy path replaces its entry; other kinds with that `trust_uri` stay.
+    // Setting a deprecated path again replaces its entry; other kinds with that `trust_uri` stay.
     #[test]
     fn test_with_value_replaces_legacy_trust_anchors() {
         const OLD: &str =
@@ -2191,7 +2175,7 @@ pub mod tests {
         }
     }
 
-    // Each API replaces or removes the `system_anchors` entry a legacy key set.
+    // Each API replaces or removes the `system_anchors` entry a deprecated key set.
     #[test]
     fn test_legacy_trust_anchors_across_apis() {
         const OLD: &str =
