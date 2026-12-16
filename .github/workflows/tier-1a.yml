@@ -31,6 +31,8 @@ on:
   push:
     branches:
       - main
+      # Keep coverage baselines for PRs targeting long-running feature branches.
+      - 'feature/*'
       - stable
       - 'v0.*'
       - '*-rc*'
