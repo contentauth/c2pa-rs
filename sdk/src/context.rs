@@ -520,6 +520,15 @@ impl Context {
         self.unscheduled_resolver()
     }
 
+    /// Returns the sync resolver set with [`with_resolver`](Self::with_resolver), or `None` when
+    /// this context uses the default resolver.
+    pub fn custom_resolver(&self) -> Option<Arc<dyn SyncHttpResolver>> {
+        match &self.sync_resolver_state {
+            SyncResolverState::Custom(resolver) => Some(resolver.clone()),
+            SyncResolverState::Default(_) => None,
+        }
+    }
+
     fn unscheduled_resolver(&self) -> Arc<dyn SyncHttpResolver> {
         let resolver = match &self.sync_resolver_state {
             SyncResolverState::Custom(resolver) => resolver.clone(),
@@ -588,6 +597,15 @@ impl Context {
             resolver,
             self.http_request_timeout(),
         ))
+    }
+
+    /// Returns the async resolver set with [`with_resolver_async`](Self::with_resolver_async), or
+    /// `None` when this context uses the default resolver.
+    pub fn custom_resolver_async(&self) -> Option<Arc<dyn AsyncHttpResolver>> {
+        match &self.async_resolver_state {
+            AsyncResolverState::Custom(resolver) => Some(resolver.clone()),
+            AsyncResolverState::Default(_) => None,
+        }
     }
 
     /// Routes this context's HTTP requests through `scheduler`'s worker threads.
@@ -975,6 +993,13 @@ impl Context {
     /// fraction.  See [`ProgressCallbackFunc`] for the full semantics.
     pub(crate) fn check_progress(&self, phase: ProgressPhase, step: u32, total: u32) -> Result<()> {
         log::info!("progress: phase={phase:?} step={step}/{total}");
+        self.report_progress(phase, step, total)
+    }
+
+    /// Reports progress of an operation that runs on another context to this context's
+    /// [`ProgressCallbackFunc`], if any. Returns [`Error::OperationCancelled`] if the callback
+    /// returns `false` or this context is cancelled.
+    pub fn report_progress(&self, phase: ProgressPhase, step: u32, total: u32) -> Result<()> {
         if let Some(cb) = self.progress_callback.as_deref() {
             if !cb(phase, step, total) {
                 return Err(Error::OperationCancelled);
@@ -1436,6 +1461,19 @@ mod tests {
         let mut buffer = Vec::new();
         body.read_to_end(&mut buffer).unwrap();
         assert_eq!(buffer, b"mock response");
+    }
+
+    #[test]
+    fn test_custom_resolver_is_none_until_set() {
+        let context = Context::new();
+        assert!(context.custom_resolver().is_none());
+        assert!(context.custom_resolver_async().is_none());
+
+        let context = context
+            .with_resolver(Context::new().resolver())
+            .with_resolver_async(Context::new().resolver_async());
+        assert!(context.custom_resolver().is_some());
+        assert!(context.custom_resolver_async().is_some());
     }
 
     #[test]

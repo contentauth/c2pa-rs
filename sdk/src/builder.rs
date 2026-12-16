@@ -1548,7 +1548,8 @@ impl Builder {
     pub fn with_archive(self, stream: impl Read + Seek + Send) -> Result<Self> {
         let mut stream = stream;
         // A legacy ZIP archive that loads must still pass the claim version check.
-        if let Ok(builder) = Self::old_from_archive(&mut stream) {
+        if let Ok(mut builder) = Self::old_from_archive(&mut stream) {
+            builder.context = self.context;
             builder.check_claim_version()?;
             return Ok(builder);
         }
@@ -12031,6 +12032,15 @@ mod tests {
             Some("Test Old Format".to_string())
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_archive_keeps_the_context() -> Result<()> {
+        let context = Context::new().into_shared();
+        let archive = std::fs::File::open("tests/fixtures/old_format_archive.zip")?;
+        let builder = Builder::from_shared_context(&context).with_archive(archive)?;
+        assert!(Arc::ptr_eq(builder.context(), &context));
         Ok(())
     }
 

@@ -1303,6 +1303,9 @@ impl Claim {
 
                                 continue;
                             }
+                            Err(Error::OperationCancelled) => {
+                                return Err(Error::OperationCancelled)
+                            }
                             Err(e) => {
                                 if Self::verify_multi_asset_hash(
                                     claim,
@@ -1449,6 +1452,7 @@ impl Claim {
 
                             continue;
                         }
+                        Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
                         Err(e) => {
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
@@ -1572,6 +1576,7 @@ impl Claim {
 
                             continue;
                         }
+                        Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
                         Err(e) => {
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
