@@ -177,12 +177,13 @@ pub(crate) fn parse_and_validate_sigtst(
 ///
 /// [`TimeStampProvider`]: crate::crypto::time_stamp::TimeStampProvider
 /// [`AsyncTimeStampProvider`]: crate::crypto::time_stamp::AsyncTimeStampProvider
+#[cfg(test)]
 #[async_generic(
     async_signature(
         ts_provider: &dyn AsyncCoseSigner,
         data: &[u8],
         p_header: &ProtectedHeader,
-        mut header_builder: HeaderBuilder,
+        header_builder: HeaderBuilder,
         tss: TimeStampStorage,
         context: &crate::Context,
     ))]
@@ -190,16 +191,38 @@ pub(crate) fn add_sigtst_header(
     ts_provider: &dyn CoseSigner,
     data: &[u8],
     p_header: &ProtectedHeader,
-    mut header_builder: HeaderBuilder,
+    header_builder: HeaderBuilder,
     tss: TimeStampStorage,
     context: &crate::Context,
 ) -> Result<HeaderBuilder, CoseError> {
     let sd = countersignature_input(p_header, data);
 
-    let maybe_cts = if _sync {
-        ts_provider.send_time_stamp_request(&sd, context)
+    if _sync {
+        request_sigtst_header(ts_provider, &sd, header_builder, tss, context)
     } else {
-        ts_provider.send_time_stamp_request(&sd, context).await
+        request_sigtst_header_async(ts_provider, &sd, header_builder, tss, context).await
+    }
+}
+
+/// Invoke the timestamp provider with an already encoded CounterSignature input.
+#[async_generic(async_signature(
+    ts_provider: &dyn AsyncCoseSigner,
+    message: &[u8],
+    mut header_builder: HeaderBuilder,
+    tss: TimeStampStorage,
+    context: &crate::Context,
+))]
+pub(crate) fn request_sigtst_header(
+    ts_provider: &dyn CoseSigner,
+    message: &[u8],
+    mut header_builder: HeaderBuilder,
+    tss: TimeStampStorage,
+    context: &crate::Context,
+) -> Result<HeaderBuilder, CoseError> {
+    let maybe_cts = if _sync {
+        ts_provider.send_time_stamp_request(message, context)
+    } else {
+        ts_provider.send_time_stamp_request(message, context).await
     };
 
     if let Some(cts) = maybe_cts {

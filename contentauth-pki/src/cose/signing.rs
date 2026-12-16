@@ -11,6 +11,8 @@
 // specific language governing permissions and limitations under
 // each license.
 
+//! Deterministic signing preparation and host-driven orchestration.
+
 use c2pa_raw_crypto::{
     ec_utils::{der_to_p1363, ec_curve_from_public_key_der, parse_ec_der_sig},
     RawSignerError, SigningAlg,
@@ -24,6 +26,8 @@ use thiserror::Error;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::cose::{certificate_chain, CertificateHeaderPolicy, VerificationError};
+
+pub mod workflow;
 
 /// Content type carried in a certificate-backed signing header.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,16 +95,7 @@ impl SigningHeader {
         certificates: Vec<Vec<u8>>,
         content_type: Option<ContentType>,
     ) -> Result<Self, SigningError> {
-        let algorithm_label = match algorithm {
-            SigningAlg::Ps256 => iana::Algorithm::PS256,
-            SigningAlg::Ps384 => iana::Algorithm::PS384,
-            SigningAlg::Ps512 => iana::Algorithm::PS512,
-            SigningAlg::Es256 => iana::Algorithm::ES256,
-            SigningAlg::Es384 => iana::Algorithm::ES384,
-            SigningAlg::Es512 => iana::Algorithm::ES512,
-            SigningAlg::Ed25519 => iana::Algorithm::EdDSA,
-            _ => return Err(SigningError::UnsupportedSigningAlgorithm),
-        };
+        let algorithm_label = algorithm_label(algorithm)?;
 
         let certificates = match certificates.len() {
             1 => Value::Bytes(certificates[0].clone()),
@@ -194,6 +189,19 @@ impl SigningHeader {
             .ok_or(SigningError::InvalidEcSignatureFormat)?;
 
         Ok(der_to_p1363(&signature, curve.p1363_sig_len())?)
+    }
+}
+
+fn algorithm_label(algorithm: SigningAlg) -> Result<iana::Algorithm, SigningError> {
+    match algorithm {
+        SigningAlg::Ps256 => Ok(iana::Algorithm::PS256),
+        SigningAlg::Ps384 => Ok(iana::Algorithm::PS384),
+        SigningAlg::Ps512 => Ok(iana::Algorithm::PS512),
+        SigningAlg::Es256 => Ok(iana::Algorithm::ES256),
+        SigningAlg::Es384 => Ok(iana::Algorithm::ES384),
+        SigningAlg::Es512 => Ok(iana::Algorithm::ES512),
+        SigningAlg::Ed25519 => Ok(iana::Algorithm::EdDSA),
+        _ => Err(SigningError::UnsupportedSigningAlgorithm),
     }
 }
 
@@ -315,6 +323,14 @@ impl UnprotectedHeader {
     /// Construct an empty unprotected header.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Encode the unverified metadata as a COSE header map.
+    pub fn to_cbor(&self) -> Result<Vec<u8>, SigningError> {
+        self.header
+            .clone()
+            .to_vec()
+            .map_err(|error| SigningError::CborGenerationError(error.to_string()))
     }
 
     /// Decode one complete COSE header map using the existing structural rules.

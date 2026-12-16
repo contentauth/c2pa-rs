@@ -18,10 +18,12 @@
 //! certificate issuance, profile validity, trust, time, or application acceptance.
 //! In particular, unprotected headers (including timestamps and revocation data)
 //! are never authenticated by Sign1 verification. Hosts select header policy and
-//! retain all C2PA/CAWG orchestration and reporting. [`SigningHeader`] prepares a
+//! retain C2PA/CAWG acceptance policy and reporting. [`SigningHeader`] prepares a
 //! [`SigningRequest`]; attaching a host-produced signature yields a context-bound
 //! [`PreparedSignature`] for envelope encoding, not cryptographic validity.
-//! Signer invocation remains host-side. This is not a general-purpose COSE environment.
+//! [`signing::workflow`] orders explicit host interactions for signing and evidence
+//! collection; signer invocation remains host-side. This is not a general-purpose
+//! COSE environment.
 //!
 //! We intend to replace the internal `coset` codec with `c2pa_cbor::cose`.
 //! Its current parser applies header-policy checks before the SDK can preserve
@@ -65,7 +67,7 @@ use x509_parser::{der_parser::oid, oid_registry::Oid, x509::AlgorithmIdentifier}
 use crate::x509::certificate::ParsedCertificate;
 
 pub mod headers;
-mod signing;
+pub mod signing;
 
 pub use signing::{
     ContentType, PayloadStorage, PreparedSignature, SigningError, SigningHeader, SigningRequest,
