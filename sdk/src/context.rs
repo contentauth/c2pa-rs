@@ -489,12 +489,12 @@ impl Context {
     ///
     /// let mut settings = Settings::default();
     /// settings.verify.verify_after_sign = false;
-    /// let context = shared.clone_with_settings(settings);
+    /// let context = shared.derive_context(settings);
     ///
     /// assert!(!context.settings().verify.verify_after_sign);
     /// assert!(context.progress_callback().is_some());
     /// ```
-    pub fn clone_with_settings(&self, settings: Settings) -> Self {
+    pub fn derive_context(&self, settings: Settings) -> Self {
         Self {
             settings,
             sync_resolver_state: match &self.sync_resolver_state {
@@ -1026,8 +1026,8 @@ impl Context {
         self.progress_callback.clone()
     }
 
-    /// Request cancellation of any in-progress operation on this context, including its clones
-    /// made with [`clone_with_settings`](Self::clone_with_settings).
+    /// Request cancellation of any in-progress operation on this context, including contexts
+    /// derived with [`derive_context`](Self::derive_context).
     ///
     /// This is thread-safe and may be called from any thread that holds an
     /// `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
@@ -1545,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_with_settings_keeps_everything_but_the_settings() {
+    fn test_derive_context_keeps_everything_but_the_settings() {
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
         let calls = Arc::new(AtomicU32::new(0));
@@ -1557,7 +1557,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.verify.verify_after_sign = !source.settings().verify.verify_after_sign;
 
-        let derived = source.clone_with_settings(settings.clone());
+        let derived = source.derive_context(settings.clone());
 
         assert_eq!(derived.settings(), &settings);
         assert_ne!(source.settings(), &settings);
@@ -1575,10 +1575,10 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_with_settings_shares_cancellation_with_its_source() {
+    fn test_derive_context_shares_cancellation_with_its_source() {
         let source = Context::new();
-        let first = source.clone_with_settings(Settings::default());
-        let second = first.clone_with_settings(Settings::default());
+        let first = source.derive_context(Settings::default());
+        let second = first.derive_context(Settings::default());
 
         second.cancel();
         assert!(source.is_cancelled());
@@ -1589,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_with_settings_rebuilds_the_signer_and_resolver_from_the_settings() {
+    fn test_derive_context_rebuilds_the_signer_and_resolver_from_the_settings() {
         let source = Context {
             settings: Settings::default(),
             sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
@@ -1607,7 +1607,7 @@ mod tests {
 
         let mut settings = crate::utils::test::test_settings();
         settings.core.allowed_network_hosts = Some(Vec::new());
-        let derived = source.clone_with_settings(settings);
+        let derived = source.derive_context(settings);
 
         assert!(derived.signer().is_ok());
         let request = Request::get("https://example.com/").body(vec![]).unwrap();
@@ -2348,7 +2348,7 @@ mod tests {
                         .with_request_scheduler(scheduler()),
                 );
                 let context = if derived {
-                    Arc::new(source.clone_with_settings(Settings::default()))
+                    Arc::new(source.derive_context(Settings::default()))
                 } else {
                     Arc::clone(&source)
                 };
