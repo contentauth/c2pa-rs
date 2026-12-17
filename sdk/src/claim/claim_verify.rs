@@ -72,6 +72,8 @@ pub enum ClaimAssetData<'a> {
     Path(&'a Path),
     Bytes(&'a [u8], &'a str),
     Stream(&'a mut dyn ReadSeek, &'a str),
+    #[cfg(feature = "unstable_asset_io")]
+    ParsedStream(&'a mut dyn ReadSeek, &'a str, &'a ::asset_io::Structure),
     StreamFragment(&'a mut dyn ReadSeek, &'a mut dyn ReadSeek, &'a str),
     #[cfg(feature = "file_io")]
     StreamFragments(&'a mut dyn ReadSeek, &'a Vec<std::path::PathBuf>, &'a str),
@@ -88,6 +90,8 @@ impl ClaimAssetData<'_> {
             | ClaimAssetData::StreamFragment(_, _, asset_type) => Some((*asset_type).to_owned()),
             #[cfg(feature = "file_io")]
             ClaimAssetData::StreamFragments(_, _, asset_type) => Some((*asset_type).to_owned()),
+            #[cfg(feature = "unstable_asset_io")]
+            ClaimAssetData::ParsedStream(_, asset_type, _) => Some((*asset_type).to_owned()),
         }
     }
 }
@@ -101,7 +105,7 @@ pub(crate) const ALLOWED_UPDATE_MANIFEST_ACTIONS: [&str; 4] = [
 
 /// Per C2PA 15.12, the exclusion range containing the manifest store must hold only
 /// the manifest store and padding. `manifest_store_range` is the manifest's real
-/// location, found independently by re-parsing the asset; a legitimate exclusion
+/// location, found independently from the asset's structure; a legitimate exclusion
 /// covers exactly it. A mismatch means the exclusion covers non-manifest bytes -- a
 /// detached manifest applied to an unrelated asset, or content injected into the
 /// space freed by shrinking the manifest.
@@ -1276,6 +1280,14 @@ impl Claim {
                                     Some(claim.alg()),
                                     &mut cb,
                                 ),
+                            #[cfg(feature = "unstable_asset_io")]
+                            ClaimAssetData::ParsedStream(stream_data, _, structure) => dh
+                                .verify_structure_hash(
+                                    *stream_data,
+                                    structure,
+                                    Some(claim.alg()),
+                                    context,
+                                ),
                             _ => return Err(Error::UnsupportedType), /* this should never happen (coding error) */
                         };
 
@@ -1423,6 +1435,14 @@ impl Claim {
                                 Some(claim.alg()),
                                 &mut cb,
                             ),
+                        #[cfg(feature = "unstable_asset_io")]
+                        ClaimAssetData::ParsedStream(stream_data, _, structure) => dh
+                            .verify_structure_hash(
+                                *stream_data,
+                                structure,
+                                Some(claim.alg()),
+                                context,
+                            ),
                         ClaimAssetData::StreamFragment(initseg_data, fragment_data, _) => dh
                             .verify_stream_segment_with_progress(
                                 *initseg_data,
@@ -1532,6 +1552,14 @@ impl Claim {
                                 &mut cb,
                             )
                         }
+                        #[cfg(feature = "unstable_asset_io")]
+                        ClaimAssetData::ParsedStream(stream_data, _, structure) => bh
+                            .verify_structure_hash(
+                                *stream_data,
+                                structure,
+                                Some(claim.alg()),
+                                context,
+                            ),
                         ClaimAssetData::Stream(stream_data, asset_type) => {
                             let box_hash_processor = context
                                 .io()

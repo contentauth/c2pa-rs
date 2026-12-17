@@ -35,11 +35,6 @@ use crate::{
 
 const VERSION: u32 = 1;
 
-/// The newer `trust.anchors` field and the deprecated `trust.trust_anchors` /
-/// `trust.user_anchors` fields, as extracted from an overlay JSON value by
-/// [`Settings::take_trust_anchor_overlay_fields`].
-type LegacyTrustAnchorFields = (Option<Vec<TrustAnchor>>, Option<String>, Option<String>);
-
 /// Maximum recursion depth for JSON merging.
 const MERGE_MAX_DEPTH: usize = 64;
 
@@ -254,12 +249,16 @@ impl SettingsValidate for TrustAnchor {
 }
 
 /// Settings to configure the trust list.
+///
+/// The deprecated PEM keys `trust_anchors` and `user_anchors` are accepted with a warning.
+/// Each replaces the manifest entries in `anchors` whose `trust_uri` is `system_anchors` or
+/// `user_anchors` respectively; `null` removes them. Any other unknown key is an error.
 #[cfg_attr(
     feature = "json_schema",
     derive(schemars::JsonSchema),
     schemars(default)
 )]
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Trust {
     /// This option contains the set of trust anchors used to validate certificates.
     pub anchors: Option<Vec<TrustAnchor>>,
@@ -285,6 +284,61 @@ pub struct Trust {
     ///
     /// The default value is true.
     pub use_default_ekus: bool,
+}
+
+/// [`Trust`] and its deprecated keys, for deserialization.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustRepr {
+    anchors: Option<Vec<TrustAnchor>>,
+    trust_config: Option<String>,
+    use_default_ekus: bool,
+    // `Some(None)` for `null`, so that `null` removes the entry.
+    #[serde(default, with = "serde_with::rust::double_option")]
+    trust_anchors: Option<Option<String>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    user_anchors: Option<Option<String>>,
+}
+
+// Not `#[serde(try_from = "TrustRepr")]`: schemars would then publish TrustRepr schema.
+impl<'de> Deserialize<'de> for Trust {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let repr = TrustRepr::deserialize(deserializer)?;
+        let mut anchors = repr.anchors;
+        for (key, uri, pem) in [
+            ("trust_anchors", "system_anchors", repr.trust_anchors),
+            ("user_anchors", "user_anchors", repr.user_anchors),
+        ] {
+            let Some(pem) = pem else { continue };
+            log::warn!("settings key `trust.{key}` is deprecated; add the PEM to `trust.anchors`");
+            if pem.as_deref() == Some("") {
+                return Err(serde::de::Error::custom(format!("`trust.{key}` is empty")));
+            }
+            if let Some(anchors) = &mut anchors {
+                anchors.retain(|a| {
+                    a.trust_kind != TrustListKind::Manifest || a.trust_uri.as_deref() != Some(uri)
+                });
+            }
+            if let Some(pem) = pem {
+                anchors.get_or_insert_with(Vec::new).push(TrustAnchor {
+                    trust_anchors: pem,
+                    trust_uri: Some(uri.to_string()),
+                    trust_kind: TrustListKind::Manifest,
+                    trust_config: None,
+                    allowed_list: None,
+                    trusted_ica_issuers: None,
+                });
+            }
+        }
+        Ok(Trust {
+            anchors,
+            trust_config: repr.trust_config,
+            use_default_ekus: repr.use_default_ekus,
+        })
+    }
 }
 
 impl Trust {
@@ -1045,144 +1099,33 @@ impl Settings {
         let mut merged =
             serde_json::to_value(self).map_err(|err| Error::OtherError(Box::new(err)))?;
 
-        // Remove any trust anchor settings that will be manually merged since
-        // `merge_json` does not handle arrays.
-        let (new_anchors, legacy_trust_anchors, legacy_user_anchors) =
-            Self::take_trust_anchor_overlay_fields(&mut overlay)?;
+        // `merge_json` replaces arrays, so new `trust.anchors` are added to the existing ones.
+        if let (Some(Value::Array(new)), Some(Value::Array(existing))) = (
+            overlay.pointer_mut("/trust/anchors"),
+            merged.pointer("/trust/anchors"),
+        ) {
+            new.splice(0..0, existing.iter().cloned());
+        }
 
         merge_json(&mut merged, overlay);
 
         let mut settings: Settings =
             serde_json::from_value(merged).map_err(|err| Error::BadParam(err.to_string()))?;
+        if let Some(anchors) = &mut settings.trust.anchors {
+            let mut seen = HashSet::new();
+            anchors.retain(|a| seen.insert(a.clone()));
+        }
         settings.validate()?;
 
-        Self::merge_legacy_trust_anchors(
-            &mut settings,
-            new_anchors,
-            legacy_trust_anchors,
-            legacy_user_anchors,
-        )?;
-
         Ok(settings)
-    }
-
-    /// Takes the newer `trust.anchors` field and the deprecated
-    /// `trust.trust_anchors` / `trust.user_anchors` fields out of an overlay
-    /// JSON value, removing them from the overlay so that `merge_json` (which
-    /// does not handle arrays) does not clobber the existing values.
-    fn take_trust_anchor_overlay_fields(overlay: &mut Value) -> Result<LegacyTrustAnchorFields> {
-        let mut new_anchors = None;
-        let mut legacy_trust_anchors = None;
-        let mut legacy_user_anchors = None;
-
-        if let Some(overlay_map) = overlay.as_object_mut() {
-            if let Some(trust) = overlay_map.get_mut("trust").and_then(|t| t.as_object_mut()) {
-                if let Some(new_anchors_value) = trust.get_mut("anchors") {
-                    let v = new_anchors_value.take();
-                    new_anchors = serde_json::from_value(v)
-                        .map_err(|err| Error::OtherError(Box::new(err)))?;
-                }
-
-                if let Some(trust_anchors_value) = trust.get_mut("trust_anchors") {
-                    let v = trust_anchors_value.take();
-                    legacy_trust_anchors = serde_json::from_value(v)
-                        .map_err(|err| Error::OtherError(Box::new(err)))?;
-                }
-
-                if let Some(user_anchors_value) = trust.get_mut("user_anchors") {
-                    let v = user_anchors_value.take();
-                    legacy_user_anchors = serde_json::from_value(v)
-                        .map_err(|err| Error::OtherError(Box::new(err)))?;
-                }
-
-                // Remove so that these do not override existing values improperly.
-                if new_anchors.is_some() {
-                    trust.remove("anchors");
-                }
-                if legacy_trust_anchors.is_some() {
-                    trust.remove("trust_anchors");
-                }
-                if legacy_user_anchors.is_some() {
-                    trust.remove("user_anchors");
-                }
-            }
-        }
-
-        Ok((new_anchors, legacy_trust_anchors, legacy_user_anchors))
-    }
-
-    /// Merges the newer `trust.anchors` field and the deprecated
-    /// `trust.trust_anchors` / `trust.user_anchors` fields (as extracted by
-    /// [`Self::take_trust_anchor_overlay_fields`]) into `settings.trust.anchors`,
-    /// deduping and clearing the deprecated fields for backwards compatibility.
-    #[allow(deprecated)]
-    fn merge_legacy_trust_anchors(
-        settings: &mut Settings,
-        new_anchors: Option<Vec<TrustAnchor>>,
-        legacy_trust_anchors: Option<String>,
-        legacy_user_anchors: Option<String>,
-    ) -> Result<()> {
-        if new_anchors.is_none() && legacy_trust_anchors.is_none() && legacy_user_anchors.is_none()
-        {
-            return Ok(());
-        }
-
-        let mut unique = HashSet::new();
-
-        // Load existing anchors.
-        if let Some(existing_anchors) = settings.trust.anchors.take() {
-            unique.extend(existing_anchors);
-        }
-
-        // Load new_anchors.
-        if let Some(new_anchors) = new_anchors {
-            unique.extend(new_anchors);
-        }
-
-        // Load legacy trust_anchors.
-        if let Some(ta) = legacy_trust_anchors {
-            test_load_trust(ta.as_bytes())?;
-
-            // Add in those anchors to the anchors list for backwards compatibility.
-            let a = TrustAnchor {
-                trust_anchors: ta.clone(),
-                trust_uri: Some("system_anchors".to_string()),
-                trust_kind: TrustListKind::Manifest,
-                trust_config: None,
-                allowed_list: None,
-                trusted_ica_issuers: None,
-            };
-            a.validate()?;
-
-            unique.insert(a);
-        }
-
-        if let Some(ua) = legacy_user_anchors {
-            test_load_trust(ua.as_bytes())?;
-
-            // Add in those anchors to the anchors list for backwards compatibility.
-            let a = TrustAnchor {
-                trust_anchors: ua.clone(),
-                trust_uri: Some("user_anchors".to_string()),
-                trust_kind: TrustListKind::Manifest,
-                trust_config: None,
-                allowed_list: None,
-                trusted_ica_issuers: None,
-            };
-            a.validate()?;
-
-            unique.insert(a);
-        }
-
-        settings.trust.anchors = Some(unique.into_iter().collect());
-
-        Ok(())
     }
 
     /// Sets a value at the specified path in this Settings instance using the builder pattern.
     ///
     /// The path uses dot notation to navigate nested structures.
     /// For example: "verify.verify_trust", "core.hash_alg", "builder.thumbnail.enabled"
+    ///
+    /// Also accepts the deprecated `trust.trust_anchors` and `trust.user_anchors`; see [`Trust`].
     ///
     /// # Arguments
     ///
@@ -2172,5 +2115,71 @@ pub mod tests {
             has_system_trust_anchor,
             "Expected system trust anchor to be present"
         );
+    }
+
+    // Setting a deprecated path again replaces its entry. Other kinds with that `trust_uri` stay.
+    #[test]
+    fn test_set_value_replaces_legacy_trust_anchors() {
+        const OLD: &str =
+            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
+        const NEW: &str = include_str!("../../tests/fixtures/certs/es256.pub");
+
+        for (path, uri) in [
+            ("trust.trust_anchors", "system_anchors"),
+            ("trust.user_anchors", "user_anchors"),
+        ] {
+            let others: Vec<_> = [TrustListKind::TSA, TrustListKind::CAWG]
+                .into_iter()
+                .map(|trust_kind| TrustAnchor {
+                    trust_kind,
+                    trust_uri: Some(uri.to_string()),
+                    ..TrustAnchor::default()
+                })
+                .collect();
+            let mut settings = Settings::new()
+                .with_value("trust.anchors", serde_json::to_value(&others).unwrap())
+                .unwrap();
+            settings.set_value(path, OLD).unwrap();
+            settings.set_value(path, NEW).unwrap();
+
+            let anchors = settings.trust.anchors.as_ref().unwrap();
+            let migrated: Vec<_> = anchors
+                .iter()
+                .filter(|a| a.trust_kind == TrustListKind::Manifest)
+                .map(|a| a.trust_anchors.as_str())
+                .collect();
+            assert_eq!(migrated, [NEW], "{path}");
+            assert!(others.iter().all(|a| anchors.contains(a)), "{path}");
+
+            settings.set_value(path, Value::Null).unwrap();
+            let anchors = settings.trust.anchors.as_ref().unwrap();
+            assert!(
+                anchors
+                    .iter()
+                    .all(|a| a.trust_kind != TrustListKind::Manifest),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_with_value_rejects_empty_or_invalid_legacy_pem() {
+        for path in ["trust.trust_anchors", "trust.user_anchors"] {
+            let result = Settings::new().with_value(path, "");
+            assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
+            let result = Settings::new().with_value(path, "not a certificate");
+            assert!(matches!(result, Err(Error::CoseInvalidCert)), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn test_trust_rejects_unknown_keys_and_invalid_anchors() {
+        let result = Settings::new().with_value("trust.trust_anchor", "typo");
+        assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
+
+        let result = Settings::new().with_json(
+            r#"{ "trust": { "anchors": [{ "trust_anchors": "garbage", "trust_kind": "manifest" }] } }"#,
+        );
+        assert!(matches!(result, Err(Error::CoseInvalidCert)), "{result:?}");
     }
 }

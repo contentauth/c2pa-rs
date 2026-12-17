@@ -55,7 +55,7 @@ impl XmpInfo {
         Self::from_xmp(context.io().read_xmp(format, source))
     }
 
-    fn from_xmp(xmp: Option<String>) -> Self {
+    pub(crate) fn from_xmp(xmp: Option<String>) -> Self {
         // todo: do this in one pass through XMP
         let provenance = xmp.as_deref().and_then(extract_provenance);
         let document_id = xmp.as_deref().and_then(extract_document_id);

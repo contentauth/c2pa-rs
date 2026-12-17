@@ -127,6 +127,14 @@ use std::{
 use tempfile::{Builder, NamedTempFile};
 
 pub use crate::read_seek::{ReadSeek, ReadWriteSeek};
+
+/// An asset already parsed with asset-io, passed along so it is not parsed again.
+#[cfg(feature = "unstable_asset_io")]
+pub(crate) type ParsedAsset = ::asset_io::Structure;
+/// Without asset-io there is never a parsed asset to pass along.
+#[cfg(not(feature = "unstable_asset_io"))]
+pub(crate) enum ParsedAsset {}
+
 use crate::{
     error::Result,
     utils::{
@@ -276,6 +284,15 @@ pub trait AssetIO: Sync + Send {
         _asset_type: &str,
     ) -> Option<Arc<dyn ::asset_io::container_api::ContainerHandler>> {
         None
+    }
+
+    /// Returns the asset-io container for a direct read, including read-only formats.
+    #[cfg(feature = "unstable_asset_io")]
+    fn container_handler_for_read(
+        &self,
+        asset_type: &str,
+    ) -> Option<Arc<dyn ::asset_io::container_api::ContainerHandler>> {
+        self.container_handler(asset_type)
     }
 
     // -- File-based operations --
@@ -892,6 +909,14 @@ impl HandlerRegistry {
         format: &str,
     ) -> Option<Arc<dyn ::asset_io::container_api::ContainerHandler>> {
         self.handler(format)?.container_handler(format)
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    pub(crate) fn container_handler_for_read(
+        &self,
+        format: &str,
+    ) -> Option<Arc<dyn ::asset_io::container_api::ContainerHandler>> {
+        self.handler(format)?.container_handler_for_read(format)
     }
 
     /// Looks up the full [`AssetIO`] handler for the file extension of `asset_path`, if any.
