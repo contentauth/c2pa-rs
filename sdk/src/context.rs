@@ -127,19 +127,15 @@ enum AsyncResolverState {
     Default(OnceLock<Arc<dyn AsyncHttpResolver>>),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-type SharedSigner = Arc<dyn Signer + Send + Sync>;
-#[cfg(target_arch = "wasm32")]
-type SharedSigner = Arc<dyn Signer>;
-#[cfg(not(target_arch = "wasm32"))]
-type SharedAsyncSigner = Arc<dyn AsyncSigner + Send + Sync>;
-#[cfg(target_arch = "wasm32")]
-type SharedAsyncSigner = Arc<dyn AsyncSigner>;
+/// A [`Signer`] that is `Send + Sync` except on WASM.
+trait MaybeSendSyncSigner: Signer + MaybeSend + MaybeSync {}
+
+impl<T: Signer + MaybeSend + MaybeSync + ?Sized> MaybeSendSyncSigner for T {}
 
 /// Internal state for signer selection.
 enum SignerState {
     /// User-provided custom signer.
-    Custom(SharedSigner),
+    Custom(Arc<dyn MaybeSendSyncSigner>),
     /// Signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedSigner>>),
 }
@@ -147,7 +143,7 @@ enum SignerState {
 /// Internal state for async signer selection.
 enum AsyncSignerState {
     /// User-provided custom async signer.
-    Custom(SharedAsyncSigner),
+    Custom(Arc<dyn AsyncSigner>),
     /// Async signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedAsyncSigner>>),
 }
@@ -305,7 +301,7 @@ impl Default for Context {
             sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
             async_resolver_state: AsyncResolverState::Default(OnceLock::new()),
             #[cfg(test)]
-            signer: SignerState::Custom(Arc::from(crate::utils::test_signer::test_signer(
+            signer: SignerState::Custom(Arc::new(crate::utils::test_signer::test_signer(
                 crate::SigningAlg::Ps256,
             ))),
             #[cfg(not(test))]
