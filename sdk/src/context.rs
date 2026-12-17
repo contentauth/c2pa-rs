@@ -316,6 +316,32 @@ impl IntoSettings for serde_json::Value {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// ## Cloning
+///
+/// A clone shares the progress callback, custom signers and resolvers, request scheduler and
+/// cancellation. Cancelling either Context cancels both. The clone builds its signer and default
+/// resolvers from its own settings.
+///
+/// To run an operation with other settings:
+///
+/// ```
+/// # use c2pa::{settings::Settings, Context, Result};
+/// # fn main() -> Result<()> {
+/// let shared = Context::new()
+///     .with_progress_callback(|_, _, _| true)
+///     .into_shared();
+///
+/// let mut settings = Settings::default();
+/// settings.verify.verify_after_sign = false;
+/// let context = Context::clone(&shared).with_settings(settings)?;
+///
+/// assert!(!context.settings().verify.verify_after_sign);
+/// assert!(context.progress_callback().is_some());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
 pub struct Context {
     settings: Settings,
     sync_resolver_state: SyncResolverState,
@@ -499,50 +525,6 @@ impl Context {
     /// ```
     pub fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
-    }
-
-    /// Creates a new Context that uses `settings` and keeps everything else this Context is
-    /// configured with. This Context does not change.
-    ///
-    /// Use it to run an operation with different settings while still reporting progress to the
-    /// same callback and stopping on the same cancellation.
-    ///
-    /// `settings` replace the current settings; they are not merged. The new Context:
-    /// - shares the progress callback, custom signers, custom HTTP resolvers, request scheduler
-    ///   and cancellation: cancelling either Context cancels both,
-    /// - starts with a copy of the custom IO handlers,
-    /// - builds its signer and default HTTP resolvers from `settings` when no custom ones are set.
-    ///
-    /// As for any Context, `settings` do not restrict custom HTTP resolvers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use c2pa::{settings::Settings, Context};
-    /// let shared = Context::new()
-    ///     .with_progress_callback(|_, _, _| true)
-    ///     .into_shared();
-    ///
-    /// let mut settings = Settings::default();
-    /// settings.verify.verify_after_sign = false;
-    /// let context = shared.derive_context(settings);
-    ///
-    /// assert!(!context.settings().verify.verify_after_sign);
-    /// assert!(context.progress_callback().is_some());
-    /// ```
-    pub fn derive_context(&self, settings: Settings) -> Self {
-        Self {
-            settings,
-            sync_resolver_state: self.sync_resolver_state.clone(),
-            async_resolver_state: self.async_resolver_state.clone(),
-            signer: self.signer.clone(),
-            async_signer: self.async_signer.clone(),
-            progress_callback: self.progress_callback.clone(),
-            cancel_token: self.cancel_token.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            scheduler: self.scheduler.clone(),
-            io: self.io.clone(),
-        }
     }
 
     /// Configure this Context with a custom synchronous HTTP resolver.
@@ -1046,8 +1028,7 @@ impl Context {
         self.progress_callback.clone()
     }
 
-    /// Request cancellation of any in-progress operation on this context, including contexts
-    /// derived with [`derive_context`](Self::derive_context).
+    /// Request cancellation of any in-progress operation on this context and its clones.
     ///
     /// This is thread-safe and may be called from any thread that holds an
     /// `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
@@ -1565,7 +1546,7 @@ mod tests {
     }
 
     #[test]
-    fn test_derive_context_keeps_everything_but_the_settings() {
+    fn test_clone_keeps_everything_but_replaced_settings() {
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
         let calls = Arc::new(AtomicU32::new(0));
@@ -1577,28 +1558,28 @@ mod tests {
         let mut settings = Settings::default();
         settings.verify.verify_after_sign = !source.settings().verify.verify_after_sign;
 
-        let derived = source.derive_context(settings.clone());
+        let cloned = Context::clone(&source).with_settings(&settings).unwrap();
 
-        assert_eq!(derived.settings(), &settings);
+        assert_eq!(cloned.settings(), &settings);
         assert_ne!(source.settings(), &settings);
-        assert!(derived.custom_resolver().is_some());
+        assert!(cloned.custom_resolver().is_some());
         assert!(std::ptr::addr_eq(
-            derived.signer().unwrap(),
+            cloned.signer().unwrap(),
             source.signer().unwrap()
         ));
-        assert!(derived.check_progress(ProgressPhase::Reading, 1, 1).is_ok());
+        assert!(cloned.check_progress(ProgressPhase::Reading, 1, 1).is_ok());
         assert!(matches!(
-            derived.check_progress(ProgressPhase::Reading, 2, 2),
+            cloned.check_progress(ProgressPhase::Reading, 2, 2),
             Err(Error::OperationCancelled)
         ));
         assert_eq!(calls.load(SeqCst), 2);
     }
 
     #[test]
-    fn test_derive_context_shares_cancellation_with_its_source() {
+    fn test_clone_shares_cancellation() {
         let source = Context::new();
-        let first = source.derive_context(Settings::default());
-        let second = first.derive_context(Settings::default());
+        let first = source.clone();
+        let second = first.clone();
 
         second.cancel();
         assert!(source.is_cancelled());
@@ -1609,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn test_derive_context_rebuilds_the_signer_and_resolver_from_the_settings() {
+    fn test_clone_rebuilds_the_signer_and_resolver_from_its_settings() {
         let source = Context {
             settings: Settings::default(),
             sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
@@ -1627,12 +1608,12 @@ mod tests {
 
         let mut settings = crate::utils::test::test_settings();
         settings.core.allowed_network_hosts = Some(Vec::new());
-        let derived = source.derive_context(settings);
+        let cloned = source.clone().with_settings(settings).unwrap();
 
-        assert!(derived.signer().is_ok());
+        assert!(cloned.signer().is_ok());
         let request = Request::get("https://example.com/").body(vec![]).unwrap();
         assert!(matches!(
-            derived.resolver().http_resolve(request),
+            cloned.resolver().http_resolve(request),
             Err(HttpResolverError::UriDisallowed { .. })
         ));
     }
@@ -2356,7 +2337,7 @@ mod tests {
                 }
             }
 
-            for derived in [false, true] {
+            for cloned in [false, true] {
                 let (entered_tx, entered_rx) = mpsc::channel();
                 let (release_tx, release_rx) = mpsc::channel();
                 let source = Arc::new(
@@ -2367,8 +2348,8 @@ mod tests {
                         })
                         .with_request_scheduler(scheduler()),
                 );
-                let context = if derived {
-                    Arc::new(source.derive_context(Settings::default()))
+                let context = if cloned {
+                    Arc::new(Context::clone(&source))
                 } else {
                     Arc::clone(&source)
                 };
@@ -2385,7 +2366,7 @@ mod tests {
                 let result = waiter.join().unwrap();
                 assert!(
                     matches!(result, Err(Error::OperationCancelled)),
-                    "derived: {derived}: {result:?}"
+                    "cloned: {cloned}: {result:?}"
                 );
                 release_tx.send(()).unwrap();
             }
