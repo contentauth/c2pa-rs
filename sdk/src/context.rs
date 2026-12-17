@@ -127,7 +127,6 @@ enum AsyncResolverState {
     Default(OnceLock<Arc<dyn AsyncHttpResolver>>),
 }
 
-// Custom signers are shared by every context created with `Context::sub_context`.
 #[cfg(not(target_arch = "wasm32"))]
 type SharedSigner = Arc<dyn Signer + Send + Sync>;
 #[cfg(target_arch = "wasm32")]
@@ -466,26 +465,11 @@ impl Context {
         &mut self.settings
     }
 
-    /// Creates a Context that uses `settings` and what this Context is configured with when the
-    /// call is made, without changing this Context.
+    /// Returns a clone of this Context with `settings` replacing its settings.
     ///
-    /// `settings` replace this Context's settings entirely; nothing is merged. Use it to run an
-    /// operation with different settings while keeping the caller's progress reporting,
-    /// cancellation, signers and HTTP setup, for example from a shared `Arc<Context>`.
-    ///
-    /// The new Context:
-    /// - uses the progress callback, custom signers, custom HTTP resolvers and request scheduler
-    ///   this Context has when the call is made. Replacing one of them on either Context
-    ///   afterwards does not change the other,
-    /// - starts with a copy of the custom IO handlers,
-    /// - creates its signer and default HTTP resolvers from `settings`, when no custom ones are
-    ///   set,
-    /// - shares this Context's cancellation: cancelling either one cancels both.
-    ///
-    /// As for any Context, the network policy of `settings` (`core.allowed_network_hosts`,
-    /// `core.allow_redirects`) does not apply to custom resolvers. To restrict an inherited one,
-    /// wrap the [`custom_resolver`](Self::custom_resolver) with
-    /// [`RestrictedResolver`](crate::http::restricted::RestrictedResolver) and set it again.
+    /// The clone shares the progress callback, custom signers and resolvers, request scheduler
+    /// and cancellation. Its signer and default resolvers are rebuilt from `settings` unless
+    /// custom ones are set. As for any Context, `settings` do not restrict custom resolvers.
     ///
     /// # Examples
     ///
@@ -497,12 +481,12 @@ impl Context {
     ///
     /// let mut settings = Settings::default();
     /// settings.verify.verify_after_sign = false;
-    /// let sub_context = shared.sub_context(settings);
+    /// let cloned = shared.clone_with_settings(settings);
     ///
     /// assert!(shared.settings().verify.verify_after_sign);
-    /// assert!(!sub_context.settings().verify.verify_after_sign);
+    /// assert!(!cloned.settings().verify.verify_after_sign);
     /// ```
-    pub fn sub_context(&self, settings: Settings) -> Self {
+    pub fn clone_with_settings(&self, settings: Settings) -> Self {
         Self {
             settings,
             sync_resolver_state: match &self.sync_resolver_state {
@@ -1029,17 +1013,16 @@ impl Context {
         self.progress_callback = Some(Arc::new(callback));
     }
 
-    /// Returns the progress callback set with
-    /// [`with_progress_callback`](Self::with_progress_callback), if any.
+    /// Returns the progress callback, if any.
     pub fn progress_callback(&self) -> Option<Arc<ProgressCallbackFunc>> {
         self.progress_callback.clone()
     }
 
-    /// Request cancellation of any in-progress operation on this context, and on every context
-    /// it shares cancellation with through [`sub_context`](Self::sub_context).
+    /// Request cancellation of any in-progress operation on this context, including its clones
+    /// made with [`clone_with_settings`](Self::clone_with_settings).
     ///
-    /// Cancellation is permanent. This is thread-safe and may be called from any thread that
-    /// holds an `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
+    /// This is thread-safe and may be called from any thread that holds an
+    /// `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
     /// at the next safe checkpoint. With a [request scheduler], HTTP requests the
     /// operation is waiting on also end at once with that error.
     ///
@@ -1554,7 +1537,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sub_context_keeps_everything_but_the_settings() {
+    fn test_clone_with_settings_keeps_everything_but_the_settings() {
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
         let calls = Arc::new(AtomicU32::new(0));
@@ -1566,7 +1549,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.verify.verify_after_sign = !source.settings().verify.verify_after_sign;
 
-        let derived = source.sub_context(settings.clone());
+        let derived = source.clone_with_settings(settings.clone());
 
         assert_eq!(derived.settings(), &settings);
         assert_ne!(source.settings(), &settings);
@@ -1584,10 +1567,10 @@ mod tests {
     }
 
     #[test]
-    fn test_sub_context_shares_cancellation_with_its_source() {
+    fn test_clone_with_settings_shares_cancellation_with_its_source() {
         let source = Context::new();
-        let first = source.sub_context(Settings::default());
-        let second = first.sub_context(Settings::default());
+        let first = source.clone_with_settings(Settings::default());
+        let second = first.clone_with_settings(Settings::default());
 
         second.cancel();
         assert!(source.is_cancelled());
@@ -1598,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sub_context_rebuilds_the_signer_and_resolver_from_the_settings() {
+    fn test_clone_with_settings_rebuilds_the_signer_and_resolver_from_the_settings() {
         let source = Context {
             settings: Settings::default(),
             sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
@@ -1616,7 +1599,7 @@ mod tests {
 
         let mut settings = crate::utils::test::test_settings();
         settings.core.allowed_network_hosts = Some(Vec::new());
-        let derived = source.sub_context(settings);
+        let derived = source.clone_with_settings(settings);
 
         assert!(derived.signer().is_ok());
         let request = Request::get("https://example.com/").body(vec![]).unwrap();
@@ -2357,7 +2340,7 @@ mod tests {
                         .with_request_scheduler(scheduler()),
                 );
                 let context = if derived {
-                    Arc::new(source.sub_context(Settings::default()))
+                    Arc::new(source.clone_with_settings(Settings::default()))
                 } else {
                     Arc::clone(&source)
                 };
