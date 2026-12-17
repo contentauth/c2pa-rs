@@ -341,7 +341,8 @@ impl From<ed25519_dalek::VerifyingKey> for Jwk {
     }
 }
 
-const BASE64_URL_SAFE_INDIFFERENT_PAD: base64::engine::GeneralPurpose =
+/// URL-safe base64 that decodes input with or without `=` padding.
+pub(crate) const BASE64_URL_SAFE_INDIFFERENT_PAD: base64::engine::GeneralPurpose =
     base64::engine::GeneralPurpose::new(
         &base64::alphabet::URL_SAFE,
         base64::engine::GeneralPurposeConfig::new()

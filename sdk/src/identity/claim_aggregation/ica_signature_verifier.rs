@@ -13,7 +13,7 @@
 
 use async_generic::async_generic;
 use async_trait::async_trait;
-use base64::{prelude::BASE64_URL_SAFE, Engine};
+use base64::Engine;
 use c2pa_raw_crypto::{validator_for_signing_alg, RawSignatureValidationError, SigningAlg};
 use coset::{CoseSign1, RegisteredLabelWithPrivate, TaggedCborSerializable};
 
@@ -29,7 +29,7 @@ use crate::{
             w3c_vc::{
                 did::Did,
                 did_web,
-                jwk::{Algorithm, Jwk, JwkError, Params},
+                jwk::{Algorithm, Jwk, JwkError, Params, BASE64_URL_SAFE_INDIFFERENT_PAD},
             },
             IcaCredential, IcaValidationError,
         },
@@ -494,7 +494,9 @@ impl<'a> IcaSignatureVerifier<'a> {
             "jwk" => {
                 let jwk = primary_did.method_specific_id();
 
-                let jwk = BASE64_URL_SAFE.decode(jwk).map_err(|e| {
+                // did:jwk encodes the JWK as base64url without padding, as DID
+                // syntax doesn't allow `=`. Accept padded identifiers too.
+                let jwk = BASE64_URL_SAFE_INDIFFERENT_PAD.decode(jwk).map_err(|e| {
                     ValidationError::SignatureError(IcaValidationError::InvalidDidDocument(
                         e.to_string(),
                     ))

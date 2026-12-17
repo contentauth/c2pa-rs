@@ -22,7 +22,10 @@
 use std::io::{Cursor, Read};
 
 use async_trait::async_trait;
-use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
+use base64::{
+    prelude::{BASE64_URL_SAFE, BASE64_URL_SAFE_NO_PAD},
+    Engine,
+};
 use c2pa_macros::c2pa_test_async;
 use c2pa_raw_crypto::{RawSigner, SigningAlg};
 use coset::{iana, CoseSign1, CoseSign1Builder, HeaderBuilder, TaggedCborSerializable};
@@ -592,4 +595,41 @@ async fn unsupported_algorithms() {
             vec![(LogKind::Failure, "cawg.ica.invalid_alg".to_owned())]
         );
     }
+}
+
+#[c2pa_test_async]
+async fn unpadded_did_jwk() {
+    // A did:jwk identifier is the JWK in base64url without padding; DID syntax
+    // doesn't allow `=`. This JWK is 79 bytes long, so standard base64url
+    // would pad it.
+    let (key, jwk) = ed25519_key();
+    assert_ne!(jwk.len() % 3, 0);
+
+    let issuer = did_jwk(&jwk);
+    assert!(!issuer.ends_with('='));
+
+    let fixture = ReissuableCredential::from_success_fixture().await;
+    let signature = fixture.sign(&issuer, iana::Algorithm::EdDSA, ed25519_sign(&key));
+
+    let (result, statuses) = fixture.check(&context_trusting(&issuer), &signature).await;
+
+    assert_eq!(result.unwrap().issuer.as_str(), issuer);
+    assert_eq!(statuses, credential_valid());
+}
+
+#[c2pa_test_async]
+async fn padded_did_jwk() {
+    // Padded identifiers, which this verifier has always accepted, still
+    // verify.
+    let (key, jwk) = ed25519_key();
+    let issuer = format!("did:jwk:{}", BASE64_URL_SAFE.encode(&jwk));
+    assert!(issuer.ends_with('='));
+
+    let fixture = ReissuableCredential::from_success_fixture().await;
+    let signature = fixture.sign(&issuer, iana::Algorithm::EdDSA, ed25519_sign(&key));
+
+    let (result, statuses) = fixture.check(&context_trusting(&issuer), &signature).await;
+
+    assert_eq!(result.unwrap().issuer.as_str(), issuer);
+    assert_eq!(statuses, credential_valid());
 }
