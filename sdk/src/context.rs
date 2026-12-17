@@ -465,26 +465,34 @@ impl Context {
         &mut self.settings
     }
 
-    /// Returns a clone of this Context with `settings` replacing its settings.
+    /// Creates a new Context that uses `settings` and keeps everything else this Context is
+    /// configured with. This Context does not change.
     ///
-    /// The clone shares the progress callback, custom signers and resolvers, request scheduler
-    /// and cancellation. Its signer and default resolvers are rebuilt from `settings` unless
-    /// custom ones are set. As for any Context, `settings` do not restrict custom resolvers.
+    /// Use it to run an operation with different settings while still reporting progress to the
+    /// same callback and stopping on the same cancellation.
+    ///
+    /// `settings` replace the current settings; they are not merged. The new Context:
+    /// - shares the progress callback, custom signers, custom HTTP resolvers, request scheduler
+    ///   and cancellation: cancelling either Context cancels both,
+    /// - starts with a copy of the custom IO handlers,
+    /// - builds its signer and default HTTP resolvers from `settings` when no custom ones are set.
+    ///
+    /// As for any Context, `settings` do not restrict custom HTTP resolvers.
     ///
     /// # Examples
     ///
     /// ```
     /// # use c2pa::{settings::Settings, Context};
-    /// let mut shared = Context::new();
-    /// shared.settings_mut().verify.verify_after_sign = true;
-    /// let shared = shared.with_progress_callback(|_, _, _| true).into_shared();
+    /// let shared = Context::new()
+    ///     .with_progress_callback(|_, _, _| true)
+    ///     .into_shared();
     ///
     /// let mut settings = Settings::default();
     /// settings.verify.verify_after_sign = false;
-    /// let cloned = shared.clone_with_settings(settings);
+    /// let context = shared.clone_with_settings(settings);
     ///
-    /// assert!(shared.settings().verify.verify_after_sign);
-    /// assert!(!cloned.settings().verify.verify_after_sign);
+    /// assert!(!context.settings().verify.verify_after_sign);
+    /// assert!(context.progress_callback().is_some());
     /// ```
     pub fn clone_with_settings(&self, settings: Settings) -> Self {
         Self {
