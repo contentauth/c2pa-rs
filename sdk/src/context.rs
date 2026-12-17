@@ -119,6 +119,16 @@ enum SyncResolverState {
     Default(OnceLock<Arc<dyn SyncHttpResolver>>),
 }
 
+/// Shares a custom resolver. A default resolver is built again from the clone's settings.
+impl Clone for SyncResolverState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(resolver) => Self::Custom(resolver.clone()),
+            Self::Default(_) => Self::Default(OnceLock::new()),
+        }
+    }
+}
+
 /// Internal state for async HTTP resolver selection.
 enum AsyncResolverState {
     /// User-provided custom resolver.
@@ -127,29 +137,55 @@ enum AsyncResolverState {
     Default(OnceLock<Arc<dyn AsyncHttpResolver>>),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-type SharedSigner = Arc<dyn Signer + Send + Sync>;
-#[cfg(target_arch = "wasm32")]
-type SharedSigner = Arc<dyn Signer>;
-#[cfg(not(target_arch = "wasm32"))]
-type SharedAsyncSigner = Arc<dyn AsyncSigner + Send + Sync>;
-#[cfg(target_arch = "wasm32")]
-type SharedAsyncSigner = Arc<dyn AsyncSigner>;
+/// Shares a custom resolver. A default resolver is built again from the clone's settings.
+impl Clone for AsyncResolverState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(resolver) => Self::Custom(resolver.clone()),
+            Self::Default(_) => Self::Default(OnceLock::new()),
+        }
+    }
+}
+
+/// A [`Signer`] that is `Send + Sync` except on WASM.
+trait MaybeSendSyncSigner: Signer + MaybeSend + MaybeSync {}
+
+impl<T: Signer + MaybeSend + MaybeSync + ?Sized> MaybeSendSyncSigner for T {}
 
 /// Internal state for signer selection.
 enum SignerState {
     /// User-provided custom signer.
-    Custom(SharedSigner),
+    Custom(Arc<dyn MaybeSendSyncSigner>),
     /// Signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedSigner>>),
+}
+
+/// Shares a custom signer. A signer from settings is built again from the clone's settings.
+impl Clone for SignerState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(signer) => Self::Custom(signer.clone()),
+            Self::FromSettings(_) => Self::FromSettings(OnceLock::new()),
+        }
+    }
 }
 
 /// Internal state for async signer selection.
 enum AsyncSignerState {
     /// User-provided custom async signer.
-    Custom(SharedAsyncSigner),
+    Custom(Arc<dyn AsyncSigner>),
     /// Async signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedAsyncSigner>>),
+}
+
+/// Shares a custom signer. A signer from settings is built again from the clone's settings.
+impl Clone for AsyncSignerState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(signer) => Self::Custom(signer.clone()),
+            Self::FromSettings(_) => Self::FromSettings(OnceLock::new()),
+        }
+    }
 }
 
 /// A trait for types that can be converted into Settings.
@@ -305,7 +341,7 @@ impl Default for Context {
             sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
             async_resolver_state: AsyncResolverState::Default(OnceLock::new()),
             #[cfg(test)]
-            signer: SignerState::Custom(Arc::from(crate::utils::test_signer::test_signer(
+            signer: SignerState::Custom(Arc::new(crate::utils::test_signer::test_signer(
                 crate::SigningAlg::Ps256,
             ))),
             #[cfg(not(test))]
@@ -465,50 +501,42 @@ impl Context {
         &mut self.settings
     }
 
-    /// Returns a clone of this Context with `settings` replacing its settings.
+    /// Creates a new Context that uses `settings` and keeps everything else this Context is
+    /// configured with. This Context does not change.
     ///
-    /// The clone shares the progress callback, custom signers and resolvers, request scheduler
-    /// and cancellation. Its signer and default resolvers are rebuilt from `settings` unless
-    /// custom ones are set. As for any Context, `settings` do not restrict custom resolvers.
+    /// Use it to run an operation with different settings while still reporting progress to the
+    /// same callback and stopping on the same cancellation.
+    ///
+    /// `settings` replace the current settings; they are not merged. The new Context:
+    /// - shares the progress callback, custom signers, custom HTTP resolvers, request scheduler
+    ///   and cancellation: cancelling either Context cancels both,
+    /// - starts with a copy of the custom IO handlers,
+    /// - builds its signer and default HTTP resolvers from `settings` when no custom ones are set.
+    ///
+    /// As for any Context, `settings` do not restrict custom HTTP resolvers.
     ///
     /// # Examples
     ///
     /// ```
     /// # use c2pa::{settings::Settings, Context};
-    /// let mut shared = Context::new();
-    /// shared.settings_mut().verify.verify_after_sign = true;
-    /// let shared = shared.with_progress_callback(|_, _, _| true).into_shared();
+    /// let shared = Context::new()
+    ///     .with_progress_callback(|_, _, _| true)
+    ///     .into_shared();
     ///
     /// let mut settings = Settings::default();
     /// settings.verify.verify_after_sign = false;
-    /// let cloned = shared.clone_with_settings(settings);
+    /// let context = shared.derive_context(settings);
     ///
-    /// assert!(shared.settings().verify.verify_after_sign);
-    /// assert!(!cloned.settings().verify.verify_after_sign);
+    /// assert!(!context.settings().verify.verify_after_sign);
+    /// assert!(context.progress_callback().is_some());
     /// ```
-    pub fn clone_with_settings(&self, settings: Settings) -> Self {
+    pub fn derive_context(&self, settings: Settings) -> Self {
         Self {
             settings,
-            sync_resolver_state: match &self.sync_resolver_state {
-                SyncResolverState::Custom(resolver) => SyncResolverState::Custom(resolver.clone()),
-                SyncResolverState::Default(_) => SyncResolverState::Default(OnceLock::new()),
-            },
-            async_resolver_state: match &self.async_resolver_state {
-                AsyncResolverState::Custom(resolver) => {
-                    AsyncResolverState::Custom(resolver.clone())
-                }
-                AsyncResolverState::Default(_) => AsyncResolverState::Default(OnceLock::new()),
-            },
-            signer: match &self.signer {
-                SignerState::Custom(signer) => SignerState::Custom(signer.clone()),
-                SignerState::FromSettings(_) => SignerState::FromSettings(OnceLock::new()),
-            },
-            async_signer: match &self.async_signer {
-                AsyncSignerState::Custom(signer) => AsyncSignerState::Custom(signer.clone()),
-                AsyncSignerState::FromSettings(_) => {
-                    AsyncSignerState::FromSettings(OnceLock::new())
-                }
-            },
+            sync_resolver_state: self.sync_resolver_state.clone(),
+            async_resolver_state: self.async_resolver_state.clone(),
+            signer: self.signer.clone(),
+            async_signer: self.async_signer.clone(),
             progress_callback: self.progress_callback.clone(),
             cancel_token: self.cancel_token.clone(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1018,8 +1046,8 @@ impl Context {
         self.progress_callback.clone()
     }
 
-    /// Request cancellation of any in-progress operation on this context, including its clones
-    /// made with [`clone_with_settings`](Self::clone_with_settings).
+    /// Request cancellation of any in-progress operation on this context, including contexts
+    /// derived with [`derive_context`](Self::derive_context).
     ///
     /// This is thread-safe and may be called from any thread that holds an
     /// `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
@@ -1537,7 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_with_settings_keeps_everything_but_the_settings() {
+    fn test_derive_context_keeps_everything_but_the_settings() {
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
         let calls = Arc::new(AtomicU32::new(0));
@@ -1549,7 +1577,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.verify.verify_after_sign = !source.settings().verify.verify_after_sign;
 
-        let derived = source.clone_with_settings(settings.clone());
+        let derived = source.derive_context(settings.clone());
 
         assert_eq!(derived.settings(), &settings);
         assert_ne!(source.settings(), &settings);
@@ -1567,10 +1595,10 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_with_settings_shares_cancellation_with_its_source() {
+    fn test_derive_context_shares_cancellation_with_its_source() {
         let source = Context::new();
-        let first = source.clone_with_settings(Settings::default());
-        let second = first.clone_with_settings(Settings::default());
+        let first = source.derive_context(Settings::default());
+        let second = first.derive_context(Settings::default());
 
         second.cancel();
         assert!(source.is_cancelled());
@@ -1581,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_with_settings_rebuilds_the_signer_and_resolver_from_the_settings() {
+    fn test_derive_context_rebuilds_the_signer_and_resolver_from_the_settings() {
         let source = Context {
             settings: Settings::default(),
             sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
@@ -1599,7 +1627,7 @@ mod tests {
 
         let mut settings = crate::utils::test::test_settings();
         settings.core.allowed_network_hosts = Some(Vec::new());
-        let derived = source.clone_with_settings(settings);
+        let derived = source.derive_context(settings);
 
         assert!(derived.signer().is_ok());
         let request = Request::get("https://example.com/").body(vec![]).unwrap();
@@ -2340,7 +2368,7 @@ mod tests {
                         .with_request_scheduler(scheduler()),
                 );
                 let context = if derived {
-                    Arc::new(source.clone_with_settings(Settings::default()))
+                    Arc::new(source.derive_context(Settings::default()))
                 } else {
                     Arc::clone(&source)
                 };
