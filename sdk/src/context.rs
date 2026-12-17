@@ -127,10 +127,20 @@ enum AsyncResolverState {
     Default(OnceLock<Arc<dyn AsyncHttpResolver>>),
 }
 
+// Custom signers are shared by every context created with `Context::sub_context`.
+#[cfg(not(target_arch = "wasm32"))]
+type SharedSigner = Arc<dyn Signer + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type SharedSigner = Arc<dyn Signer>;
+#[cfg(not(target_arch = "wasm32"))]
+type SharedAsyncSigner = Arc<dyn AsyncSigner + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type SharedAsyncSigner = Arc<dyn AsyncSigner>;
+
 /// Internal state for signer selection.
 enum SignerState {
     /// User-provided custom signer.
-    Custom(BoxedSigner),
+    Custom(SharedSigner),
     /// Signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedSigner>>),
 }
@@ -138,7 +148,7 @@ enum SignerState {
 /// Internal state for async signer selection.
 enum AsyncSignerState {
     /// User-provided custom async signer.
-    Custom(BoxedAsyncSigner),
+    Custom(SharedAsyncSigner),
     /// Async signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedAsyncSigner>>),
 }
@@ -277,7 +287,7 @@ pub struct Context {
     async_resolver_state: AsyncResolverState,
     signer: SignerState,
     async_signer: AsyncSignerState,
-    progress_callback: Option<Box<ProgressCallbackFunc>>,
+    progress_callback: Option<Arc<ProgressCallbackFunc>>,
     /// Embedded cancellation token.  Any thread holding an `Arc<Context>` can call
     /// [`cancel()`](Context::cancel) without needing a separate token object.
     cancel_token: CancellationToken,
@@ -296,9 +306,9 @@ impl Default for Context {
             sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
             async_resolver_state: AsyncResolverState::Default(OnceLock::new()),
             #[cfg(test)]
-            signer: SignerState::Custom(crate::utils::test_signer::test_signer(
+            signer: SignerState::Custom(Arc::from(crate::utils::test_signer::test_signer(
                 crate::SigningAlg::Ps256,
-            )),
+            ))),
             #[cfg(not(test))]
             signer: SignerState::FromSettings(OnceLock::new()),
             async_signer: AsyncSignerState::FromSettings(OnceLock::new()),
@@ -454,6 +464,74 @@ impl Context {
     /// ```
     pub fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
+    }
+
+    /// Creates a Context that uses `settings` and what this Context is configured with when the
+    /// call is made, without changing this Context.
+    ///
+    /// `settings` replace this Context's settings entirely; nothing is merged. Use it to run an
+    /// operation with different settings while keeping the caller's progress reporting,
+    /// cancellation, signers and HTTP setup, for example from a shared `Arc<Context>`.
+    ///
+    /// The new Context:
+    /// - uses the progress callback, custom signers, custom HTTP resolvers and request scheduler
+    ///   this Context has when the call is made. Replacing one of them on either Context
+    ///   afterwards does not change the other,
+    /// - starts with a copy of the custom IO handlers,
+    /// - creates its signer and default HTTP resolvers from `settings`, when no custom ones are
+    ///   set,
+    /// - is cancelled when this Context is, or starts cancelled if this Context already is.
+    ///   Cancelling the new Context does not cancel this one.
+    ///
+    /// As for any Context, the network policy of `settings` (`core.allowed_network_hosts`,
+    /// `core.allow_redirects`) does not apply to custom resolvers. To restrict an inherited one,
+    /// wrap the [`custom_resolver`](Self::custom_resolver) with
+    /// [`RestrictedResolver`](crate::http::restricted::RestrictedResolver) and set it again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use c2pa::{settings::Settings, Context};
+    /// let mut shared = Context::new();
+    /// shared.settings_mut().verify.verify_after_sign = true;
+    /// let shared = shared.with_progress_callback(|_, _, _| true).into_shared();
+    ///
+    /// let mut settings = Settings::default();
+    /// settings.verify.verify_after_sign = false;
+    /// let sub_context = shared.sub_context(settings);
+    ///
+    /// assert!(shared.settings().verify.verify_after_sign);
+    /// assert!(!sub_context.settings().verify.verify_after_sign);
+    /// ```
+    pub fn sub_context(&self, settings: Settings) -> Self {
+        Self {
+            settings,
+            sync_resolver_state: match &self.sync_resolver_state {
+                SyncResolverState::Custom(resolver) => SyncResolverState::Custom(resolver.clone()),
+                SyncResolverState::Default(_) => SyncResolverState::Default(OnceLock::new()),
+            },
+            async_resolver_state: match &self.async_resolver_state {
+                AsyncResolverState::Custom(resolver) => {
+                    AsyncResolverState::Custom(resolver.clone())
+                }
+                AsyncResolverState::Default(_) => AsyncResolverState::Default(OnceLock::new()),
+            },
+            signer: match &self.signer {
+                SignerState::Custom(signer) => SignerState::Custom(signer.clone()),
+                SignerState::FromSettings(_) => SignerState::FromSettings(OnceLock::new()),
+            },
+            async_signer: match &self.async_signer {
+                AsyncSignerState::Custom(signer) => AsyncSignerState::Custom(signer.clone()),
+                AsyncSignerState::FromSettings(_) => {
+                    AsyncSignerState::FromSettings(OnceLock::new())
+                }
+            },
+            progress_callback: self.progress_callback.clone(),
+            cancel_token: self.cancel_token.child(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scheduler: self.scheduler.clone(),
+            io: self.io.clone(),
+        }
     }
 
     /// Configure this Context with a custom synchronous HTTP resolver.
@@ -726,7 +804,7 @@ impl Context {
     /// # }
     /// ```
     pub fn with_signer<T: Signer + MaybeSend + MaybeSync + 'static>(mut self, signer: T) -> Self {
-        self.signer = SignerState::Custom(Box::new(signer));
+        self.signer = SignerState::Custom(Arc::new(signer));
         self
     }
 
@@ -734,7 +812,7 @@ impl Context {
         &mut self,
         signer: T,
     ) -> Result<()> {
-        self.signer = SignerState::Custom(Box::new(signer));
+        self.signer = SignerState::Custom(Arc::new(signer));
         Ok(())
     }
 
@@ -742,7 +820,7 @@ impl Context {
         &mut self,
         signer: T,
     ) -> Result<()> {
-        self.async_signer = AsyncSignerState::Custom(Box::new(signer));
+        self.async_signer = AsyncSignerState::Custom(Arc::new(signer));
         Ok(())
     }
 
@@ -906,13 +984,13 @@ impl Context {
     /// ```
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_async_signer(mut self, signer: impl AsyncSigner + Send + Sync + 'static) -> Self {
-        self.async_signer = AsyncSignerState::Custom(Box::new(signer));
+        self.async_signer = AsyncSignerState::Custom(Arc::new(signer));
         self
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn with_async_signer(mut self, signer: impl AsyncSigner + 'static) -> Self {
-        self.async_signer = AsyncSignerState::Custom(Box::new(signer));
+        self.async_signer = AsyncSignerState::Custom(Arc::new(signer));
         self
     }
 
@@ -939,7 +1017,7 @@ impl Context {
     where
         F: Fn(ProgressPhase, u32, u32) -> bool + MaybeSend + MaybeSync + 'static,
     {
-        self.progress_callback = Some(Box::new(callback));
+        self.progress_callback = Some(Arc::new(callback));
         self
     }
 
@@ -949,13 +1027,20 @@ impl Context {
     where
         F: Fn(ProgressPhase, u32, u32) -> bool + MaybeSend + MaybeSync + 'static,
     {
-        self.progress_callback = Some(Box::new(callback));
+        self.progress_callback = Some(Arc::new(callback));
     }
 
-    /// Request cancellation of any in-progress operation on this context.
+    /// Returns the progress callback set with
+    /// [`with_progress_callback`](Self::with_progress_callback), if any.
+    pub fn progress_callback(&self) -> Option<Arc<ProgressCallbackFunc>> {
+        self.progress_callback.clone()
+    }
+
+    /// Request cancellation of any in-progress operation on this context, and on every context
+    /// created from it with [`sub_context`](Self::sub_context), before or after this call.
     ///
-    /// This is thread-safe and may be called from any thread that holds an
-    /// `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
+    /// Cancellation is permanent. This is thread-safe and may be called from any thread that
+    /// holds an `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
     /// at the next safe checkpoint. With a [request scheduler], HTTP requests the
     /// operation is waiting on also end at once with that error.
     ///
@@ -993,13 +1078,6 @@ impl Context {
     /// fraction.  See [`ProgressCallbackFunc`] for the full semantics.
     pub(crate) fn check_progress(&self, phase: ProgressPhase, step: u32, total: u32) -> Result<()> {
         log::info!("progress: phase={phase:?} step={step}/{total}");
-        self.report_progress(phase, step, total)
-    }
-
-    /// Reports progress of an operation that runs on another context to this context's
-    /// [`ProgressCallbackFunc`], if any. Returns [`Error::OperationCancelled`] if the callback
-    /// returns `false` or this context is cancelled.
-    pub fn report_progress(&self, phase: ProgressPhase, step: u32, total: u32) -> Result<()> {
         if let Some(cb) = self.progress_callback.as_deref() {
             if !cb(phase, step, total) {
                 return Err(Error::OperationCancelled);
@@ -1474,6 +1552,83 @@ mod tests {
             .with_resolver_async(Context::new().resolver_async());
         assert!(context.custom_resolver().is_some());
         assert!(context.custom_resolver_async().is_some());
+    }
+
+    #[test]
+    fn test_sub_context_keeps_everything_but_the_settings() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = calls.clone();
+        let source = Context::new()
+            .with_resolver(Context::new().resolver())
+            .with_progress_callback(move |_, _, _| counter.fetch_add(1, SeqCst) == 0)
+            .into_shared();
+        let mut settings = Settings::default();
+        settings.verify.verify_after_sign = !source.settings().verify.verify_after_sign;
+
+        let derived = source.sub_context(settings.clone());
+
+        assert_eq!(derived.settings(), &settings);
+        assert_ne!(source.settings(), &settings);
+        assert!(derived.custom_resolver().is_some());
+        assert!(std::ptr::addr_eq(
+            derived.signer().unwrap(),
+            source.signer().unwrap()
+        ));
+        assert!(derived.check_progress(ProgressPhase::Reading, 1, 1).is_ok());
+        assert!(matches!(
+            derived.check_progress(ProgressPhase::Reading, 2, 2),
+            Err(Error::OperationCancelled)
+        ));
+        assert_eq!(calls.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn test_sub_context_is_cancelled_with_its_source_only() {
+        let source = Context::new();
+        let first = source.sub_context(Settings::default());
+        let second = source.sub_context(Settings::default());
+
+        first.cancel();
+        assert!(!source.is_cancelled());
+        assert!(!second.is_cancelled());
+
+        source.cancel();
+        assert!(matches!(
+            second.check_progress(ProgressPhase::Reading, 1, 1),
+            Err(Error::OperationCancelled)
+        ));
+        assert!(source.sub_context(Settings::default()).is_cancelled());
+    }
+
+    #[test]
+    fn test_sub_context_rebuilds_the_signer_and_resolver_from_the_settings() {
+        let source = Context {
+            settings: Settings::default(),
+            sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
+            async_resolver_state: AsyncResolverState::Default(OnceLock::new()),
+            signer: SignerState::FromSettings(OnceLock::new()),
+            async_signer: AsyncSignerState::FromSettings(OnceLock::new()),
+            progress_callback: None,
+            cancel_token: CancellationToken::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scheduler: None,
+            io: HandlerRegistry::new(),
+        };
+        assert!(matches!(source.signer(), Err(Error::MissingSignerSettings)));
+        let _ = source.resolver();
+
+        let mut settings = crate::utils::test::test_settings();
+        settings.core.allowed_network_hosts = Some(Vec::new());
+        let derived = source.sub_context(settings);
+
+        assert!(derived.signer().is_ok());
+        let request = Request::get("https://example.com/").body(vec![]).unwrap();
+        assert!(matches!(
+            derived.resolver().http_resolve(request),
+            Err(HttpResolverError::UriDisallowed { .. })
+        ));
     }
 
     #[test]
@@ -2195,34 +2350,39 @@ mod tests {
                 }
             }
 
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel();
-            let context = Arc::new(
-                Context::new()
-                    .with_resolver(Gate {
-                        entered: entered_tx,
-                        release: Mutex::new(release_rx),
-                    })
-                    .with_request_scheduler(scheduler()),
-            );
+            for derived in [false, true] {
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let source = Arc::new(
+                    Context::new()
+                        .with_resolver(Gate {
+                            entered: entered_tx,
+                            release: Mutex::new(release_rx),
+                        })
+                        .with_request_scheduler(scheduler()),
+                );
+                let context = if derived {
+                    Arc::new(source.sub_context(Settings::default()))
+                } else {
+                    Arc::clone(&source)
+                };
 
-            let waiter = {
-                let context = Arc::clone(&context);
-                std::thread::spawn(move || {
+                let waiter = std::thread::spawn(move || {
                     context
                         .resolver()
                         .http_resolve(get())
                         .map(|_| ())
                         .map_err(Error::from)
-                })
-            };
-            entered_rx.recv_timeout(TIMEOUT).unwrap();
-            context.cancel();
-            assert!(matches!(
-                waiter.join().unwrap(),
-                Err(Error::OperationCancelled)
-            ));
-            release_tx.send(()).unwrap();
+                });
+                entered_rx.recv_timeout(TIMEOUT).unwrap();
+                source.cancel();
+                let result = waiter.join().unwrap();
+                assert!(
+                    matches!(result, Err(Error::OperationCancelled)),
+                    "derived: {derived}: {result:?}"
+                );
+                release_tx.send(()).unwrap();
+            }
         }
     }
 }
