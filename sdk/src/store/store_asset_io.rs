@@ -23,7 +23,7 @@ use ::asset_io::{
     },
     containers::bmff::BmffUpdates,
     labels::MERKLE,
-    ItemKind, NullSink, SegmentId, Sink, Structure, Updates,
+    ItemKind, NullSink, SegmentId, Sink, Structure, TransferEncoding, Updates,
 };
 use async_generic::async_generic;
 
@@ -99,6 +99,28 @@ pub(crate) fn open_structure(
     handler.parse(&mut &mut *input).map_err(asset_io_error)
 }
 
+/// Holds a manifest the container stored compressed (a PDF Flate stream) to the
+/// same decompressed-size limit as a compressed JUMBF box.
+fn check_decoded_size(structure: &Structure, manifest: &[u8], context: &Context) -> Result<()> {
+    let compressed = structure.c2pa_item().ok().flatten().is_some_and(|item| {
+        !matches!(
+            item.transfer(),
+            TransferEncoding::Identity | TransferEncoding::Base64
+        )
+    });
+    let limit = context
+        .settings()
+        .core
+        .max_decompressed_manifest_size_in_mb
+        .saturating_mul(1024 * 1024);
+    if compressed && manifest.len() > limit {
+        return Err(Error::InvalidAsset(
+            "decompressed manifest exceeds core.max_decompressed_manifest_size_in_mb".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     /// [`load_jumbf_from_stream`](Self::load_jumbf_from_stream) for an asset
     /// already parsed: its embedded store, or else the remote manifest its XMP
@@ -114,7 +136,10 @@ impl Store {
         context: &Context,
     ) -> Result<(Vec<u8>, Option<String>)> {
         match read_c2pa_from_structure(structure, stream) {
-            Ok(manifest) => Ok((manifest, None)),
+            Ok(manifest) => {
+                check_decoded_size(structure, &manifest, context)?;
+                Ok((manifest, None))
+            }
             Err(Error::JumbfNotFound) => {
                 let mut input = &mut *stream;
                 let remote = structure
