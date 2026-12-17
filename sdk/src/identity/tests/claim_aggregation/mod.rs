@@ -12,4 +12,5 @@
 // each license.
 
 mod interop;
+mod issuer_key;
 mod validation;
