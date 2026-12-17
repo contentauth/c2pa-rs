@@ -50,6 +50,7 @@ pub enum AcquisitionError {
 pub enum FetchFailure {
     /// Transport or body reading failed; do not contact another responder.
     Transport,
+
     /// Body size exceeded the limit; try the next responder.
     ResponseTooLarge,
 }
@@ -99,11 +100,13 @@ impl fmt::Debug for AcquisitionReply {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Continue(permit) => formatter.debug_tuple("Continue").field(permit).finish(),
+
             Self::Http(Ok(response)) => formatter
                 .debug_struct("Http")
                 .field("status", &response.status())
                 .field("body_len", &response.body().len())
                 .finish_non_exhaustive(),
+
             Self::Http(Err(failure)) => formatter.debug_tuple("Http").field(failure).finish(),
         }
     }
@@ -345,10 +348,12 @@ mod tests {
     #[test]
     fn acquisition_diagnostics_never_expose_http_secrets_or_response_bytes() {
         let secret = "private-response-and-credentials";
+
         let mut request = HttpRequest::get(format!("https://user:{secret}@example.test/{secret}"))
             .header(header::AUTHORIZATION, secret)
             .body(secret.as_bytes().to_vec())
             .unwrap();
+
         request
             .headers_mut()
             .insert(header::COOKIE, secret.parse().unwrap());
@@ -391,10 +396,12 @@ mod tests {
 
     fn permit(workflow: &mut AcquisitionWorkflow, step: u32) {
         assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+
         assert!(matches!(
             workflow.outstanding_requests()[0].kind,
             AcquisitionRequest::Progress { step: current, total: 2 } if current == step
         ));
+
         reply(workflow, AcquisitionReply::Continue(true));
     }
 
@@ -415,19 +422,24 @@ mod tests {
             let mut workflow = workflow();
             permit(&mut workflow, 1);
             assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+
             let AcquisitionRequest::HttpGet(request) = &workflow.outstanding_requests()[0].kind
             else {
                 unreachable!()
             };
+
             assert_eq!(request.uri(), "https://first.test/request/base64+");
             assert_eq!(request.headers()[header::HOST], "first.test");
             assert!(request.body().is_empty());
+
             reply(&mut workflow, failure);
             permit(&mut workflow, 2);
+
             reply(
                 &mut workflow,
                 AcquisitionReply::Http(Ok(HttpResponse::new(b"not DER".to_vec()))),
             );
+
             assert_eq!(workflow.advance().unwrap(), Step::Complete);
             assert_eq!(workflow.finish().unwrap().unwrap().into_der(), b"not DER");
         }
@@ -446,6 +458,7 @@ mod tests {
             &mut failed,
             AcquisitionReply::Http(Err(FetchFailure::Transport)),
         );
+
         assert_eq!(failed.advance().unwrap(), Step::Complete);
         assert!(failed.finish().unwrap().is_none());
     }
@@ -459,6 +472,7 @@ mod tests {
                 &mut workflow,
                 AcquisitionReply::Http(Ok(HttpResponse::new(vec![42; length]))),
             );
+
             assert_eq!(workflow.advance().unwrap(), Step::Complete);
             assert_eq!(workflow.finish().unwrap().unwrap().into_der().len(), length);
         }
@@ -471,10 +485,12 @@ mod tests {
             "request".into(),
         );
         assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+
         let id = workflow.outstanding_requests()[0].id;
         assert!(workflow
             .fulfill(id, AcquisitionReply::Http(Err(FetchFailure::Transport)))
             .is_err());
+
         workflow
             .fulfill(id, AcquisitionReply::Continue(true))
             .unwrap();
@@ -499,6 +515,7 @@ mod tests {
                     .unwrap())),
             );
         }
+
         assert_eq!(exhausted.advance().unwrap(), Step::Complete);
         assert!(exhausted.finish().unwrap().is_none());
 
@@ -507,12 +524,14 @@ mod tests {
             "x".repeat(100_000),
         );
         reply(&mut oversized_uri, AcquisitionReply::Continue(true));
+
         assert_eq!(oversized_uri.advance().unwrap(), Step::Complete);
         assert!(oversized_uri.finish().unwrap().is_none());
 
         let mut hostless =
             acquire_from_responders(vec![Url::parse("file:///ocsp/").unwrap()], "request".into());
         reply(&mut hostless, AcquisitionReply::Continue(true));
+
         assert_eq!(hostless.advance().unwrap(), Step::Complete);
         assert!(hostless.finish().unwrap().is_none());
     }
