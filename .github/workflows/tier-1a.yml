@@ -381,6 +381,9 @@ jobs:
         with:
           toolchain: stable
           target: wasm32-wasip3
+          # `--no-capture` prints the expected errors of compile_fail doctests,
+          # which the Rust problem matcher would report as failures.
+          matcher: false
 
       - name: Install wasmtime
         run: |
