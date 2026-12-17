@@ -119,12 +119,32 @@ enum SyncResolverState {
     Default(OnceLock<Arc<dyn SyncHttpResolver>>),
 }
 
+/// Shares a custom resolver. A default resolver is built again from the clone's settings.
+impl Clone for SyncResolverState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(resolver) => Self::Custom(resolver.clone()),
+            Self::Default(_) => Self::Default(OnceLock::new()),
+        }
+    }
+}
+
 /// Internal state for async HTTP resolver selection.
 enum AsyncResolverState {
     /// User-provided custom resolver.
     Custom(Arc<dyn AsyncHttpResolver>),
     /// Default resolver with lazy initialization.
     Default(OnceLock<Arc<dyn AsyncHttpResolver>>),
+}
+
+/// Shares a custom resolver. A default resolver is built again from the clone's settings.
+impl Clone for AsyncResolverState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(resolver) => Self::Custom(resolver.clone()),
+            Self::Default(_) => Self::Default(OnceLock::new()),
+        }
+    }
 }
 
 /// A [`Signer`] that is `Send + Sync` except on WASM.
@@ -140,12 +160,32 @@ enum SignerState {
     FromSettings(OnceLock<Result<BoxedSigner>>),
 }
 
+/// Shares a custom signer. A signer from settings is built again from the clone's settings.
+impl Clone for SignerState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(signer) => Self::Custom(signer.clone()),
+            Self::FromSettings(_) => Self::FromSettings(OnceLock::new()),
+        }
+    }
+}
+
 /// Internal state for async signer selection.
 enum AsyncSignerState {
     /// User-provided custom async signer.
     Custom(Arc<dyn AsyncSigner>),
     /// Async signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedAsyncSigner>>),
+}
+
+/// Shares a custom signer. A signer from settings is built again from the clone's settings.
+impl Clone for AsyncSignerState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(signer) => Self::Custom(signer.clone()),
+            Self::FromSettings(_) => Self::FromSettings(OnceLock::new()),
+        }
+    }
 }
 
 /// A trait for types that can be converted into Settings.
@@ -493,26 +533,10 @@ impl Context {
     pub fn derive_context(&self, settings: Settings) -> Self {
         Self {
             settings,
-            sync_resolver_state: match &self.sync_resolver_state {
-                SyncResolverState::Custom(resolver) => SyncResolverState::Custom(resolver.clone()),
-                SyncResolverState::Default(_) => SyncResolverState::Default(OnceLock::new()),
-            },
-            async_resolver_state: match &self.async_resolver_state {
-                AsyncResolverState::Custom(resolver) => {
-                    AsyncResolverState::Custom(resolver.clone())
-                }
-                AsyncResolverState::Default(_) => AsyncResolverState::Default(OnceLock::new()),
-            },
-            signer: match &self.signer {
-                SignerState::Custom(signer) => SignerState::Custom(signer.clone()),
-                SignerState::FromSettings(_) => SignerState::FromSettings(OnceLock::new()),
-            },
-            async_signer: match &self.async_signer {
-                AsyncSignerState::Custom(signer) => AsyncSignerState::Custom(signer.clone()),
-                AsyncSignerState::FromSettings(_) => {
-                    AsyncSignerState::FromSettings(OnceLock::new())
-                }
-            },
+            sync_resolver_state: self.sync_resolver_state.clone(),
+            async_resolver_state: self.async_resolver_state.clone(),
+            signer: self.signer.clone(),
+            async_signer: self.async_signer.clone(),
             progress_callback: self.progress_callback.clone(),
             cancel_token: self.cancel_token.clone(),
             #[cfg(not(target_arch = "wasm32"))]
