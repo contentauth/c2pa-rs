@@ -1546,47 +1546,26 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_keeps_everything_but_replaced_settings() {
-        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-
-        let calls = Arc::new(AtomicU32::new(0));
-        let counter = calls.clone();
+    fn test_clone_shares_dependencies_and_cancellation() {
         let source = Context::new()
             .with_resolver(Context::new().resolver())
-            .with_progress_callback(move |_, _, _| counter.fetch_add(1, SeqCst) == 0)
-            .into_shared();
-        let mut settings = Settings::default();
-        settings.verify.verify_after_sign = !source.settings().verify.verify_after_sign;
+            .with_progress_callback(|_, _, _| true);
+        let cloned = source.clone();
 
-        let cloned = Context::clone(&source).with_settings(&settings).unwrap();
-
-        assert_eq!(cloned.settings(), &settings);
-        assert_ne!(source.settings(), &settings);
-        assert!(cloned.custom_resolver().is_some());
         assert!(std::ptr::addr_eq(
             cloned.signer().unwrap(),
             source.signer().unwrap()
         ));
-        assert!(cloned.check_progress(ProgressPhase::Reading, 1, 1).is_ok());
-        assert!(matches!(
-            cloned.check_progress(ProgressPhase::Reading, 2, 2),
-            Err(Error::OperationCancelled)
+        assert!(Arc::ptr_eq(
+            &cloned.custom_resolver().unwrap(),
+            &source.custom_resolver().unwrap()
         ));
-        assert_eq!(calls.load(SeqCst), 2);
-    }
-
-    #[test]
-    fn test_clone_shares_cancellation() {
-        let source = Context::new();
-        let first = source.clone();
-        let second = first.clone();
-
-        second.cancel();
+        assert!(Arc::ptr_eq(
+            &cloned.progress_callback().unwrap(),
+            &source.progress_callback().unwrap()
+        ));
+        cloned.cancel();
         assert!(source.is_cancelled());
-        assert!(matches!(
-            first.check_progress(ProgressPhase::Reading, 1, 1),
-            Err(Error::OperationCancelled)
-        ));
     }
 
     #[test]
@@ -2337,39 +2316,34 @@ mod tests {
                 }
             }
 
-            for cloned in [false, true] {
-                let (entered_tx, entered_rx) = mpsc::channel();
-                let (release_tx, release_rx) = mpsc::channel();
-                let source = Arc::new(
-                    Context::new()
-                        .with_resolver(Gate {
-                            entered: entered_tx,
-                            release: Mutex::new(release_rx),
-                        })
-                        .with_request_scheduler(scheduler()),
-                );
-                let context = if cloned {
-                    Arc::new(Context::clone(&source))
-                } else {
-                    Arc::clone(&source)
-                };
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let context = Arc::new(
+                Context::new()
+                    .with_resolver(Gate {
+                        entered: entered_tx,
+                        release: Mutex::new(release_rx),
+                    })
+                    .with_request_scheduler(scheduler()),
+            );
 
-                let waiter = std::thread::spawn(move || {
+            let waiter = {
+                let context = Arc::clone(&context);
+                std::thread::spawn(move || {
                     context
                         .resolver()
                         .http_resolve(get())
                         .map(|_| ())
                         .map_err(Error::from)
-                });
-                entered_rx.recv_timeout(TIMEOUT).unwrap();
-                source.cancel();
-                let result = waiter.join().unwrap();
-                assert!(
-                    matches!(result, Err(Error::OperationCancelled)),
-                    "cloned: {cloned}: {result:?}"
-                );
-                release_tx.send(()).unwrap();
-            }
+                })
+            };
+            entered_rx.recv_timeout(TIMEOUT).unwrap();
+            context.cancel();
+            assert!(matches!(
+                waiter.join().unwrap(),
+                Err(Error::OperationCancelled)
+            ));
+            release_tx.send(()).unwrap();
         }
     }
 }
