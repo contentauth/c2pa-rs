@@ -14,17 +14,26 @@
 use std::io::{self, Read};
 
 use async_generic::async_generic;
-use contentauth_pki::{ocsp, sdk_compat::parse_certificate};
+#[cfg(test)]
+use contentauth_pki::ocsp;
+use contentauth_pki::{
+    ocsp::acquisition::{acquire, AcquisitionReply, AcquisitionRequest, FetchFailure},
+    sdk_compat::parse_certificate,
+    MAX_RESPONSE_BYTES,
+};
+use contentauth_sans_io_core::{Step, Workflow};
+#[cfg(test)]
 use http::header;
 
+#[cfg(test)]
+use crate::crypto::base64;
 use crate::{
     context::{Context, ProgressPhase},
-    crypto::base64,
     http::{HttpResolverError, MaxResponseBodySize},
 };
 
 // Preserve the existing fetch budget; verification-side budgets are tracked in #3026.
-const MAX_OCSP_RESPONSE_SIZE: usize = 1_000_000;
+const MAX_OCSP_RESPONSE_SIZE: usize = MAX_RESPONSE_BYTES;
 const OCSP_READ_BUFFER_SIZE: usize = 8192;
 
 fn read_ocsp_response(body: impl Read) -> Result<Vec<u8>, HttpResolverError> {
@@ -60,7 +69,8 @@ fn read_ocsp_response(body: impl Read) -> Result<Vec<u8>, HttpResolverError> {
     }
 }
 
-// Common types and structures used across all targets
+// Retain the pre-workflow request construction as a differential test oracle.
+#[cfg(test)]
 struct OcspRequestData {
     request_str: String,
     url: url::Url,
@@ -70,10 +80,54 @@ struct OcspRequestData {
 // AIA responder(s) with `certs[subject_index + 1]` as the issuer. This lets each
 // certificate in the chain (the leaf and each issuing CA) be queried, not just
 // the leaf.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 fn process_ocsp_responders(
     certs: &[Vec<u8>],
     subject_index: usize,
 ) -> Option<Vec<OcspRequestData>> {
+    let expected = legacy_ocsp_responders(certs, subject_index);
+    let mut actual_urls = Vec::new();
+
+    if let Some(mut workflow) = certs
+        .get(subject_index)
+        .and_then(|der| parse_certificate(der).ok())
+        .and_then(|subject| acquire(&subject, certs.get(subject_index + 1)?).ok())
+    {
+        while workflow.advance().unwrap() == Step::AwaitHost {
+            let operation = &workflow.outstanding_requests()[0];
+            let id = operation.id;
+            let reply = match &operation.kind {
+                AcquisitionRequest::Progress { .. } => AcquisitionReply::Continue(true),
+                AcquisitionRequest::HttpGet(request) => {
+                    actual_urls.push(request.uri().to_string());
+
+                    AcquisitionReply::Http(Ok(http::Response::builder()
+                        .status(404)
+                        .body(Vec::new())
+                        .unwrap()))
+                }
+            };
+
+            workflow.fulfill(id, reply).unwrap();
+        }
+
+        assert!(workflow.finish().unwrap().is_none());
+    }
+
+    let expected_urls: Vec<_> = expected
+        .iter()
+        .flatten()
+        .map_while(|request| request.url.join(&request.request_str).ok())
+        .map(|url| url.to_string())
+        .collect();
+    assert_eq!(actual_urls, expected_urls);
+
+    expected
+}
+
+#[cfg(test)]
+fn legacy_ocsp_responders(certs: &[Vec<u8>], subject_index: usize) -> Option<Vec<OcspRequestData>> {
     let subject_der = certs.get(subject_index)?;
     let issuer_der = certs.get(subject_index + 1)?;
 
@@ -116,47 +170,88 @@ pub(crate) fn fetch_ocsp_response(
     subject_index: usize,
     context: &Context,
 ) -> Option<Vec<u8>> {
-    let requests = process_ocsp_responders(certs, subject_index)?;
-    let requests_len = requests.len() as u32;
-    for (step, request_data) in (1..).zip(requests) {
-        context
-            .check_progress(ProgressPhase::FetchingOCSP, step, requests_len)
-            .ok()?;
-        let req_url = request_data.url.join(&request_data.request_str).ok()?;
-
-        let mut request = http::Request::get(req_url.to_string());
-        if let Some(host) = req_url.host() {
-            // for responders that don't support http 1.0
-            request = request.header(header::HOST, host.to_string());
+    let subject = parse_certificate(certs.get(subject_index)?).ok()?;
+    let mut workflow = match acquire(&subject, certs.get(subject_index + 1)?) {
+        Ok(workflow) => workflow,
+        Err(error) => {
+            log::debug!("Could not prepare OCSP acquisition: {error}");
+            return None;
         }
+    };
 
-        let request = request
-            .extension(MaxResponseBodySize(MAX_OCSP_RESPONSE_SIZE as u64))
-            .body(Vec::new())
-            .ok()?;
-        let response = if _sync {
-            context.resolver().http_resolve(request)
-        } else {
-            context.resolver_async().http_resolve_async(request).await
-        };
-
-        let body = match response {
-            Ok(response) if response.status() == 200 => read_ocsp_response(response.into_body()),
-            Ok(_) => continue,
-            Err(error) => Err(error),
-        };
-        match body {
-            Ok(response) => return Some(response),
-            Err(HttpResolverError::ResponseTooLarge) => {
-                log::warn!("OCSP response exceeds the {MAX_OCSP_RESPONSE_SIZE}-byte fetch limit");
+    loop {
+        match workflow.advance() {
+            Ok(Step::Complete) => {
+                return match workflow.finish() {
+                    Ok(response) => response.map(|response| response.into_der()),
+                    Err(error) => {
+                        log::error!("OCSP acquisition workflow failed: {error}");
+                        None
+                    }
+                };
             }
-            Err(error) => {
-                log::debug!("Could not fetch OCSP response: {error}");
+            Ok(Step::AwaitHost) => {}
+            result => {
+                log::error!("Unexpected OCSP acquisition workflow step: {result:?}");
                 return None;
             }
         }
+
+        let Some(operation) = workflow.outstanding_requests().first() else {
+            log::error!("OCSP acquisition workflow has no host request");
+            return None;
+        };
+
+        let id = operation.id;
+        let reply = match &operation.kind {
+            AcquisitionRequest::Progress { step, total } => AcquisitionReply::Continue(
+                context
+                    .check_progress(ProgressPhase::FetchingOCSP, *step, *total)
+                    .is_ok(),
+            ),
+            AcquisitionRequest::HttpGet(request) => {
+                let mut request = request.clone();
+                request
+                    .extensions_mut()
+                    .insert(MaxResponseBodySize(MAX_OCSP_RESPONSE_SIZE as u64));
+
+                let response = if _sync {
+                    context.resolver().http_resolve(request)
+                } else {
+                    context.resolver_async().http_resolve_async(request).await
+                };
+
+                let response = response.and_then(|response| {
+                    let (parts, body) = response.into_parts();
+                    let bytes = if parts.status == 200 {
+                        read_ocsp_response(body)?
+                    } else {
+                        Vec::new()
+                    };
+
+                    Ok(http::Response::from_parts(parts, bytes))
+                });
+
+                AcquisitionReply::Http(response.map_err(|error| match error {
+                    HttpResolverError::ResponseTooLarge => {
+                        log::warn!(
+                            "OCSP response exceeds the {MAX_OCSP_RESPONSE_SIZE}-byte fetch limit"
+                        );
+                        FetchFailure::ResponseTooLarge
+                    }
+                    error => {
+                        log::debug!("Could not fetch OCSP response: {error}");
+                        FetchFailure::Transport
+                    }
+                }))
+            }
+        };
+
+        if let Err(error) = workflow.fulfill(id, reply) {
+            log::error!("Could not fulfill OCSP acquisition request: {error}");
+            return None;
+        }
     }
-    None
 }
 
 #[cfg(test)]
