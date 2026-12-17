@@ -27,8 +27,7 @@ pub(crate) trait Cancel: Send + Sync {
 
 /// A shareable flag that, once cancelled, aborts every request registered with it.
 ///
-/// Clones share state. Cancellation is permanent. A [`child`](Self::child) token is cancelled
-/// with its parent, but cancelling the child leaves the parent untouched.
+/// Clones share state. Cancellation is permanent.
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     inner: Arc<Inner>,
@@ -38,19 +37,22 @@ pub struct CancellationToken {
 struct Inner {
     cancelled: AtomicBool,
     listeners: Mutex<Vec<Weak<dyn Cancel>>>,
-    #[expect(
-        dead_code,
-        reason = "keeps the parent's listener list alive, so a parent's cancellation still \
-                  reaches this token after every handle to an intermediate token is dropped"
-    )]
-    parent: Option<Arc<Inner>>,
 }
 
-impl Cancel for Inner {
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+impl CancellationToken {
+    /// Creates a token that has not been cancelled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancels the token, aborting every request registered with it.
+    ///
+    /// Every request is cancelled even if one's callback panics; the first such panic then resumes.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
         let listeners = std::mem::take(
             &mut *self
+                .inner
                 .listeners
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
@@ -64,33 +66,6 @@ impl Cancel for Inner {
         if let Some(payload) = first_panic {
             panic::resume_unwind(payload);
         }
-    }
-}
-
-impl CancellationToken {
-    /// Creates a token that has not been cancelled.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a token that is cancelled when this token is, and that can be cancelled on its
-    /// own without cancelling this token or its other children.
-    ///
-    /// The child starts cancelled if this token already is.
-    pub fn child(&self) -> Self {
-        let inner = Arc::new(Inner {
-            parent: Some(self.inner.clone()),
-            ..Inner::default()
-        });
-        self.register(Arc::downgrade(&inner) as Weak<dyn Cancel>);
-        Self { inner }
-    }
-
-    /// Cancels the token, aborting every request registered with it and cancelling its children.
-    ///
-    /// Every request is cancelled even if one's callback panics; the first such panic then resumes.
-    pub fn cancel(&self) {
-        self.inner.cancel();
     }
 
     /// Returns `true` once [`cancel`](Self::cancel) has been called on this token or a clone.
@@ -200,42 +175,6 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .len();
         assert_eq!(len, 1);
-    }
-
-    #[test]
-    fn a_child_is_cancelled_with_its_parent_but_not_the_reverse() {
-        let parent = CancellationToken::new();
-        let child = parent.child();
-        let sibling = parent.child();
-
-        child.cancel();
-        assert!(child.is_cancelled());
-        assert!(!parent.is_cancelled());
-        assert!(!sibling.is_cancelled());
-
-        parent.cancel();
-        assert!(sibling.is_cancelled());
-    }
-
-    #[test]
-    fn a_child_of_a_cancelled_token_starts_cancelled() {
-        let parent = CancellationToken::new();
-        parent.cancel();
-        assert!(parent.child().is_cancelled());
-    }
-
-    #[test]
-    fn cancellation_reaches_a_grandchild_and_its_listeners_after_the_child_is_dropped() {
-        let parent = CancellationToken::new();
-        let child = parent.child();
-        let grandchild = child.child();
-        drop(child);
-        let request = Arc::new(Counter::default());
-        grandchild.register(Arc::downgrade(&request) as Weak<dyn Cancel>);
-
-        parent.cancel();
-        assert!(grandchild.is_cancelled());
-        assert_eq!(count(&request), 1);
     }
 
     #[test]

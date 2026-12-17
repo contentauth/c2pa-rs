@@ -480,8 +480,7 @@ impl Context {
     /// - starts with a copy of the custom IO handlers,
     /// - creates its signer and default HTTP resolvers from `settings`, when no custom ones are
     ///   set,
-    /// - is cancelled when this Context is, or starts cancelled if this Context already is.
-    ///   Cancelling the new Context does not cancel this one.
+    /// - shares this Context's cancellation: cancelling either one cancels both.
     ///
     /// As for any Context, the network policy of `settings` (`core.allowed_network_hosts`,
     /// `core.allow_redirects`) does not apply to custom resolvers. To restrict an inherited one,
@@ -527,7 +526,7 @@ impl Context {
                 }
             },
             progress_callback: self.progress_callback.clone(),
-            cancel_token: self.cancel_token.child(),
+            cancel_token: self.cancel_token.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             scheduler: self.scheduler.clone(),
             io: self.io.clone(),
@@ -1037,7 +1036,7 @@ impl Context {
     }
 
     /// Request cancellation of any in-progress operation on this context, and on every context
-    /// created from it with [`sub_context`](Self::sub_context), before or after this call.
+    /// it shares cancellation with through [`sub_context`](Self::sub_context).
     ///
     /// Cancellation is permanent. This is thread-safe and may be called from any thread that
     /// holds an `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
@@ -1585,21 +1584,17 @@ mod tests {
     }
 
     #[test]
-    fn test_sub_context_is_cancelled_with_its_source_only() {
+    fn test_sub_context_shares_cancellation_with_its_source() {
         let source = Context::new();
         let first = source.sub_context(Settings::default());
-        let second = source.sub_context(Settings::default());
+        let second = first.sub_context(Settings::default());
 
-        first.cancel();
-        assert!(!source.is_cancelled());
-        assert!(!second.is_cancelled());
-
-        source.cancel();
+        second.cancel();
+        assert!(source.is_cancelled());
         assert!(matches!(
-            second.check_progress(ProgressPhase::Reading, 1, 1),
+            first.check_progress(ProgressPhase::Reading, 1, 1),
             Err(Error::OperationCancelled)
         ));
-        assert!(source.sub_context(Settings::default()).is_cancelled());
     }
 
     #[test]
