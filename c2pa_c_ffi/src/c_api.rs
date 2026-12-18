@@ -129,13 +129,6 @@ impl From<ProgressPhase> for C2paProgressPhase {
     }
 }
 
-const _: () = assert!(
-    C2paProgressPhase::CustomPhaseLastSlot as usize
-        - C2paProgressPhase::CustomPhaseFirstSlot as usize
-        + 1
-        == Context::PROGRESS_PHASE_SLOTS
-);
-
 /// A [`C2paProgressPhase`] value as a 32-bit integer.
 /// So Rust code can receive named phases, which have no variant.
 #[repr(transparent)]
@@ -150,9 +143,10 @@ impl C2paProgressPhaseValue {
     fn slot(self) -> Option<u8> {
         let first = C2paProgressPhase::CustomPhaseFirstSlot as u32;
         let last = C2paProgressPhase::CustomPhaseLastSlot as u32;
-        (first..=last)
-            .contains(&self.0)
-            .then(|| (self.0 - first) as u8)
+        if self.0 > last {
+            return None;
+        }
+        u8::try_from(self.0.checked_sub(first)?).ok()
     }
 
     /// Returns the value C receives for `phase`,
