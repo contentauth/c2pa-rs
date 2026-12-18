@@ -31,6 +31,7 @@ use crate::{
         self, labels, AssertionMetadata, AssetType, CertificateStatus, DigitalSourceType,
         EmbeddedData, Relationship,
     },
+    asset_io::ParsedAsset,
     claim::Claim,
     context::Context,
     crypto::base64,
@@ -717,6 +718,7 @@ impl Ingredient {
                 self.validation_status = Some(vec![status]);
                 Ok(())
             }
+            Err(Error::OperationCancelled) => Err(Error::OperationCancelled),
             Err(err) => match context.settings().builder.ignore_ingredient_errors {
                 true => {
                     debug!("ignoring ingredient error: {err:?}");
@@ -746,6 +748,42 @@ impl Ingredient {
         }
     }
 
+    /// Adds findings from `current`, the validation results of the store this ingredient was read
+    /// from, that its stored validation results lack.
+    ///
+    /// `assertion_uri` is the URI of this ingredient's assertion in that store. A validator newer
+    /// than the one that produced the stored results can report findings the stored results
+    /// don't contain; recording them keeps the ingredient's attestation complete.
+    pub(crate) fn add_current_validation(
+        &mut self,
+        current: &ValidationResults,
+        store: &Store,
+        assertion_uri: &str,
+    ) {
+        let Some(manifest_label) = self.active_manifest.as_deref() else {
+            return;
+        };
+
+        let had_results = self.validation_results.is_some();
+        let mut results = self.validation_results.take().unwrap_or_default();
+        if !had_results {
+            // Results supersede the legacy statuses when matching, so carry those over.
+            for status in self.validation_status.iter().flatten() {
+                let kind = validation_status::log_kind(status.code());
+                results.add_status(status.clone().set_kind(kind));
+            }
+        }
+
+        let changed =
+            results.add_current_ingredient_results(current, store, assertion_uri, manifest_label);
+        if changed {
+            self.validation_status = results.validation_errors();
+        }
+        if changed || had_results {
+            self.validation_results = Some(results);
+        }
+    }
+
     // Internal utility function to get thumbnail from an assertion.
     fn thumbnail_from_assertion(assertion: &Assertion) -> (&str, &[u8]) {
         (assertion.content_type(), assertion.data())
@@ -765,15 +803,40 @@ impl Ingredient {
     /// Format will be overridden only if it is the default (application/octet-stream).
     #[async_generic]
     pub(crate) fn with_stream<S: Into<String>>(
+        self,
+        format: S,
+        stream: &mut dyn ReadSeek,
+        context: &Context,
+    ) -> Result<Self> {
+        if _sync {
+            self.with_parsed_stream(format, stream, None, context)
+        } else {
+            self.with_parsed_stream_async(format, stream, None, context)
+                .await
+        }
+    }
+
+    /// [`with_stream`](Self::with_stream) with `stream` already parsed by the
+    /// context's container handler for `format`, if `parsed` is given, so it is
+    /// not parsed again.
+    #[async_generic]
+    pub(crate) fn with_parsed_stream<S: Into<String>>(
         mut self,
         format: S,
         stream: &mut dyn ReadSeek,
+        parsed: Option<&ParsedAsset>,
         context: &Context,
     ) -> Result<Self> {
         let format = format.into();
 
         // try to get xmp info, if this fails all XmpInfo fields will be None
-        let xmp_info = XmpInfo::from_source(stream, &format);
+        let xmp_info = match parsed {
+            #[cfg(feature = "unstable_asset_io")]
+            Some(structure) => XmpInfo::from_xmp(
+                crate::asset_handlers::asset_io_adapter::read_xmp_from_structure(structure, stream),
+            ),
+            _ => XmpInfo::from_source_with_context(stream, &format, context),
+        };
 
         if self.instance_id.is_none() {
             self.instance_id = xmp_info.instance_id;
@@ -800,9 +863,9 @@ impl Ingredient {
         stream.rewind()?;
 
         if _sync {
-            self.add_stream_internal(&format, stream, context)
+            self.add_stream_internal(&format, stream, parsed, context)
         } else {
-            self.add_stream_internal_async(&format, stream, context)
+            self.add_stream_internal_async(&format, stream, parsed, context)
                 .await
         }
     }
@@ -813,6 +876,7 @@ impl Ingredient {
         mut self,
         format: &str,
         stream: &mut dyn ReadSeek,
+        parsed: Option<&ParsedAsset>,
         context: &Context,
     ) -> Result<Self> {
         let mut validation_log = StatusTracker::default();
@@ -820,9 +884,16 @@ impl Ingredient {
         // retrieve the manifest bytes from embedded or remote and convert to store if found;
         // also track whether the bytes came from parsing `stream` itself (embedded) as
         // opposed to `manifest_data()` or a remote fallback (not embedded).
-        let jumbf_result = match self.manifest_data() {
-            Some(data) => Ok((data.into_owned(), false)),
-            None => if _sync {
+        let jumbf_result = match (self.manifest_data(), parsed) {
+            (Some(data), _) => Ok((data.into_owned(), false)),
+            #[cfg(feature = "unstable_asset_io")]
+            (None, Some(structure)) => if _sync {
+                Store::load_jumbf_from_structure(stream, structure, context)
+            } else {
+                Store::load_jumbf_from_structure_async(stream, structure, context).await
+            }
+            .map(|(manifest_bytes, remote_url)| (manifest_bytes, remote_url.is_none())),
+            (None, _) => if _sync {
                 Store::load_jumbf_from_stream(format, stream, context)
             } else {
                 Store::load_jumbf_from_stream_async(format, stream, context).await
@@ -831,8 +902,34 @@ impl Ingredient {
         };
 
         // We can't use functional combinators since we can't use async callbacks (https://github.com/rust-lang/rust/issues/62290)
-        let (mut result, manifest_bytes) = match jumbf_result {
-            Ok((manifest_bytes, embedded)) => {
+        let (mut result, manifest_bytes) = match (jumbf_result, parsed) {
+            // Validate the hard binding through the same parse.
+            #[cfg(feature = "unstable_asset_io")]
+            (Ok((manifest_bytes, embedded)), Some(structure)) => {
+                stream.rewind()?;
+                let mut asset =
+                    crate::claim::ClaimAssetData::ParsedStream(&mut *stream, format, structure);
+                let result = if _sync {
+                    Store::from_manifest_data_and_asset(
+                        &manifest_bytes,
+                        &mut asset,
+                        &mut validation_log,
+                        context,
+                        embedded,
+                    )
+                } else {
+                    Store::from_manifest_data_and_asset_async(
+                        &manifest_bytes,
+                        &mut asset,
+                        &mut validation_log,
+                        context,
+                        embedded,
+                    )
+                    .await
+                };
+                (result, Some(manifest_bytes))
+            }
+            (Ok((manifest_bytes, embedded)), _) => {
                 let result = if _sync {
                     Store::from_manifest_data_and_stream_with_embedded(
                         &manifest_bytes,
@@ -855,7 +952,7 @@ impl Ingredient {
                 };
                 (result, Some(manifest_bytes))
             }
-            Err(err) => (Err(err), None),
+            (Err(err), _) => (Err(err), None),
         };
 
         // Fetch ocsp responses and store it with the ingredient
@@ -1060,39 +1157,43 @@ impl Ingredient {
                 let manifest_data = get_resource(&resource_ref.identifier)?;
 
                 // have Store check and load ingredients and add them to a claim
-                let ingredient_store =
+                let new_ingredient_active_manifest_label =
                     Store::load_ingredient_to_claim(claim, &manifest_data, redactions, context)?;
 
-                let ingredient_active_claim = ingredient_store
-                    .provenance_claim()
+                let ingredient_provenance_claim = claim
+                    .claim_ingredient(&new_ingredient_active_manifest_label)
                     .ok_or(Error::JumbfNotFound)?;
 
-                let manifest_label = ingredient_active_claim.label();
-                // get the ingredient map loaded in previous
+                let hash = Store::calc_manifest_box_hash(
+                    ingredient_provenance_claim,
+                    None,
+                    ingredient_provenance_claim.alg(),
+                )?; // get C2PA 1.2 JUMBF box
+                let sig_hash = Claim::calc_sig_box_hash(
+                    ingredient_provenance_claim,
+                    ingredient_provenance_claim.alg(),
+                )?; // needed for v3 ingredients
 
-                let hash = ingredient_store
-                    .get_manifest_box_hashes(ingredient_active_claim)
-                    .manifest_box_hash; // get C2PA 1.2 JUMBF box
-                let sig_hash = ingredient_store
-                    .get_manifest_box_hashes(ingredient_active_claim)
-                    .signature_box_hash; // needed for v3 ingredients
-
-                let uri = jumbf::labels::to_manifest_uri(manifest_label);
-                let signature_uri = jumbf::labels::to_signature_uri(manifest_label);
+                let uri = jumbf::labels::to_manifest_uri(&new_ingredient_active_manifest_label);
+                let signature_uri =
+                    jumbf::labels::to_signature_uri(&new_ingredient_active_manifest_label);
 
                 // Use the parent claim thumbnail if validation passed and it was not redacted.
                 let is_valid = self
                     .validation_results()
                     .is_some_and(|v| v.validation_state() != ValidationState::Invalid);
                 if is_valid {
-                    thumbnail = ingredient_active_claim
+                    thumbnail = ingredient_provenance_claim
                         .assertions()
                         .iter()
                         .find(|hashed_uri| hashed_uri.url().contains(labels::CLAIM_THUMBNAIL))
                         .and_then(|t| {
                             // convert ingredient uris to absolute when adding them
                             // since this uri references a different manifest
-                            let url = jumbf::labels::to_absolute_uri(manifest_label, &t.url());
+                            let url = jumbf::labels::to_absolute_uri(
+                                &new_ingredient_active_manifest_label,
+                                &t.url(),
+                            );
                             if redacted_thumbnail_uris.contains(url.as_str()) {
                                 None
                             } else {
@@ -1104,12 +1205,12 @@ impl Ingredient {
                 (
                     Some(HashedUri::new(
                         uri,
-                        Some(ingredient_active_claim.alg().to_owned()),
+                        Some(ingredient_provenance_claim.alg().to_owned()),
                         hash.as_ref(),
                     )),
                     Some(HashedUri::new(
                         signature_uri,
-                        Some(ingredient_active_claim.alg().to_owned()),
+                        Some(ingredient_provenance_claim.alg().to_owned()),
                         sig_hash.as_ref(),
                     )),
                 )
@@ -1744,6 +1845,37 @@ mod tests {
             result.is_err(),
             "invalid detached manifests must be rejected"
         );
+    }
+
+    /// `ignore_ingredient_errors` does not turn a cancelled read into an ingredient without its
+    /// manifest.
+    #[test]
+    fn test_cancel_is_not_an_ignored_ingredient_error() {
+        use crate::context::ProgressPhase;
+
+        for refused in [
+            ProgressPhase::VerifyingManifest,
+            ProgressPhase::VerifyingSignature,
+            ProgressPhase::VerifyingAssetHash,
+        ] {
+            let context = crate::Context::new()
+                .with_settings(r#"{"builder": {"ignore_ingredient_errors": true}}"#)
+                .unwrap()
+                .with_progress_callback({
+                    let refused = refused.clone();
+                    move |phase, _, _| phase != refused
+                });
+            let mut builder = Builder::from_context(context);
+            let result = builder.add_ingredient_from_stream(
+                r#"{"title":"Test Ingredient"}"#,
+                "image/jpeg",
+                &mut std::io::Cursor::new(include_bytes!("../tests/fixtures/C.jpg")),
+            );
+            assert!(
+                matches!(result, Err(Error::OperationCancelled)),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]
