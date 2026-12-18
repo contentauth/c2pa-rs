@@ -133,6 +133,17 @@ impl BMFFArena {
         self.arena.get(token)
     }
 
+    fn metadata_insertion_offset(&self, bmff_map: &HashMap<String, Vec<Token>>) -> u64 {
+        // Legacy QuickTime files can omit ftyp; prepend metadata in that case.
+        match bmff_map.get("/ftyp").and_then(|tokens| tokens.first()) {
+            Some(token) => {
+                let info = &self.arena[*token].data;
+                info.offset + info.size
+            }
+            None => 0,
+        }
+    }
+
     fn build_bmff_tree<R>(&mut self, reader: &mut R) -> Result<HashMap<String, Vec<Token>>>
     where
         R: Read + Seek + ?Sized,
@@ -459,20 +470,6 @@ pub(crate) struct BoxInfoLite {
     pub size: u64,
 }
 
-impl BoxInfoLite {
-    pub fn start(&self) -> u64 {
-        self.offset
-    }
-
-    pub fn end(&self) -> u64 {
-        self.offset + self.size
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FourCC {
     pub value: [u8; 4],
@@ -698,6 +695,8 @@ fn path_from_token(bmff_tree: &Arena<BoxInfo>, current_node_token: &Token) -> Re
     Ok(path)
 }
 
+// Unused with `unstable_asset_io`: BmffHash finds boxes through asset-io.
+#[cfg_attr(feature = "unstable_asset_io", allow(dead_code))]
 fn get_top_level_box_offsets(
     bmff_tree: &Arena<BoxInfo>,
     bmff_path_map: &HashMap<String, Vec<Token>>,
@@ -742,6 +741,8 @@ fn get_top_level_boxes(
     tl_boxes
 }
 
+// Unused with `unstable_asset_io`: BmffHash finds boxes through asset-io.
+#[cfg_attr(feature = "unstable_asset_io", allow(dead_code))]
 pub fn bmff_to_jumbf_exclusions<R>(
     mut reader: &mut R,
     bmff_exclusions: &[ExclusionsMap],
@@ -1899,7 +1900,14 @@ fn c2pa_boxes_from_tree_and_map<R: Read + Seek + ?Sized>(
 pub(crate) fn read_bmff_c2pa_boxes<R: Read + Seek + ?Sized>(
     reader: &mut R,
 ) -> Result<C2PABmffBoxes> {
-    let (bmff_tree, bmff_map) = BMFFArena::from_stream(reader)?;
+    let (bmff_tree, bmff_map) = BMFFArena::from_stream(reader).map_err(|err| match err {
+        // Truncated or garbled box headers mean the stream isn't valid BMFF
+        // (e.g. a different format passed with a BMFF MIME type).
+        Error::IoError(io_err) => Error::InvalidAsset(format!(
+            "invalid BMFF structure: unable to parse boxes: {io_err}"
+        )),
+        other => other,
+    })?;
 
     reader.rewind()?;
 
@@ -1908,17 +1916,9 @@ pub(crate) fn read_bmff_c2pa_boxes<R: Read + Seek + ?Sized>(
 
 impl C2paReader for BmffIO {
     fn read_c2pa(&self, input_stream: &mut dyn ReadSeek) -> Result<Vec<u8>> {
-        input_stream.seek(SeekFrom::Start(4))?;
-
-        let mut header = [0u8; 4];
-        input_stream.read_exact(&mut header)?;
-
-        if header[..4] != *b"ftyp" {
-            return Err(Error::InvalidAsset(format!(
-                "invalid BMFF structure: expected box type \"ftyp\" at offset 4, found {}",
-                String::from_utf8_lossy(&header[..4])
-            )));
-        }
+        // QuickTime files may legitimately start with a box other than `ftyp`
+        // (e.g. `mdat` or `wide`), so the box parser validates the structure.
+        input_stream.rewind()?;
 
         let c2pa_boxes = read_bmff_c2pa_boxes(input_stream)?;
 
@@ -2161,15 +2161,6 @@ impl C2paWriter for BmffIO {
             return Ok(());
         }
 
-        // since we reached this point we must have an ordinary manifest store so we may need to truncate off
-        // the update manifest
-        // get ftyp location
-        // start after ftyp
-        let ftyp_token = bmff_map.get("/ftyp").ok_or(Error::UnsupportedType)?; // todo check ftyps to make sure we support any special format requirements
-        let ftyp_info = &bmff_tree.as_ref()[ftyp_token[0]].data;
-        let ftyp_offset = ftyp_info.offset;
-        let ftyp_size = ftyp_info.size;
-
         // get position to insert c2pa primary manifest store
         let (c2pa_start, c2pa_length) = match get_uuid_token(
             input_stream,
@@ -2182,7 +2173,7 @@ impl C2paWriter for BmffIO {
 
                 (uuid_info.offset, Some(uuid_info.size))
             }
-            Err(Error::NotFound) => ((ftyp_offset + ftyp_size), None),
+            Err(Error::NotFound) => (bmff_tree.metadata_insertion_offset(&bmff_map), None),
             Err(e) => return Err(e),
         };
 
@@ -2411,16 +2402,7 @@ impl WriteXmp for BmffIO {
         // get position to insert XMP
         let (xmp_start, xmp_length) = match &c2pa_boxes.xmp {
             Some(_xmp) => (c2pa_boxes.xmp_box_offset, Some(c2pa_boxes.xmp_box_size)),
-            None => {
-                // get ftyp location
-                // start after ftyp
-                let ftyp_token = bmff_map.get("/ftyp").ok_or(Error::UnsupportedType)?; // todo check ftyps to make sure we support any special format requirements
-                let ftyp_info = &bmff_tree.as_ref()[ftyp_token[0]].data;
-                let ftyp_offset = ftyp_info.offset;
-                let ftyp_size = ftyp_info.size;
-
-                ((ftyp_offset + ftyp_size), None)
-            }
+            None => (bmff_tree.metadata_insertion_offset(&bmff_map), None),
         };
 
         let mut new_xmp_box: Vec<u8> = Vec::with_capacity(xmp.len() * 2);
@@ -2486,8 +2468,8 @@ impl WriteXmp for BmffIO {
     }
 }
 
-// inject a placeholder free box of free_size at the end of the ftyp box. This is used to reserve
-// space for a manifest box when one does not already exist in the file.
+// Inject a placeholder free box after ftyp, or at the start of a file without ftyp.
+// This reserves space for a manifest box when one does not already exist in the file.
 // Returns the location of the injected placeholder box.  This function assumes the file does not have
 // an existing manifest store and that the placeholder box will be replaced with the manifest store during the first update pass.
 #[allow(dead_code)]
@@ -2512,21 +2494,12 @@ pub(crate) fn inject_placeholder(
         ));
     }
 
-    // since we reached this point we must have an ordinary manifest store so we may need to truncate off
-    // the update manifest
-    // get ftyp location
-    // start after ftyp
-    let ftyp_token = bmff_map.get("/ftyp").ok_or(Error::UnsupportedType)?; // todo check ftyps to make sure we support any special format requirements
-    let ftyp_info = &bmff_tree.as_ref()[ftyp_token[0]].data;
-    let ftyp_offset = ftyp_info.offset;
-    let ftyp_size = ftyp_info.size;
-
     // create free box bytes
     let mut free_box_bytes = Vec::with_capacity(free_size + 8);
     write_free_box(&mut free_box_bytes, free_size)?;
 
     // insertion point
-    let start = ftyp_offset + ftyp_size;
+    let start = bmff_tree.metadata_insertion_offset(&bmff_map);
 
     // write content before free box
     input_stream.rewind()?;
@@ -2726,6 +2699,21 @@ impl SampleTrack {
         sample_id: u32,
         stream_len: u64,
     ) -> Result<Option<Vec<u8>>> {
+        let Some((offset, sample_size)) = self.sample_range(sample_id, stream_len)? else {
+            return Ok(None);
+        };
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; sample_size as usize];
+        reader.read_exact(&mut buf)?;
+        Ok(Some(buf))
+    }
+
+    /// Resolves a sample without reading or allocating its payload.
+    pub(crate) fn sample_range(
+        &self,
+        sample_id: u32,
+        stream_len: u64,
+    ) -> Result<Option<(u64, u64)>> {
         if sample_id == 0 || sample_id > self.sample_count {
             return Ok(None);
         }
@@ -2804,11 +2792,45 @@ impl SampleTrack {
             ));
         }
 
-        reader.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; sample_size as usize];
-        reader.read_exact(&mut buf)?;
+        Ok(Some((offset, sample_size as u64)))
+    }
 
-        Ok(Some(buf))
+    /// Resolves each chunk's contiguous samples without buffering sample data.
+    #[cfg(feature = "unstable_asset_io")]
+    pub(crate) fn chunk_ranges(
+        &self,
+        stream_len: u64,
+        max_chunks: usize,
+    ) -> Result<std::collections::BTreeMap<u32, (u64, u64)>> {
+        let mut chunks: std::collections::BTreeMap<u32, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for sample_id in 1..=self.sample_count {
+            let run = &self.stsc[self.stsc_index(sample_id)?];
+            let chunk_id = sample_id
+                .checked_sub(run.first_sample)
+                .and_then(|n| n.checked_div(run.samples_per_chunk))
+                .and_then(|n| n.checked_add(run.first_chunk))
+                .ok_or_else(|| Error::InvalidAsset("BMFF stsc chunk_id overflow".into()))?;
+            if let Some((offset, len)) = chunks.get_mut(&chunk_id) {
+                *len = len
+                    .checked_add(self.sample_size(sample_id)? as u64)
+                    .filter(|&len| offset.checked_add(len).is_some_and(|end| end <= stream_len))
+                    .ok_or_else(|| {
+                        Error::InvalidAsset("BMFF sample extends beyond end of stream".into())
+                    })?;
+            } else {
+                if chunks.len() >= max_chunks {
+                    return Err(Error::InvalidAsset(
+                        "BMFF timed-media Merkle leaf memory exceeds maximum".into(),
+                    ));
+                }
+                let range = self
+                    .sample_range(sample_id, stream_len)?
+                    .ok_or_else(|| Error::HashMismatch("Merkle location not found".into()))?;
+                chunks.insert(chunk_id, range);
+            }
+        }
+        Ok(chunks)
     }
 }
 
@@ -3156,17 +3178,160 @@ pub mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    /// A new handler for `format`, of the implementation these tests run
+    /// against: asset-io's adapter with the `unstable_asset_io` feature, the legacy
+    /// handler without it. Tests of the legacy handler's own internals
+    /// construct it directly.
+    #[cfg(not(feature = "unstable_asset_io"))]
+    fn test_handler(format: &str) -> BmffIO {
+        BmffIO::new(format)
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    fn test_handler(format: &str) -> crate::asset_handlers::asset_io_adapter::AssetIoAdapter {
+        crate::asset_handlers::asset_io_adapter::AssetIoAdapter::new(format)
+    }
     use crate::utils::{
         io_utils::tempdirectory,
         test::{fixture_path, temp_dir_path},
     };
+
+    fn unsigned_mov(with_ftyp: bool) -> Cursor<Vec<u8>> {
+        let bmff = test_handler("mov");
+        let mut source = std::fs::File::open(fixture_path("c.mov")).unwrap();
+        let mut unsigned = Cursor::new(Vec::new());
+        bmff.remove_c2pa(&mut source, &mut unsigned).unwrap();
+        if !with_ftyp {
+            let (tree, map) = BMFFArena::from_stream(&mut unsigned).unwrap();
+            if let Some(tokens) = map.get("/ftyp") {
+                let offset = usize::try_from(tree.as_ref()[tokens[0]].data.offset).unwrap();
+                // Preserve media offsets while removing the file-type declaration.
+                unsigned.get_mut()[offset + 4..offset + 8].copy_from_slice(b"free");
+            }
+        }
+        let (_, map) = BMFFArena::from_stream(&mut unsigned).unwrap();
+        assert_eq!(map.contains_key("/ftyp"), with_ftyp);
+        unsigned
+    }
+
+    fn assert_mov_samples_equal(expected: &mut Cursor<Vec<u8>>, actual: &mut Cursor<Vec<u8>>) {
+        let expected_media = BmffSampleReader::from_stream(expected).unwrap();
+        let actual_media = BmffSampleReader::from_stream(actual).unwrap();
+        assert_eq!(expected_media.tracks().len(), actual_media.tracks().len());
+        let mut compared = false;
+        for (track_id, track) in expected_media.tracks() {
+            if track.sample_count() > 0 {
+                let sample = expected_media
+                    .read_sample(expected, *track_id, 1)
+                    .unwrap()
+                    .unwrap();
+                assert!(!sample.is_empty());
+                assert_eq!(
+                    sample,
+                    actual_media
+                        .read_sample(actual, *track_id, 1)
+                        .unwrap()
+                        .unwrap()
+                );
+                compared = true;
+            }
+        }
+        assert!(compared);
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "unstable_asset_io",
+        ignore = "asset-io cannot yet add metadata to a QuickTime file without ftyp"
+    )]
+    fn test_mov_manifest_insertion_with_and_without_ftyp() {
+        let bmff = test_handler("mov");
+        for with_ftyp in [true, false] {
+            let mut source = unsigned_mov(with_ftyp);
+            assert!(matches!(
+                bmff.read_c2pa(&mut source),
+                Err(Error::JumbfNotFound)
+            ));
+            let (tree, map) = BMFFArena::from_stream(&mut source).unwrap();
+            let insertion_offset = tree.metadata_insertion_offset(&map) as usize;
+            assert_eq!(insertion_offset == 0, !with_ftyp);
+            let mut output = Cursor::new(Vec::new());
+            bmff.write_c2pa(&mut source, &mut output, b"manifest")
+                .unwrap();
+            assert_eq!(
+                &output.get_ref()[insertion_offset + 4..insertion_offset + 8],
+                b"uuid"
+            );
+            assert_eq!(bmff.read_c2pa(&mut output).unwrap(), b"manifest");
+            assert_mov_samples_equal(&mut source, &mut output);
+
+            for manifest in [b"larger replacement manifest".as_slice(), b"small"] {
+                let mut replaced = Cursor::new(Vec::new());
+                bmff.write_c2pa(&mut output, &mut replaced, manifest)
+                    .unwrap();
+                assert_eq!(bmff.read_c2pa(&mut replaced).unwrap(), manifest);
+                assert_mov_samples_equal(&mut source, &mut replaced);
+                output = replaced;
+            }
+
+            let mut removed = Cursor::new(Vec::new());
+            bmff.remove_c2pa(&mut output, &mut removed).unwrap();
+            assert_eq!(removed.into_inner(), source.into_inner());
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "unstable_asset_io",
+        ignore = "asset-io cannot yet add metadata to a QuickTime file without ftyp"
+    )]
+    fn test_mov_xmp_insertion_with_and_without_ftyp() {
+        let bmff = test_handler("mov");
+        for with_ftyp in [true, false] {
+            let mut source = unsigned_mov(with_ftyp);
+            let mut output = Cursor::new(Vec::new());
+            bmff.write_xmp(&mut source, &mut output, "test xmp")
+                .unwrap();
+            assert_eq!(bmff.read_xmp(&mut output).unwrap(), "test xmp");
+            assert_mov_samples_equal(&mut source, &mut output);
+
+            let mut replaced = Cursor::new(Vec::new());
+            bmff.write_xmp(&mut output, &mut replaced, "replacement xmp")
+                .unwrap();
+            assert_eq!(bmff.read_xmp(&mut replaced).unwrap(), "replacement xmp");
+            assert_mov_samples_equal(&mut source, &mut replaced);
+        }
+    }
+
+    #[test]
+    fn test_mov_placeholder_insertion_with_and_without_ftyp() {
+        for with_ftyp in [true, false] {
+            let mut source = unsigned_mov(with_ftyp);
+            let (tree, map) = BMFFArena::from_stream(&mut source).unwrap();
+            let expected_offset = tree.metadata_insertion_offset(&map);
+            let mut output = Cursor::new(Vec::new());
+            let offset = inject_placeholder(&mut source, &mut output, 1024).unwrap();
+            assert_eq!(offset, expected_offset);
+            assert_mov_samples_equal(&mut source, &mut output);
+
+            let mut manifest = Vec::new();
+            write_c2pa_box(&mut manifest, b"manifest", MANIFEST, &[], 0).unwrap();
+            inject_manifest_into_free_box(&mut output, &manifest, offset).unwrap();
+            assert_eq!(
+                test_handler("mov").read_c2pa(&mut output).unwrap(),
+                b"manifest"
+            );
+            assert_mov_samples_equal(&mut source, &mut output);
+        }
+    }
 
     #[test]
     fn test_read_deep_nesting() {
         let ap = fixture_path("nested_moov_1000.mp4");
         let mut input_stream = std::fs::File::open(&ap).unwrap();
 
-        let bmff = BmffIO::new("mp4");
+        let bmff = test_handler("mp4");
         let cai = bmff.read_c2pa(&mut input_stream);
 
         assert!(cai.is_err());
@@ -3177,7 +3342,7 @@ pub mod tests {
         let ap = fixture_path("video1.mp4");
         let mut input_stream = std::fs::File::open(&ap).unwrap();
 
-        let bmff = BmffIO::new("mp4");
+        let bmff = test_handler("mp4");
         let cai = bmff.read_c2pa(&mut input_stream).unwrap();
 
         assert!(!cai.is_empty());
@@ -3193,7 +3358,7 @@ pub mod tests {
 
         std::fs::copy(source, &output).unwrap();
 
-        let bmff = BmffIO::new("mp4");
+        let bmff = test_handler("mp4");
 
         let eh = bmff.remote_manifest_url_ref().unwrap();
 
@@ -3221,7 +3386,7 @@ pub mod tests {
             let output = temp_dir_path(&temp_dir, "mp4_test.mp4");
 
             if let Ok(_size) = std::fs::copy(source, &output) {
-                let bmff = BmffIO::new("mp4");
+                let bmff = test_handler("mp4");
 
                 //let test_data =  bmff.read_cai_store(&source).unwrap();
                 if let Ok(()) = bmff.save_c2pa_store(&output, test_data) {
@@ -3245,7 +3410,7 @@ pub mod tests {
             let output = temp_dir_path(&temp_dir, "mp4_test.mp4");
 
             if let Ok(_size) = std::fs::copy(&source, &output) {
-                let bmff = BmffIO::new("mp4");
+                let bmff = test_handler("mp4");
 
                 if let Ok(mut test_data) = bmff.read_cai_store(&source) {
                     test_data.append(&mut more_data);
@@ -3271,7 +3436,7 @@ pub mod tests {
             let output = temp_dir_path(&temp_dir, "mp4_test.mp4");
 
             if let Ok(_size) = std::fs::copy(source, &output) {
-                let bmff = BmffIO::new("mp4");
+                let bmff = test_handler("mp4");
 
                 if let Ok(source_data) = bmff.read_cai_store(&output) {
                     // create replacement data of same size
@@ -3298,7 +3463,7 @@ pub mod tests {
         let output = temp_dir_path(&temp_dir, "mp4_test.mp4");
 
         std::fs::copy(source, &output).unwrap();
-        let bmff_io = BmffIO::new("mp4");
+        let bmff_io = test_handler("mp4");
 
         bmff_io.remove_c2pa_store(&output).unwrap();
 
@@ -3326,12 +3491,14 @@ pub mod tests {
         data.extend_from_slice(b"mdat");
         data.extend_from_slice(&0xfffffffffffffff0u64.to_be_bytes());
 
-        let bmff_io = BmffIO::new("mp4");
+        let bmff_io = test_handler("mp4");
         let mut source = Cursor::new(data);
-        assert!(matches!(
-            bmff_io.read_c2pa(&mut source),
-            Err(Error::InvalidAsset(_))
-        ));
+        let result = bmff_io.read_c2pa(&mut source);
+        // asset-io clamps an mdat that runs past the end of the file.
+        #[cfg(not(feature = "unstable_asset_io"))]
+        assert!(matches!(result, Err(Error::InvalidAsset(_))));
+        #[cfg(feature = "unstable_asset_io")]
+        assert!(matches!(result, Err(Error::JumbfNotFound)));
     }
 
     #[test]
@@ -3450,14 +3617,15 @@ pub mod tests {
         write_c2pa_box(&mut data, b"dummy manifest bytes", MANIFEST, &[], 0).unwrap();
         write_c2pa_box(&mut data, b"dummy update bytes", UPDATE, &[], 0).unwrap();
 
-        let bmff_io = BmffIO::new("mp4");
+        let bmff_io = test_handler("mp4");
         let mut source = Cursor::new(data);
         let result = bmff_io.read_c2pa(&mut source);
         assert!(
             matches!(
                 result,
                 Err(Error::C2PAValidation(ref m)) if m == "update manifest without original manifest"
-            ),
+            ) || (cfg!(feature = "unstable_asset_io")
+                && matches!(result, Err(Error::InvalidAsset(_)))),
             "expected update-without-original to be rejected, got {result:?}"
         );
     }
@@ -3467,14 +3635,15 @@ pub mod tests {
         let mut data = minimal_ftyp();
         write_c2pa_box(&mut data, b"dummy original bytes", ORIGINAL, &[], 0).unwrap();
 
-        let bmff_io = BmffIO::new("mp4");
+        let bmff_io = test_handler("mp4");
         let mut source = Cursor::new(data);
         let result = bmff_io.read_c2pa(&mut source);
         assert!(
             matches!(
                 result,
                 Err(Error::C2PAValidation(ref m)) if m == "original manifest without update manifest"
-            ),
+            ) || (cfg!(feature = "unstable_asset_io")
+                && matches!(result, Err(Error::InvalidAsset(_)))),
             "expected original-without-update to be rejected, got {result:?}"
         );
     }
@@ -3486,7 +3655,7 @@ pub mod tests {
         let mut data = minimal_ftyp();
         write_c2pa_box(&mut data, b"dummy manifest bytes", MANIFEST, &[], 0).unwrap();
 
-        let bmff_io = BmffIO::new("mp4");
+        let bmff_io = test_handler("mp4");
         let mut source = Cursor::new(data);
         let result = bmff_io.read_c2pa(&mut source);
         assert!(
@@ -3507,14 +3676,15 @@ pub mod tests {
         // reader would report the asset as carrying no manifest at all.
         write_c2pa_box(&mut data, b"dummy manifest bytes", "notapurpose", &[], 0).unwrap();
 
-        let bmff_io = BmffIO::new("mp4");
+        let bmff_io = test_handler("mp4");
         let mut source = Cursor::new(data);
         let result = bmff_io.read_c2pa(&mut source);
         assert!(
             matches!(
                 result,
                 Err(Error::C2PAValidation(ref m)) if m == "C2PA box present without a readable manifest"
-            ),
+            ) || (cfg!(feature = "unstable_asset_io")
+                && matches!(result, Err(Error::InvalidAsset(_)))),
             "expected retagged-purpose box to be rejected, got {result:?}"
         );
     }
@@ -3534,7 +3704,7 @@ pub mod tests {
         let merkle_data = c2pa_cbor::to_vec(&mm).unwrap();
         write_c2pa_box(&mut data, &[], MERKLE, &merkle_data, 0).unwrap();
 
-        let bmff_io = BmffIO::new("mp4");
+        let bmff_io = test_handler("mp4");
         let mut source = Cursor::new(data);
         let result = bmff_io.read_c2pa(&mut source);
         assert!(
@@ -3551,7 +3721,7 @@ pub mod tests {
         // No C2PA box at all -> genuinely unsigned, must stay JumbfNotFound
         // (the new check must not fire when no C2PA box is present).
         let data = minimal_ftyp();
-        let bmff_io = BmffIO::new("mp4");
+        let bmff_io = test_handler("mp4");
         let mut source = Cursor::new(data);
         let result = bmff_io.read_c2pa(&mut source);
         assert!(
@@ -3562,8 +3732,10 @@ pub mod tests {
 
     #[test]
     fn test_load_jumbf_tampered_box_skips_remote_fallback() {
+        #[cfg(not(feature = "unstable_asset_io"))]
+        use crate::utils::xmp_inmemory_utils::XmpInfo;
         use crate::{
-            utils::xmp_inmemory_utils::{add_provenance, XmpInfo, MIN_XMP},
+            utils::xmp_inmemory_utils::{add_provenance, MIN_XMP},
             Context,
         };
 
@@ -3577,7 +3749,9 @@ pub mod tests {
         write_xmp_box(&mut data, xmp.as_bytes()).unwrap();
 
         // The remote reference is genuinely present, so the fallback would fire
-        // on JumbfNotFound.
+        // on JumbfNotFound. asset-io refuses to parse a C2PA box of unknown
+        // purpose at all, so it reads no XMP either.
+        #[cfg(not(feature = "unstable_asset_io"))]
         assert_eq!(
             XmpInfo::from_source(&mut Cursor::new(data.clone()), "mp4")
                 .provenance
@@ -3588,11 +3762,17 @@ pub mod tests {
         let context = Context::new();
         let mut source = Cursor::new(data);
         let result = crate::store::Store::load_jumbf_from_stream("mp4", &mut source, &context);
+        #[cfg(not(feature = "unstable_asset_io"))]
         assert!(
             matches!(
                 result,
                 Err(Error::C2PAValidation(ref m)) if m == "C2PA box present without a readable manifest"
             ),
+            "tampered C2PA box must be rejected, not fall back to the remote manifest; got {result:?}"
+        );
+        #[cfg(feature = "unstable_asset_io")]
+        assert!(
+            matches!(result, Err(Error::InvalidAsset(_))),
             "tampered C2PA box must be rejected, not fall back to the remote manifest; got {result:?}"
         );
     }

@@ -24,7 +24,7 @@ pub mod sync_impl {
 
     use http::{Request, Response};
 
-    use crate::http::{HttpResolverError, SyncHttpResolver};
+    use crate::{HttpResolverError, RequestTimeout, SyncHttpResolver};
 
     pub type Impl = reqwest::blocking::Client;
 
@@ -58,7 +58,13 @@ pub mod sync_impl {
             &self,
             request: Request<Vec<u8>>,
         ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
-            let response = self.execute(request.try_into()?)?;
+            // The conversion drops request extensions, so the timeout is carried over here.
+            let timeout = request.extensions().get::<RequestTimeout>().copied();
+            let mut request: reqwest::blocking::Request = request.try_into()?;
+            if let Some(RequestTimeout(timeout)) = timeout {
+                *request.timeout_mut() = Some(timeout);
+            }
+            let response = self.execute(request)?;
 
             let mut builder = http::Response::builder()
                 .status(response.status())
@@ -78,7 +84,7 @@ pub mod sync_impl {
     pub mod tests {
         #![allow(clippy::unwrap_used)]
 
-        use crate::http::tests::{
+        use crate::tests::{
             assert_http_resolver, assert_http_resolver_no_redirects,
             assert_http_resolver_with_redirects,
         };
@@ -110,7 +116,9 @@ pub mod async_impl {
     use async_trait::async_trait;
     use http::{Request, Response};
 
-    use crate::http::{AsyncHttpResolver, HttpResolverError};
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::RequestTimeout;
+    use crate::{AsyncHttpResolver, HttpResolverError};
 
     pub type Impl = reqwest::Client;
 
@@ -149,7 +157,15 @@ pub mod async_impl {
             &self,
             request: Request<Vec<u8>>,
         ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
-            let response = self.execute(request.try_into()?).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let timeout = request.extensions().get::<RequestTimeout>().copied();
+            #[allow(unused_mut)]
+            let mut request: reqwest::Request = request.try_into()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(RequestTimeout(timeout)) = timeout {
+                *request.timeout_mut() = Some(timeout);
+            }
+            let response = self.execute(request).await?;
 
             let mut builder = Response::builder().status(response.status());
             #[cfg(not(target_arch = "wasm32"))]
@@ -171,7 +187,7 @@ pub mod async_impl {
     pub mod tests {
         #![allow(clippy::unwrap_used)]
 
-        use crate::http::tests::{
+        use crate::tests::{
             assert_http_resolver_async, assert_http_resolver_no_redirects_async,
             assert_http_resolver_with_redirects_async,
         };
@@ -198,7 +214,7 @@ pub mod async_impl {
     not(target_os = "wasi")
 ))]
 mod reqwest_resolver {
-    use crate::http::HttpResolverError;
+    use crate::HttpResolverError;
 
     impl From<reqwest::Error> for HttpResolverError {
         fn from(value: reqwest::Error) -> Self {

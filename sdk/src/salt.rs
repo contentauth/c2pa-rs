@@ -11,7 +11,7 @@
 // specific language governing permissions and limitations under
 // each license.
 
-use rand_chacha::rand_core::{RngCore, SeedableRng};
+use rand_chacha::rand_core::{Rng, SeedableRng};
 
 /// The SaltGenerator trait always the caller to supply
 /// a function to generate a salt value used when hashing
@@ -23,7 +23,7 @@ pub trait SaltGenerator {
 }
 
 /// Default salt generator
-/// This generator uses OpenSSL to generate a
+/// This generator uses system randomness to seed a ChaCha20 RNG for a
 /// salt of the specified length (default 16 bytes)
 pub struct DefaultSalt {
     salt_len: usize,
@@ -46,9 +46,38 @@ impl Default for DefaultSalt {
 impl SaltGenerator for DefaultSalt {
     fn generate_salt(&self) -> Option<Vec<u8>> {
         let mut salt = vec![0u8; self.salt_len];
-        let mut rng = rand_chacha::ChaCha20Rng::from_os_rng();
+        // None means "omit salt", so entropy failure must fail closed, as from_os_rng did.
+        #[allow(clippy::expect_used)]
+        let mut rng = rand_chacha::ChaCha20Rng::try_from_rng(&mut rand::rngs::SysRng)
+            .expect("failed to seed salt generator from system randomness");
         rng.fill_bytes(&mut salt);
 
         Some(salt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{DefaultSalt, SaltGenerator};
+
+    #[test]
+    fn default_salts_are_unique_and_sixteen_bytes() {
+        let generator = DefaultSalt::default();
+        let first = generator.generate_salt().unwrap();
+        let second = generator.generate_salt().unwrap();
+        assert_eq!(first.len(), 16);
+        assert_eq!(second.len(), 16);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn respects_custom_salt_lengths() {
+        let mut generator = DefaultSalt::default();
+        for len in [0, 1, 32, 64] {
+            generator.set_salt_length(len);
+            assert_eq!(generator.generate_salt().unwrap().len(), len);
+        }
     }
 }
