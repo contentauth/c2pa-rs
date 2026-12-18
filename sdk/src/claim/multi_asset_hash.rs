@@ -258,7 +258,8 @@ impl MultiAssetHash {
             });
 
             if hash.exclusions.as_ref().is_some_and(|exclusions| {
-                !data_hash_exclusions_match_manifest(exclusions, manifest_range.as_ref())
+                // Part ranges are part-relative; a RIFF chunk layout is asset-relative.
+                !data_hash_exclusions_match_manifest(exclusions, manifest_range.as_ref(), None)
                     || exclusions.iter().any(|range| {
                         range
                             .start()
