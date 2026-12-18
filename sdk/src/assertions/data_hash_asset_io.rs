@@ -43,6 +43,7 @@ impl DataHash {
     pub(crate) const BINDING: BindingKind = BindingKind {
         from_claim,
         default_for,
+        prepare_asset: None,
     };
 
     /// A new data hash with `exclusions`, a zero hash of `alg`'s size and padding,

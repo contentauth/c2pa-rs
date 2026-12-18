@@ -24,8 +24,8 @@ as it would on its own.
 
 ### Hard bindings
 
-This path preserves an explicitly supplied DataHash, BoxHash, or BMFF binding and its
-hash algorithm. Without a binding it chooses: BMFF for ISO BMFF, BoxHash for a
+This path preserves an explicitly supplied CollectionHash, DataHash, BoxHash, or BMFF binding and its
+hash algorithm. Without a binding it chooses: CollectionHash for ZIP, BMFF for ISO BMFF, BoxHash for a
 container made entirely of named boxes when `builder.prefer_box_hash` is `true`,
 otherwise DataHash. The setting defaults to `false`, as with `save_to_stream`.
 Container-owned DataHash exclusions are recalculated for the
@@ -76,6 +76,16 @@ Unknown formats use a private, unregistered pass-through handler that describes
 the asset as unnamed payload bytes. They share the normal write-and-hash pipeline
 but cannot embed a manifest or write XMP.
 
+ZIP and ZIP-based formats use asset-io for container reads and writes. Signing
+hashes the members and central directory from asset-io's planned ranges in the
+write pass, then patches the manifest and repairs its ZIP CRCs. OPC content-type
+declarations are prepared before planning; only packages needing that change use
+an intermediate stream. ZIP update manifests remain unsupported; see
+[Current limitations](#current-limitations).
+The collection binding owns these format-specific preparation and validation
+rules through the binding registry's preparation hook; store orchestration only
+reparses a replacement source when one is returned.
+
 ### Merkle trees
 
 When `core.merkle_tree_chunk_size_in_kb` is set, a default ISO BMFF hash covers the
@@ -100,6 +110,17 @@ its proof boxes must already be in the asset. Merkle maps without a computed has
 are rejected.
 
 ### Current limitations
+
+Creating update manifests for ZIP and ZIP-based formats is currently unsupported.
+C2PA 2.5 permits update manifests only when the existing hard binding remains
+valid. The [ZIP central-directory hash](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification.html#_hashing_the_zip_central_directory)
+covers the manifest entry's size and location, and the end-of-central-directory
+record; only the manifest entry's CRC-32 is excluded. Growing the manifest store
+normally changes these hashed fields and invalidates the existing binding.
+An embedded update would therefore need sufficient reserved padding within the
+existing manifest entry while preserving its size and the archive layout. This
+reserved-space workflow is not implemented. Re-sign with a new standard manifest
+and a newly computed collection hash instead.
 
 The deprecated `url` field of a data or BMFF hash is ignored, as C2PA 2.5 directs
 consumers to do: a binding built from the assertion is written without it. The path

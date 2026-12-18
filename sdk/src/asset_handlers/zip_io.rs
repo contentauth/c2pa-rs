@@ -25,6 +25,7 @@ const DATA_DESCRIPTOR_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x07, 0x08];
 const LOCAL_FILE_HEADER_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
 const CENTRAL_DIRECTORY_HEADER_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 
+#[cfg_attr(feature = "unstable_asset_io", allow(dead_code))]
 pub struct ZipIO {}
 
 impl C2paWriter for ZipIO {
@@ -164,6 +165,7 @@ impl AssetIO for ZipIO {
 }
 
 /// Writes a copy of `archive` to `output_stream` with the manifest appended as the last entry.
+#[cfg_attr(feature = "unstable_asset_io", allow(dead_code))]
 fn zip_append_c2pa<R, W>(
     archive: &mut ZipArchive<R>,
     output_stream: &mut W,
@@ -239,6 +241,7 @@ where
 }
 
 /// Writes a copy of `archive` to `output_stream` without the entries named in `exclude`.
+#[cfg_attr(feature = "unstable_asset_io", allow(dead_code))]
 pub(crate) fn zip_remove_entries<R, W>(
     archive: &mut ZipArchive<R>,
     output_stream: &mut W,
@@ -928,6 +931,62 @@ mod tests {
         include_bytes!("../../tests/fixtures/sample1.docx"),
         include_bytes!("../../tests/fixtures/sample1.odt"),
     ];
+
+    #[test]
+    #[cfg(feature = "unstable_asset_io")]
+    fn asset_io_zip_read_write_replace_and_remove() {
+        let context = crate::Context::new();
+        let manifest = context
+            .io()
+            .handler("jpg")
+            .unwrap()
+            .get_reader()
+            .read_c2pa(&mut Cursor::new(include_bytes!(
+                "../../tests/fixtures/CA.jpg"
+            )))
+            .unwrap();
+        for (format, source) in ["zip", "docx", "odt"].into_iter().zip(SAMPLES) {
+            let io = context.io();
+            let handler = io.handler(format).unwrap();
+            let writer = handler.get_writer(format).unwrap();
+            let mut embedded = Cursor::new(Vec::new());
+            writer
+                .write_c2pa(&mut Cursor::new(source), &mut embedded, &manifest)
+                .unwrap();
+            assert_eq!(ZipIO {}.read_c2pa(&mut embedded).unwrap(), manifest);
+            assert_eq!(
+                handler.get_reader().read_c2pa(&mut embedded).unwrap(),
+                manifest
+            );
+
+            let mut replaced = Cursor::new(Vec::new());
+            writer
+                .write_c2pa(&mut embedded, &mut replaced, &manifest)
+                .unwrap();
+            assert_eq!(
+                handler.get_reader().read_c2pa(&mut replaced).unwrap(),
+                manifest
+            );
+            let mut removed = Cursor::new(Vec::new());
+            writer.remove_c2pa(&mut replaced, &mut removed).unwrap();
+            assert!(matches!(
+                handler.get_reader().read_c2pa(&mut removed),
+                Err(Error::JumbfNotFound)
+            ));
+
+            let mut original = ZipArchive::new(Cursor::new(source)).unwrap();
+            let mut restored = ZipArchive::new(removed).unwrap();
+            for index in 0..original.len() {
+                let mut entry = original.by_index(index).unwrap();
+                let mut actual = restored.by_name(&entry.name().unwrap()).unwrap();
+                let mut expected_bytes = Vec::new();
+                let mut actual_bytes = Vec::new();
+                entry.read_to_end(&mut expected_bytes).unwrap();
+                actual.read_to_end(&mut actual_bytes).unwrap();
+                assert_eq!(actual_bytes, expected_bytes, "{format}");
+            }
+        }
+    }
 
     #[test]
     fn test_write_bytes() {
