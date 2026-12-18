@@ -142,6 +142,12 @@ struct BoxRangeInfo {
     allowed_exclusions: Vec<AllowedExclusion>,
 }
 
+struct BoxHashCheck<'a> {
+    expected: &'a [u8],
+    alg: String,
+    inclusions: Vec<HashRange>,
+}
+
 /// Resolves `exclusions`' `boxIndex`-relative ranges against `box_ranges`
 /// (the absolute range and permitted sub-ranges of each name in a
 /// box-hash-map entry, in order). Rejects any exclusion not fully contained
@@ -342,8 +348,102 @@ impl BoxHash {
         if self.boxes.is_empty() {
             return Err(Error::HashMismatch("No box hash found".to_string()));
         }
+        let source_bms = bhp.get_box_map(reader)?;
+        self.verify_box_map_with_progress(reader, alg, source_bms, progress)
+    }
 
-        let mut source_bms = bhp.get_box_map(reader)?;
+    pub(crate) fn verify_box_map_with_progress<F>(
+        &self,
+        reader: &mut dyn ReadSeek,
+        alg: Option<&str>,
+        source_bms: Vec<AssetBoxMap>,
+        progress: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(u32, u32) -> Result<()>,
+    {
+        let (checks, metadata_exclusion_used) = self.plan_box_map(reader, alg, source_bms)?;
+        for check in checks {
+            let computed = hash_stream_by_alg_with_progress(
+                &check.alg,
+                reader,
+                Some(check.inclusions),
+                false,
+                progress,
+            )?;
+            if !vec_compare(check.expected, &computed) {
+                return Err(Error::HashMismatch("Hashes do not match".to_owned()));
+            }
+        }
+        Ok(metadata_exclusion_used)
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    pub(crate) fn verify_structure_hash(
+        &self,
+        reader: &mut dyn ReadSeek,
+        structure: &::asset_io::Structure,
+        alg: Option<&str>,
+        context: &crate::Context,
+    ) -> Result<bool> {
+        use ::asset_io::ByteRange;
+
+        use crate::{
+            assertions::asset_binding::{asset_io_error, hash_structure, HashSpan},
+            asset_handlers::asset_io_adapter::{box_map_from_structure, c2pa_store_item},
+        };
+        let item = c2pa_store_item(structure, reader)?;
+        let boxes = box_map_from_structure(structure, item)?;
+        let (checks, metadata_exclusion_used) = self.plan_box_map(reader, alg, boxes)?;
+        let full_range = ByteRange::new(0, structure.total_size()).map_err(asset_io_error)?;
+        let spans = checks
+            .iter()
+            .map(|check| {
+                let start = check.inclusions.first().map_or(0, HashRange::start);
+                let mut cursor = start;
+                let mut exclusions = Vec::new();
+                for range in &check.inclusions {
+                    if cursor < range.start() {
+                        exclusions.push(
+                            ByteRange::new(cursor, range.start() - cursor)
+                                .map_err(asset_io_error)?,
+                        );
+                    }
+                    cursor = range
+                        .start()
+                        .checked_add(range.length())
+                        .filter(|end| *end <= full_range.end())
+                        .ok_or_else(|| {
+                            Error::BadParam("box hash range exceeds the asset length".into())
+                        })?;
+                }
+                let range = if check.inclusions.is_empty() {
+                    full_range
+                } else {
+                    ByteRange::new(start, cursor - start).map_err(asset_io_error)?
+                };
+                HashSpan::new(range, &check.alg).excluding(exclusions)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let digests = hash_structure(structure, reader, spans, context)?;
+        for (check, digest) in checks.iter().zip(&digests) {
+            if !vec_compare(check.expected, digest) {
+                return Err(Error::HashMismatch("Hashes do not match".to_owned()));
+            }
+        }
+        Ok(metadata_exclusion_used)
+    }
+
+    fn plan_box_map(
+        &self,
+        reader: &mut dyn ReadSeek,
+        alg: Option<&str>,
+        mut source_bms: Vec<AssetBoxMap>,
+    ) -> Result<(Vec<BoxHashCheck<'_>>, bool)> {
+        if self.boxes.is_empty() {
+            return Err(Error::HashMismatch("No box hash found".to_string()));
+        }
+
         // Writers may synthesize a reservation for an embedded store. A
         // sidecar binding describes only real boxes, so that reservation is
         // not an unconsumed source box.
@@ -375,6 +475,7 @@ impl BoxHash {
         Self::append_c2pa_after_box(&mut source_bms, &mut *reader)?;
 
         let mut metadata_exclusion_used = false;
+        let mut checks = Vec::new();
 
         for bm in &self.boxes {
             let mut skip_c2pa = false;
@@ -464,17 +565,11 @@ impl BoxHash {
                 },
             };
 
-            let computed = hash_stream_by_alg_with_progress(
-                &curr_alg,
-                reader,
-                Some(inclusions),
-                false,
-                progress,
-            )?;
-
-            if !vec_compare(&bm.hash, &computed) {
-                return Err(Error::HashMismatch("Hashes do not match".to_owned()));
-            }
+            checks.push(BoxHashCheck {
+                expected: &bm.hash,
+                alg: curr_alg,
+                inclusions,
+            });
         }
 
         // Every box present in the asset must be named in the `boxes` array; a
@@ -490,7 +585,7 @@ impl BoxHash {
             ));
         }
 
-        Ok(metadata_exclusion_used)
+        Ok((checks, metadata_exclusion_used))
     }
 
     pub fn generate_box_hash_from_stream<R>(
@@ -788,6 +883,10 @@ impl AssertionBase for BoxHash {
     }
 }
 
+#[cfg(feature = "unstable_asset_io")]
+#[path = "box_hash_asset_io.rs"]
+mod asset_io_binding;
+
 #[cfg(feature = "file_io")]
 #[cfg(test)]
 mod tests {
@@ -978,11 +1077,11 @@ mod tests {
             .unwrap();
     }
 
-    // Setup a mock for the AssetBoxHash trait
-    mockall::mock! {
-        pub MABH { }
-        impl AssetBoxHash for MABH {
-            fn get_box_map(&self, reader: &mut dyn ReadSeek) -> Result<Vec<AssetBoxMap>>;
+    struct FixedBoxMap(Vec<AssetBoxMap>);
+
+    impl AssetBoxHash for FixedBoxMap {
+        fn get_box_map(&self, _reader: &mut dyn ReadSeek) -> Result<Vec<AssetBoxMap>> {
+            Ok(self.0.clone())
         }
     }
 
@@ -990,23 +1089,16 @@ mod tests {
     fn test_with_no_box_hashes_after_c2pa() {
         // Algorithm to use
         let alg = "sha256";
-        // Create a mock object
-        let mut mock = MockMABH::new();
-        // Setup the expectation when asked for the box map
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![
-                // Make sure the first one is the C2PA box
-                AssetBoxMap::new(vec!["C2PA".to_string()], 0, 10).with_allowed_exclusions(vec![
-                    AllowedExclusion {
-                        start: 0,
-                        length: 10,
-                        kind: ExclusionKind::ManifestOrPadding,
-                    },
-                ]),
-                // And follow with
-                AssetBoxMap::new(vec!["test".to_string()], 10, 10),
-            ])
-        });
+        let box_map = FixedBoxMap(vec![
+            AssetBoxMap::new(vec!["C2PA".to_string()], 0, 10).with_allowed_exclusions(vec![
+                AllowedExclusion {
+                    start: 0,
+                    length: 10,
+                    kind: ExclusionKind::ManifestOrPadding,
+                },
+            ]),
+            AssetBoxMap::new(vec!["test".to_string()], 10, 10),
+        ]);
         // The data size must match what we return in the expectation
         let data = vec![0u8; 20];
         // And create a reader on that data, for the API call
@@ -1014,7 +1106,7 @@ mod tests {
         // Create the BoxHash object
         let mut bh = BoxHash { boxes: Vec::new() };
         // And generate the box hashes
-        let result = bh.generate_box_hash_from_stream(&mut reader, alg, &mock, true);
+        let result = bh.generate_box_hash_from_stream(&mut reader, alg, &box_map, true);
         // We should expect an OK result
         assert!(result.is_ok());
         // With a total of 2 boxes
@@ -1027,23 +1119,16 @@ mod tests {
     fn test_with_no_box_hashes_before_c2pa() {
         // Algorithm to use
         let alg = "sha256";
-        // Create a mock object
-        let mut mock = MockMABH::new();
-        // Setup the expectation when asked for the box map
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![
-                // And follow with
-                AssetBoxMap::new(vec!["test".to_string()], 0, 10),
-                // Make sure the first one is the C2PA box
-                AssetBoxMap::new(vec!["C2PA".to_string()], 10, 10).with_allowed_exclusions(vec![
-                    AllowedExclusion {
-                        start: 0,
-                        length: 10,
-                        kind: ExclusionKind::ManifestOrPadding,
-                    },
-                ]),
-            ])
-        });
+        let box_map = FixedBoxMap(vec![
+            AssetBoxMap::new(vec!["test".to_string()], 0, 10),
+            AssetBoxMap::new(vec!["C2PA".to_string()], 10, 10).with_allowed_exclusions(vec![
+                AllowedExclusion {
+                    start: 0,
+                    length: 10,
+                    kind: ExclusionKind::ManifestOrPadding,
+                },
+            ]),
+        ]);
         // The data size must match what we return in the expectation
         let data = vec![0u8; 20];
         // And create a reader on that data, for the API call
@@ -1051,7 +1136,7 @@ mod tests {
         // Create the BoxHash object
         let mut bh = BoxHash { boxes: Vec::new() };
         // And generate the box hashes
-        let result = bh.generate_box_hash_from_stream(&mut reader, alg, &mock, true);
+        let result = bh.generate_box_hash_from_stream(&mut reader, alg, &box_map, true);
         // We should expect an OK result
         assert!(result.is_ok());
         // With a total of 2 boxes
@@ -1064,24 +1149,17 @@ mod tests {
     fn test_with_no_box_hashes_before_and_after_c2pa() {
         // Algorithm to use
         let alg = "sha256";
-        // Create a mock object
-        let mut mock = MockMABH::new();
-        // Setup the expectation when asked for the box map
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![
-                // And follow with
-                AssetBoxMap::new(vec!["test".to_string()], 0, 10),
-                // Make sure the first one is the C2PA box
-                AssetBoxMap::new(vec!["C2PA".to_string()], 10, 10).with_allowed_exclusions(vec![
-                    AllowedExclusion {
-                        start: 0,
-                        length: 10,
-                        kind: ExclusionKind::ManifestOrPadding,
-                    },
-                ]),
-                AssetBoxMap::new(vec!["test1".to_string()], 20, 10),
-            ])
-        });
+        let box_map = FixedBoxMap(vec![
+            AssetBoxMap::new(vec!["test".to_string()], 0, 10),
+            AssetBoxMap::new(vec!["C2PA".to_string()], 10, 10).with_allowed_exclusions(vec![
+                AllowedExclusion {
+                    start: 0,
+                    length: 10,
+                    kind: ExclusionKind::ManifestOrPadding,
+                },
+            ]),
+            AssetBoxMap::new(vec!["test1".to_string()], 20, 10),
+        ]);
         // The data size must match what we return in the expectation
         let data = vec![0u8; 30];
         // And create a reader on that data, for the API call
@@ -1089,7 +1167,7 @@ mod tests {
         // Create the BoxHash object
         let mut bh = BoxHash { boxes: Vec::new() };
         // And generate the box hashes
-        let result = bh.generate_box_hash_from_stream(&mut reader, alg, &mock, true);
+        let result = bh.generate_box_hash_from_stream(&mut reader, alg, &box_map, true);
         // We should expect an OK result
         assert!(result.is_ok());
         // With a total of 2 boxes
@@ -1130,20 +1208,17 @@ mod tests {
         // CDDL: `"exclusions": [1* box-exclusions-map]` - an empty array is
         // structurally invalid, not equivalent to the key being absent.
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![AssetBoxMap {
-                names: vec!["AAAA".to_string()],
-                excluded: None,
-                range_start: 0,
-                range_len: 10,
-                allowed_exclusions: vec![AllowedExclusion {
-                    start: 0,
-                    length: 10,
-                    kind: ExclusionKind::AssetMetadata,
-                }],
-            }])
-        });
+        let box_map = FixedBoxMap(vec![AssetBoxMap {
+            names: vec!["AAAA".to_string()],
+            excluded: None,
+            range_start: 0,
+            range_len: 10,
+            allowed_exclusions: vec![AllowedExclusion {
+                start: 0,
+                length: 10,
+                kind: ExclusionKind::AssetMetadata,
+            }],
+        }]);
 
         let data: Vec<u8> = (0..10).collect();
         let mut reader = Cursor::new(data);
@@ -1162,7 +1237,9 @@ mod tests {
         };
 
         let result =
-            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &mock, &mut |_, _| Ok(()));
+            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &box_map, &mut |_, _| {
+                Ok(())
+            });
         assert!(
             matches!(&result, Err(Error::C2PAValidation(s)) if s == ASSERTION_BOXESHASH_MALFORMED),
             "unexpected result: {result:?}"
@@ -1175,16 +1252,13 @@ mod tests {
         // otherwise-present `exclusions` value from still satisfying the
         // CDDL `[1* box-exclusions-map]` shape.
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![AssetBoxMap {
-                names: vec!["AAAA".to_string()],
-                excluded: None,
-                range_start: 0,
-                range_len: 10,
-                allowed_exclusions: vec![],
-            }])
-        });
+        let box_map = FixedBoxMap(vec![AssetBoxMap {
+            names: vec!["AAAA".to_string()],
+            excluded: None,
+            range_start: 0,
+            range_len: 10,
+            allowed_exclusions: vec![],
+        }]);
 
         let data: Vec<u8> = (0..10).collect();
         let mut reader = Cursor::new(data);
@@ -1203,7 +1277,9 @@ mod tests {
         };
 
         let result =
-            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &mock, &mut |_, _| Ok(()));
+            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &box_map, &mut |_, _| {
+                Ok(())
+            });
         assert!(
             matches!(&result, Err(Error::C2PAValidation(s)) if s == ASSERTION_BOXESHASH_MALFORMED),
             "unexpected result: {result:?}"
@@ -1215,20 +1291,17 @@ mod tests {
         // Same as above, but for the C2PA store's own box (`skip_c2pa`)
         // rather than an `excluded: true` box.
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![AssetBoxMap {
-                names: vec![C2PA_BOXHASH.to_string()],
-                excluded: None,
-                range_start: 0,
-                range_len: 10,
-                allowed_exclusions: vec![AllowedExclusion {
-                    start: 0,
-                    length: 10,
-                    kind: ExclusionKind::ManifestOrPadding,
-                }],
-            }])
-        });
+        let box_map = FixedBoxMap(vec![AssetBoxMap {
+            names: vec![C2PA_BOXHASH.to_string()],
+            excluded: None,
+            range_start: 0,
+            range_len: 10,
+            allowed_exclusions: vec![AllowedExclusion {
+                start: 0,
+                length: 10,
+                kind: ExclusionKind::ManifestOrPadding,
+            }],
+        }]);
 
         let data: Vec<u8> = (0..10).collect();
         let mut reader = Cursor::new(data);
@@ -1247,7 +1320,9 @@ mod tests {
         };
 
         let result =
-            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &mock, &mut |_, _| Ok(()));
+            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &box_map, &mut |_, _| {
+                Ok(())
+            });
         assert!(
             matches!(&result, Err(Error::C2PAValidation(s)) if s == ASSERTION_BOXESHASH_MALFORMED),
             "unexpected result: {result:?}"
@@ -1262,16 +1337,13 @@ mod tests {
         // `additionalExclusionsPresent` signal - even though this path never
         // classifies the excluded box's content.
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![AssetBoxMap {
-                names: vec!["AAAA".to_string()],
-                excluded: None,
-                range_start: 0,
-                range_len: 10,
-                allowed_exclusions: vec![],
-            }])
-        });
+        let box_map = FixedBoxMap(vec![AssetBoxMap {
+            names: vec!["AAAA".to_string()],
+            excluded: None,
+            range_start: 0,
+            range_len: 10,
+            allowed_exclusions: vec![],
+        }]);
 
         let data: Vec<u8> = (0..10).collect();
         let mut reader = Cursor::new(data);
@@ -1290,7 +1362,9 @@ mod tests {
         };
 
         let result =
-            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &mock, &mut |_, _| Ok(()));
+            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &box_map, &mut |_, _| {
+                Ok(())
+            });
         assert!(result.unwrap());
     }
 
@@ -1299,20 +1373,17 @@ mod tests {
         // The C2PA store's own box is the baseline exclusion, not an
         // "additional" one - even if it's also marked `excluded: true`.
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![AssetBoxMap {
-                names: vec![C2PA_BOXHASH.to_string()],
-                excluded: None,
-                range_start: 0,
-                range_len: 10,
-                allowed_exclusions: vec![AllowedExclusion {
-                    start: 0,
-                    length: 10,
-                    kind: ExclusionKind::ManifestOrPadding,
-                }],
-            }])
-        });
+        let box_map = FixedBoxMap(vec![AssetBoxMap {
+            names: vec![C2PA_BOXHASH.to_string()],
+            excluded: None,
+            range_start: 0,
+            range_len: 10,
+            allowed_exclusions: vec![AllowedExclusion {
+                start: 0,
+                length: 10,
+                kind: ExclusionKind::ManifestOrPadding,
+            }],
+        }]);
 
         let data: Vec<u8> = (0..10).collect();
         let mut reader = Cursor::new(data);
@@ -1331,7 +1402,9 @@ mod tests {
         };
 
         let result =
-            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &mock, &mut |_, _| Ok(()));
+            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &box_map, &mut |_, _| {
+                Ok(())
+            });
         assert!(!result.unwrap());
     }
 
@@ -1342,13 +1415,10 @@ mod tests {
     #[test]
     fn test_verify_rejects_truncated_box_list() {
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![
-                AssetBoxMap::new(vec!["C2PA".to_string()], 0, 10),
-                AssetBoxMap::new(vec!["AAAA".to_string()], 10, 10),
-            ])
-        });
+        let box_map = FixedBoxMap(vec![
+            AssetBoxMap::new(vec!["C2PA".to_string()], 0, 10),
+            AssetBoxMap::new(vec!["AAAA".to_string()], 10, 10),
+        ]);
 
         let data: Vec<u8> = (0..20).collect();
         let mut reader = Cursor::new(data);
@@ -1368,7 +1438,9 @@ mod tests {
         };
 
         let result =
-            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &mock, &mut |_, _| Ok(()));
+            bh.verify_stream_hash_with_progress(&mut reader, Some(alg), &box_map, &mut |_, _| {
+                Ok(())
+            });
         assert!(
             matches!(&result, Err(Error::HashMismatch(s)) if s == ASSERTION_BOXHASH_UNKNOWN_BOX),
             "unexpected result: {result:?}"
@@ -1385,16 +1457,12 @@ mod tests {
 
         // The box map ends at offset 10, but the asset is 20 bytes long: the
         // trailing 10 bytes belong to no box.
-        let make_mock = || {
-            let mut mock = MockMABH::new();
-            mock.expect_get_box_map().returning(|_| {
-                Ok(vec![AssetBoxMap::new(
-                    vec![C2PA_BOXHASH.to_string()],
-                    0,
-                    10,
-                )])
-            });
-            mock
+        let make_box_map = || {
+            FixedBoxMap(vec![AssetBoxMap::new(
+                vec![C2PA_BOXHASH.to_string()],
+                0,
+                10,
+            )])
         };
         let bh = BoxHash {
             boxes: vec![BoxMap {
@@ -1413,7 +1481,7 @@ mod tests {
         let result = bh.verify_stream_hash_with_progress(
             &mut appended,
             Some(alg),
-            &make_mock(),
+            &make_box_map(),
             &mut |_, _| Ok(()),
         );
         assert!(
@@ -1427,7 +1495,7 @@ mod tests {
         let result = bh.verify_stream_hash_with_progress(
             &mut exact,
             Some(alg),
-            &make_mock(),
+            &make_box_map(),
             &mut |_, _| Ok(()),
         );
         assert!(
@@ -1445,16 +1513,12 @@ mod tests {
 
         // Box map ends at offset 10; the asset is 20 bytes, so [10, 20) is the
         // `c2pa.after` trailer the manifest lists and hashes below.
-        let make_mock = || {
-            let mut mock = MockMABH::new();
-            mock.expect_get_box_map().returning(|_| {
-                Ok(vec![AssetBoxMap::new(
-                    vec![C2PA_BOXHASH.to_string()],
-                    0,
-                    10,
-                )])
-            });
-            mock
+        let make_box_map = || {
+            FixedBoxMap(vec![AssetBoxMap::new(
+                vec![C2PA_BOXHASH.to_string()],
+                0,
+                10,
+            )])
         };
 
         let trailer_hash = hash_by_alg(alg, &(10..20u8).collect::<Vec<u8>>(), None);
@@ -1487,7 +1551,7 @@ mod tests {
         let result = bh.verify_stream_hash_with_progress(
             &mut asset,
             Some(alg),
-            &make_mock(),
+            &make_box_map(),
             &mut |_, _| Ok(()),
         );
         assert!(
@@ -1525,7 +1589,7 @@ mod tests {
         let result = bad.verify_stream_hash_with_progress(
             &mut asset,
             Some(alg),
-            &make_mock(),
+            &make_box_map(),
             &mut |_, _| Ok(()),
         );
         assert!(
@@ -1893,16 +1957,13 @@ mod tests {
     #[test]
     fn test_generate_box_hash_from_stream_with_exclusions_rejects_disallowed_request() {
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![AssetBoxMap {
-                names: vec!["AAAA".to_string()],
-                excluded: None,
-                range_start: 0,
-                range_len: 10,
-                allowed_exclusions: vec![],
-            }])
-        });
+        let box_map = FixedBoxMap(vec![AssetBoxMap {
+            names: vec!["AAAA".to_string()],
+            excluded: None,
+            range_start: 0,
+            range_len: 10,
+            allowed_exclusions: vec![],
+        }]);
 
         let data: Vec<u8> = (0..10).collect();
         let mut reader = Cursor::new(data);
@@ -1916,7 +1977,7 @@ mod tests {
         let result = bh.generate_box_hash_from_stream_with_exclusions(
             &mut reader,
             alg,
-            &mock,
+            &box_map,
             false,
             &exclusion_requests,
         );
@@ -1929,35 +1990,32 @@ mod tests {
     #[test]
     fn test_generate_and_verify_with_exclusions() {
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![
-                AssetBoxMap {
-                    names: vec!["AAAA".to_string()],
-                    excluded: None,
-                    range_start: 0,
-                    range_len: 10,
-                    // Only ranges within an AssetMetadata/ManifestOrPadding
-                    // range may be excluded (spec §15.12.3).
-                    allowed_exclusions: vec![AllowedExclusion {
-                        start: 0,
-                        length: 10,
-                        kind: ExclusionKind::AssetMetadata,
-                    }],
-                },
-                AssetBoxMap {
-                    names: vec!["BBBB".to_string()],
-                    excluded: None,
-                    range_start: 10,
-                    range_len: 10,
-                    allowed_exclusions: vec![AllowedExclusion {
-                        start: 0,
-                        length: 10,
-                        kind: ExclusionKind::AssetMetadata,
-                    }],
-                },
-            ])
-        });
+        let box_map = FixedBoxMap(vec![
+            AssetBoxMap {
+                names: vec!["AAAA".to_string()],
+                excluded: None,
+                range_start: 0,
+                range_len: 10,
+                // Only ranges within an AssetMetadata/ManifestOrPadding
+                // range may be excluded (spec §15.12.3).
+                allowed_exclusions: vec![AllowedExclusion {
+                    start: 0,
+                    length: 10,
+                    kind: ExclusionKind::AssetMetadata,
+                }],
+            },
+            AssetBoxMap {
+                names: vec!["BBBB".to_string()],
+                excluded: None,
+                range_start: 10,
+                range_len: 10,
+                allowed_exclusions: vec![AllowedExclusion {
+                    start: 0,
+                    length: 10,
+                    kind: ExclusionKind::AssetMetadata,
+                }],
+            },
+        ]);
 
         let data: Vec<u8> = (0..20).collect();
         let mut reader = Cursor::new(data.clone());
@@ -1980,21 +2038,21 @@ mod tests {
         bh.generate_box_hash_from_stream_with_exclusions(
             &mut reader,
             alg,
-            &mock,
+            &box_map,
             false,
             &exclusion_requests,
         )
         .unwrap();
 
         // Unmodified data verifies.
-        bh.verify_stream_hash(&mut reader, Some(alg), &mock)
+        bh.verify_stream_hash(&mut reader, Some(alg), &box_map)
             .unwrap();
 
         // A change inside an excluded range still verifies.
         let mut inside = data.clone();
         inside[3] ^= 0xff;
         let mut inside_reader = Cursor::new(inside);
-        bh.verify_stream_hash(&mut inside_reader, Some(alg), &mock)
+        bh.verify_stream_hash(&mut inside_reader, Some(alg), &box_map)
             .unwrap();
 
         // A change outside any excluded range invalidates the hash.
@@ -2002,7 +2060,7 @@ mod tests {
         outside[0] ^= 0xff;
         let mut outside_reader = Cursor::new(outside);
         assert!(bh
-            .verify_stream_hash(&mut outside_reader, Some(alg), &mock)
+            .verify_stream_hash(&mut outside_reader, Some(alg), &box_map)
             .is_err());
     }
 
@@ -2015,44 +2073,41 @@ mod tests {
         // translated to the box's position within the merged entry's
         // `names` list (not its position in the original source box list).
         let alg = "sha256";
-        let mut mock = MockMABH::new();
-        mock.expect_get_box_map().returning(|_| {
-            Ok(vec![
-                AssetBoxMap {
-                    names: vec!["AAAA".to_string()],
-                    excluded: None,
-                    range_start: 0,
-                    range_len: 10,
-                    allowed_exclusions: vec![AllowedExclusion {
-                        start: 0,
-                        length: 10,
-                        kind: ExclusionKind::AssetMetadata,
-                    }],
-                },
-                AssetBoxMap {
-                    names: vec![C2PA_BOXHASH.to_string()],
-                    excluded: None,
-                    range_start: 10,
-                    range_len: 5,
-                    allowed_exclusions: vec![AllowedExclusion {
-                        start: 0,
-                        length: 5,
-                        kind: ExclusionKind::ManifestOrPadding,
-                    }],
-                },
-                AssetBoxMap {
-                    names: vec!["BBBB".to_string()],
-                    excluded: None,
-                    range_start: 15,
-                    range_len: 10,
-                    allowed_exclusions: vec![AllowedExclusion {
-                        start: 0,
-                        length: 10,
-                        kind: ExclusionKind::AssetMetadata,
-                    }],
-                },
-            ])
-        });
+        let box_map = FixedBoxMap(vec![
+            AssetBoxMap {
+                names: vec!["AAAA".to_string()],
+                excluded: None,
+                range_start: 0,
+                range_len: 10,
+                allowed_exclusions: vec![AllowedExclusion {
+                    start: 0,
+                    length: 10,
+                    kind: ExclusionKind::AssetMetadata,
+                }],
+            },
+            AssetBoxMap {
+                names: vec![C2PA_BOXHASH.to_string()],
+                excluded: None,
+                range_start: 10,
+                range_len: 5,
+                allowed_exclusions: vec![AllowedExclusion {
+                    start: 0,
+                    length: 5,
+                    kind: ExclusionKind::ManifestOrPadding,
+                }],
+            },
+            AssetBoxMap {
+                names: vec!["BBBB".to_string()],
+                excluded: None,
+                range_start: 15,
+                range_len: 10,
+                allowed_exclusions: vec![AllowedExclusion {
+                    start: 0,
+                    length: 10,
+                    kind: ExclusionKind::AssetMetadata,
+                }],
+            },
+        ]);
 
         let data: Vec<u8> = (0..25).collect();
         let mut reader = Cursor::new(data.clone());
@@ -2078,7 +2133,7 @@ mod tests {
         bh.generate_box_hash_from_stream_with_exclusions(
             &mut reader,
             alg,
-            &mock,
+            &box_map,
             true,
             &exclusion_requests,
         )
@@ -2092,21 +2147,21 @@ mod tests {
         assert_eq!(bh.boxes[2].names, vec!["BBBB".to_string()]);
 
         // Unmodified data verifies.
-        bh.verify_stream_hash(&mut reader, Some(alg), &mock)
+        bh.verify_stream_hash(&mut reader, Some(alg), &box_map)
             .unwrap();
 
         // A change inside AAAA's excluded range still verifies.
         let mut inside_before = data.clone();
         inside_before[3] ^= 0xff;
         let mut inside_before_reader = Cursor::new(inside_before);
-        bh.verify_stream_hash(&mut inside_before_reader, Some(alg), &mock)
+        bh.verify_stream_hash(&mut inside_before_reader, Some(alg), &box_map)
             .unwrap();
 
         // A change inside BBBB's excluded range still verifies.
         let mut inside_after = data.clone();
         inside_after[18] ^= 0xff;
         let mut inside_after_reader = Cursor::new(inside_after);
-        bh.verify_stream_hash(&mut inside_after_reader, Some(alg), &mock)
+        bh.verify_stream_hash(&mut inside_after_reader, Some(alg), &box_map)
             .unwrap();
 
         // A change outside any excluded range (but still within AAAA)
@@ -2115,7 +2170,7 @@ mod tests {
         outside[0] ^= 0xff;
         let mut outside_reader = Cursor::new(outside);
         assert!(bh
-            .verify_stream_hash(&mut outside_reader, Some(alg), &mock)
+            .verify_stream_hash(&mut outside_reader, Some(alg), &box_map)
             .is_err());
     }
 }

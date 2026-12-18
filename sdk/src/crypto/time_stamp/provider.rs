@@ -117,21 +117,25 @@ pub trait AsyncTimeStampProvider: MaybeSync {
     ///
     /// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
     /// Uses the caller's resolver, network policy and timeout settings from `context`.
+    /// Request-body generation and transport failures are returned as
+    /// `Some(Err(_))`, not treated as disabled timestamping.
     async fn send_time_stamp_request(
         &self,
         message: &[u8],
         context: &Context,
     ) -> Option<Result<Vec<u8>, TimeStampError>> {
         if let Some(url) = self.time_stamp_service_url() {
-            if let Ok(body) = self.time_stamp_request_body(message) {
-                let headers: Option<Vec<(String, String)>> = self.time_stamp_request_headers();
-                return Some(
+            return Some(match self.time_stamp_request_body(message) {
+                Ok(body) => {
+                    let headers = self.time_stamp_request_headers();
                     super::http_request::default_rfc3161_request_async(
                         &url, headers, &body, message, context,
                     )
-                    .await,
-                );
-            }
+                    .await
+                }
+
+                Err(error) => Err(error),
+            });
         }
 
         None
@@ -241,7 +245,7 @@ mod tests {
     }
 
     #[c2pa_macros::c2pa_test_async]
-    async fn request_body_failure_currently_behaves_like_no_provider() {
+    async fn request_body_failure_is_propagated_by_async_provider() {
         struct InvalidBody;
         impl TimeStampProvider for InvalidBody {
             fn time_stamp_service_url(&self) -> Option<String> {
@@ -270,12 +274,14 @@ mod tests {
             &crate::Context::new()
         )
         .is_none());
-        assert!(AsyncTimeStampProvider::send_time_stamp_request(
-            &InvalidBody,
-            b"data",
-            &crate::Context::new()
-        )
-        .await
-        .is_none());
+        assert!(matches!(
+            AsyncTimeStampProvider::send_time_stamp_request(
+                &InvalidBody,
+                b"data",
+                &crate::Context::new()
+            )
+            .await,
+            Some(Err(TimeStampError::InternalError(message))) if message == "test body failure"
+        ));
     }
 }
