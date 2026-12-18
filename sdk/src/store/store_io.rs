@@ -1267,7 +1267,7 @@ impl Store {
         let structure = context
             .io()
             .container_handler_for_read(format)
-            .map(|handler| super::store_asset_io::open_structure(handler, &mut stream))
+            .map(|handler| super::store_asset_io::open_structure_for_read(handler, &mut stream))
             .transpose()
             .inspect_err(|e| {
                 log_item!("asset", "error loading file", "load_from_asset")
