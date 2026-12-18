@@ -147,6 +147,40 @@ fn test_reader_validation_state_uses_context_settings() -> Result<()> {
     Ok(())
 }
 
+/// Regression test for #2742: `with_value("trust.trust_anchors", pem)` trusts `pem`.
+#[test]
+fn test_reader_trusts_with_value_legacy_trust_anchors() -> Result<()> {
+    use std::io::Cursor;
+
+    const PEM: &str = include_str!("fixtures/certs/trust/test_cert_root_bundle.pem");
+
+    let sign_context = common::test_context().into_shared();
+    let mut source = Cursor::new(include_bytes!("fixtures/CA.jpg"));
+    let mut dest = Cursor::new(Vec::new());
+    Builder::from_shared_context(&sign_context).sign(
+        sign_context.signer()?,
+        "image/jpeg",
+        &mut source,
+        &mut dest,
+    )?;
+    let signed = dest.into_inner();
+
+    let validation_state = |settings: Settings| -> Result<ValidationState> {
+        let context = Context::new().with_settings(settings)?;
+        Ok(Reader::from_context(context)
+            .with_stream("image/jpeg", Cursor::new(&signed))?
+            .validation_state())
+    };
+
+    assert_eq!(validation_state(Settings::new())?, ValidationState::Valid);
+    assert_eq!(
+        validation_state(Settings::new().with_value("trust.trust_anchors", PEM)?)?,
+        ValidationState::Trusted
+    );
+
+    Ok(())
+}
+
 // ── format-detection tests ────────────────────────────────────────────────────
 
 /// with_stream should succeed even when the caller supplies the wrong MIME type,

@@ -25,6 +25,7 @@ use crate::{
     assertion::{AssertionBase, AssertionData},
     assertions::{labels, Actions, AssertionMetadata, EmbeddedData, Metadata, SoftwareAgent},
     claim::{ClaimAssertionType, RemoteManifest},
+    crypto::internal,
     dynamic_assertion::PartialClaim,
     error::{Error, Result},
     hashed_uri::HashedUri,
@@ -643,6 +644,11 @@ impl Manifest {
                     let uri = to_assertion_uri(manifest_label, label);
                     validation_log.push_current_uri(&uri);
                     let identity_assertion: IdentityAssertion = ma.to_assertion()?;
+                    partial_claim.manifest_timestamp = store.trusted_cawg_timestamp_for_assertion(
+                        claim,
+                        &claim_assertion.label(),
+                        &mut StatusTracker::default(),
+                    )?;
                     let value: Option<serde_json::Value> = if _sync {
                         identity_assertion
                             .validate_partial_claim(&partial_claim, validation_log, context)
@@ -702,7 +708,7 @@ impl Manifest {
                 alg: signature_info.alg,
                 issuer: signature_info.issuer_org,
                 common_name: signature_info.common_name,
-                time: signature_info.date.map(|d| d.to_rfc3339()),
+                time: signature_info.date.map(internal::time::format_with_offset),
                 cert_serial_number: signature_info.cert_serial_number.map(|s| s.to_string()),
                 cert_chain: String::from_utf8(signature_info.cert_chain)
                     .map_err(|_e| Error::CoseInvalidCert)?,
