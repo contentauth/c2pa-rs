@@ -767,6 +767,7 @@ pub trait ComposedManifestRef {
 /// ```compile_fail
 /// use c2pa::asset_io::AssetIO;
 /// ```
+#[derive(Clone)]
 pub struct HandlerRegistry {
     handlers: HashMap<String, Arc<dyn AssetIO>>,
     containers: HashMap<String, String>,

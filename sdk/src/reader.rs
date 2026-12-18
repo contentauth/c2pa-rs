@@ -1537,6 +1537,44 @@ pub mod tests {
         Ok(())
     }
 
+    /// Cancelling during asset hash verification is an error for every hash binding, and is not
+    /// reported as a hash mismatch.
+    #[test]
+    fn test_cancel_during_asset_hash_verification() -> Result<()> {
+        use crate::Builder;
+
+        for (format, source, box_hash) in [
+            ("image/jpeg", IMAGE_WITH_MANIFEST, false),
+            ("image/jpeg", IMAGE_WITH_MANIFEST, true),
+            ("image/heic", SAMPLE1_HEIC, false),
+        ] {
+            // Without `unstable_asset_io`, only compressed manifests use a box hash.
+            let signing_context = test_context()
+                .with_settings_value("builder.prefer_box_hash", box_hash)?
+                .with_settings_value("core.prefer_compress_manifests", box_hash)?;
+            let mut builder = Builder::from_context(signing_context);
+            let context = builder.context().clone();
+            let mut signed = Cursor::new(Vec::new());
+            builder.sign(
+                context.signer()?,
+                format,
+                &mut Cursor::new(source),
+                &mut signed,
+            )?;
+
+            signed.set_position(0);
+            let cancelling = test_context()
+                .with_progress_callback(|phase, _, _| phase != ProgressPhase::VerifyingAssetHash);
+            let result = Reader::from_context(cancelling).with_stream(format, &mut signed);
+            assert!(
+                matches!(result, Err(Error::OperationCancelled)),
+                "{format}, box_hash {box_hash}: {result:?}"
+            );
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn test_reader_trusted() -> Result<()> {
         let context = Context::new();
