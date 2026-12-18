@@ -235,6 +235,15 @@ impl C2paReader for JpegIO {
             return Err(Error::JumbfNotFound);
         }
 
+        let declared_size = Cursor::new(&buffer).read_u32::<BigEndian>()?;
+        if u64::from(declared_size) > buffer.len() as u64 {
+            return Err(Error::InvalidAsset(format!(
+                "Incomplete JPEG C2PA manifest: JUMBF box declares {declared_size} bytes, \
+                 but APP11 segments provide {}; missing or malformed APP11 continuation segments",
+                buffer.len()
+            )));
+        }
+
         Ok(buffer)
     }
 
@@ -1067,6 +1076,20 @@ pub mod tests {
     use wasm_bindgen_test::*;
 
     use super::*;
+
+    /// A new handler for `format`, of the implementation these tests run
+    /// against: asset-io's adapter with the `unstable_asset_io` feature, the legacy
+    /// handler without it. Tests of the legacy handler's own internals
+    /// construct it directly.
+    #[cfg(not(feature = "unstable_asset_io"))]
+    fn test_handler(format: &str) -> JpegIO {
+        JpegIO::new(format)
+    }
+
+    #[cfg(feature = "unstable_asset_io")]
+    fn test_handler(format: &str) -> crate::asset_handlers::asset_io_adapter::AssetIoAdapter {
+        crate::asset_handlers::asset_io_adapter::AssetIoAdapter::new(format)
+    }
     use crate::{
         assertions::ExclusionKind,
         utils::io_utils::{safe_vec, tempdirectory},
@@ -1075,9 +1098,13 @@ pub mod tests {
     // limit must be rejected with an error, not crash the encoder (previously the
     // oversized segment panicked in img-parts via `(len-2).try_into().unwrap()`).
     #[test]
+    #[cfg_attr(
+        feature = "unstable_asset_io",
+        ignore = "asset-io writes XMP over one segment as extended XMP"
+    )]
     fn write_xmp_oversized_is_rejected_not_panic() {
         use crate::asset_io::WriteXmp;
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
         let src = include_bytes!("../../tests/fixtures/C.jpg");
 
         // One byte too big: signature prefix + xmp == MAX_JPEG_SEGMENT_PAYLOAD + 1.
@@ -1168,6 +1195,220 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(feature = "unstable_asset_io")]
+    fn test_asset_io_exif_app1_precedes_c2pa() {
+        use crate::{
+            utils::{test::test_context, test_signer::test_signer},
+            Builder, Reader, SigningAlg, ValidationState,
+        };
+
+        let handler = test_handler("jpg");
+        let source = include_bytes!("../../tests/fixtures/no_manifest.jpg");
+        let store = handler
+            .read_c2pa(&mut Cursor::new(include_bytes!(
+                "../../tests/fixtures/CA.jpg"
+            )))
+            .unwrap();
+
+        let source_jpeg = Jpeg::from_bytes(source.as_slice().into()).unwrap();
+        let exif = &source_jpeg.segments()[0];
+        assert_eq!(exif.marker(), markers::APP1);
+        assert!(exif.contents().starts_with(b"Exif\0\0"));
+        let mut output = Cursor::new(Vec::new());
+        handler
+            .write_c2pa(&mut Cursor::new(source), &mut output, &store)
+            .unwrap();
+        let signed = output.into_inner();
+        let jpeg = Jpeg::from_bytes(signed.clone().into()).unwrap();
+        assert_eq!(jpeg.segments()[0].marker(), markers::APP1);
+        assert_eq!(jpeg.segments()[0].contents(), exif.contents());
+        let manifest_index = jpeg
+            .segments()
+            .iter()
+            .position(|segment| segment.marker() == markers::APP11)
+            .unwrap();
+        let expected_offset = 2 + jpeg.segments()[..manifest_index]
+            .iter()
+            .map(|segment| segment.len_with_entropy() as u64)
+            .sum::<u64>();
+
+        let locations = handler
+            .get_object_locations(&mut Cursor::new(&signed))
+            .unwrap();
+        let manifest = locations
+            .iter()
+            .find(|location| location.htype == ObjectType::C2pa)
+            .unwrap();
+        assert_eq!(manifest.offset, expected_offset);
+        assert_eq!(handler.read_c2pa(&mut Cursor::new(&signed)).unwrap(), store);
+
+        let placeholder = handler
+            .get_object_locations(&mut Cursor::new(source))
+            .unwrap()
+            .into_iter()
+            .find(|location| location.htype == ObjectType::C2pa)
+            .unwrap();
+        let box_map = handler.get_box_map(&mut Cursor::new(source)).unwrap();
+        let c2pa_box = box_map
+            .iter()
+            .find(|entry| entry.names.first().is_some_and(|name| name == C2PA_BOXHASH))
+            .unwrap();
+        assert_eq!(placeholder.offset, expected_offset);
+        assert_eq!(c2pa_box.range_start, expected_offset);
+
+        let mut replaced = Cursor::new(Vec::new());
+        handler
+            .write_c2pa(&mut Cursor::new(&signed), &mut replaced, &store)
+            .unwrap();
+        let replaced_locations = handler
+            .get_object_locations(&mut Cursor::new(replaced.get_ref()))
+            .unwrap();
+        assert_eq!(
+            replaced_locations
+                .iter()
+                .find(|location| location.htype == ObjectType::C2pa)
+                .unwrap()
+                .offset,
+            expected_offset
+        );
+        assert_eq!(
+            handler
+                .read_c2pa(&mut Cursor::new(replaced.get_ref()))
+                .unwrap(),
+            store
+        );
+
+        let signer = test_signer(SigningAlg::Ed25519);
+        let mut builder = Builder::from_context(test_context())
+            .with_definition(
+                r#"{"title":"Exif regression","claim_generator_info":[{"name":"test"}]}"#,
+            )
+            .unwrap();
+        let mut output = Cursor::new(Vec::new());
+        builder
+            .sign(
+                signer.as_ref(),
+                "image/jpeg",
+                &mut Cursor::new(source),
+                &mut output,
+            )
+            .unwrap();
+        let jpeg = Jpeg::from_bytes(output.get_ref().clone().into()).unwrap();
+        assert_eq!(jpeg.segments()[0].marker(), markers::APP1);
+        assert_eq!(jpeg.segments()[0].contents(), exif.contents());
+        let reader = Reader::from_context(test_context())
+            .with_stream("image/jpeg", &mut output)
+            .unwrap();
+        assert!(matches!(
+            reader.validation_state(),
+            ValidationState::Valid | ValidationState::Trusted
+        ));
+        assert!(reader.active_manifest().is_some());
+    }
+
+    #[test]
+    #[cfg(feature = "unstable_asset_io")]
+    fn test_asset_io_jpeg_metadata_and_existing_manifest_order() {
+        let handler = test_handler("jpg");
+        let source = include_bytes!("../../tests/fixtures/no_manifest.jpg");
+        let store = handler
+            .read_c2pa(&mut Cursor::new(include_bytes!(
+                "../../tests/fixtures/CA.jpg"
+            )))
+            .unwrap();
+
+        for (marker, contents) in [
+            (APP0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0".as_slice()),
+            (
+                markers::APP1,
+                b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>".as_slice(),
+            ),
+        ] {
+            let mut jpeg = Jpeg::from_bytes(source.as_slice().into()).unwrap();
+            jpeg.segments_mut().insert(
+                0,
+                JpegSegment::new_with_contents(marker, Bytes::copy_from_slice(contents)),
+            );
+            let mut input = Vec::new();
+            jpeg.encoder().write_to(&mut input).unwrap();
+            let mut output = Cursor::new(Vec::new());
+            handler
+                .write_c2pa(&mut Cursor::new(&input), &mut output, &store)
+                .unwrap();
+            let signed = Jpeg::from_bytes(output.get_ref().clone().into()).unwrap();
+            assert_eq!(signed.segments()[0].marker(), marker);
+            assert_eq!(signed.segments()[0].contents(), contents);
+            assert_eq!(signed.segments()[1].marker(), markers::APP1);
+            assert!(signed.segments()[1].contents().starts_with(EXIF_SIGNATURE));
+            let placeholder = handler
+                .get_object_locations(&mut Cursor::new(&input))
+                .unwrap()
+                .into_iter()
+                .find(|location| location.htype == ObjectType::C2pa)
+                .unwrap();
+            let manifest = handler
+                .get_object_locations(&mut Cursor::new(output.get_ref()))
+                .unwrap()
+                .into_iter()
+                .find(|location| location.htype == ObjectType::C2pa)
+                .unwrap();
+            let boxes = handler.get_box_map(&mut Cursor::new(&input)).unwrap();
+            let c2pa_box = boxes
+                .iter()
+                .find(|entry| entry.names.first().is_some_and(|name| name == C2PA_BOXHASH))
+                .unwrap();
+            assert_eq!(placeholder.offset, manifest.offset);
+            assert_eq!(c2pa_box.range_start, manifest.offset);
+            assert_eq!(handler.read_c2pa(&mut output).unwrap(), store);
+        }
+
+        let mut output = Cursor::new(Vec::new());
+        handler
+            .write_c2pa(&mut Cursor::new(source), &mut output, &store)
+            .unwrap();
+        let mut jpeg = Jpeg::from_bytes(output.into_inner().into()).unwrap();
+        let segments = jpeg.segments_mut();
+        let manifests: Vec<_> = segments
+            .iter()
+            .filter(|segment| segment.marker() == markers::APP11)
+            .cloned()
+            .collect();
+        assert!(!manifests.is_empty());
+        segments.retain(|segment| segment.marker() != markers::APP11);
+        for (index, segment) in manifests.into_iter().enumerate() {
+            segments.insert(index, segment);
+        }
+        let mut manifest_first = Vec::new();
+        jpeg.encoder().write_to(&mut manifest_first).unwrap();
+        let locations = handler
+            .get_object_locations(&mut Cursor::new(&manifest_first))
+            .unwrap();
+        let manifest = locations
+            .iter()
+            .find(|location| location.htype == ObjectType::C2pa)
+            .unwrap();
+        assert_eq!(manifest.offset, 2);
+        let mut replaced = Cursor::new(Vec::new());
+        handler
+            .write_c2pa(&mut Cursor::new(&manifest_first), &mut replaced, &store)
+            .unwrap();
+        let jpeg = Jpeg::from_bytes(replaced.get_ref().clone().into()).unwrap();
+        assert_eq!(jpeg.segments()[0].marker(), markers::APP11);
+        let locations = handler
+            .get_object_locations(&mut Cursor::new(replaced.get_ref()))
+            .unwrap();
+        assert_eq!(
+            locations
+                .iter()
+                .find(|location| location.htype == ObjectType::C2pa)
+                .unwrap()
+                .offset,
+            2
+        );
+        assert_eq!(handler.read_c2pa(&mut replaced).unwrap(), store);
+    }
+
+    #[test]
     fn test_remove_c2pa() {
         let source = crate::utils::test::fixture_path("CA.jpg");
 
@@ -1175,7 +1416,7 @@ pub mod tests {
         let output = crate::utils::test::temp_dir_path(&temp_dir, "CA_test.jpg");
 
         std::fs::copy(source, &output).unwrap();
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         jpeg_io.remove_c2pa_store(&output).unwrap();
 
@@ -1194,7 +1435,7 @@ pub mod tests {
         let source_bytes = std::fs::read(source).unwrap();
         let mut source_stream = Cursor::new(source_bytes);
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
         let jpg_writer = jpeg_io.get_writer("jpg").unwrap();
 
         let output_bytes = Vec::new();
@@ -1222,7 +1463,7 @@ pub mod tests {
         std::fs::copy(source, &output).unwrap();
 
         let test_msg = "this some test xmp data";
-        let handler = JpegIO::new("");
+        let handler = test_handler("jpg");
 
         // write xmp
         let assetio_handler = handler.get_handler("jpg");
@@ -1251,7 +1492,7 @@ pub mod tests {
         let source_bytes = include_bytes!("../../tests/fixtures/CA.jpg");
 
         let test_msg = "this some test xmp data";
-        let handler = JpegIO::new("");
+        let handler = test_handler("jpg");
 
         let assetio_handler = handler.get_handler("jpg");
 
@@ -1280,7 +1521,7 @@ pub mod tests {
 
     #[test]
     fn test_embeddable_manifest() {
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         let source = crate::utils::test::fixture_path("CA.jpg");
 
@@ -1339,10 +1580,14 @@ pub mod tests {
 
         let mut stream = Cursor::new(&data);
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         let result = jpeg_io.get_object_locations(&mut stream);
+        // asset-io reads it as SOI, fill bytes and EOI followed by trailing data.
+        #[cfg(not(feature = "unstable_asset_io"))]
         assert!(matches!(result, Err(Error::InvalidAsset(_))));
+        #[cfg(feature = "unstable_asset_io")]
+        assert!(result.is_ok());
     }
 
     #[test]
@@ -1385,7 +1630,7 @@ pub mod tests {
 
         let mut stream = Cursor::new(&data);
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         let result = jpeg_io.get_object_locations(&mut stream);
         assert!(matches!(result, Err(Error::InvalidAsset(_))));
@@ -1415,7 +1660,7 @@ pub mod tests {
 
         let mut stream = Cursor::new(&data);
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
 
         let _ = jpeg_io.get_object_locations(&mut stream);
     }
@@ -1426,11 +1671,68 @@ pub mod tests {
         let source = crate::utils::test::fixture_path("CA.jpg");
         let mut source_stream = std::fs::File::open(source).unwrap();
 
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
         let output = Vec::new();
         let mut output_stream = Cursor::new(output);
 
         let _ = jpeg_io.write_c2pa(&mut source_stream, &mut output_stream, &some_data);
+    }
+
+    #[test]
+    fn read_c2pa_reports_missing_or_resegmented_continuations() {
+        let jpeg_io = JpegIO {};
+        let source = include_bytes!("../../tests/fixtures/CA.jpg");
+        let store = jpeg_io
+            .read_c2pa(&mut Cursor::new(source.as_slice()))
+            .unwrap();
+        let mut output = Cursor::new(Vec::new());
+        jpeg_io
+            .write_c2pa(&mut Cursor::new(source.as_slice()), &mut output, &store)
+            .unwrap();
+        assert_eq!(jpeg_io.read_c2pa(&mut output).unwrap(), store);
+
+        let jpeg = Jpeg::from_bytes(output.into_inner().into()).unwrap();
+        let cai_segments = get_cai_segments(&jpeg).unwrap();
+        assert!(cai_segments.len() >= 2);
+        let insertion_point = cai_segments[0];
+        let payload: Vec<u8> = cai_segments
+            .iter()
+            .flat_map(|&index| jpeg.segments()[index].contents().iter().copied())
+            .collect();
+
+        for resegment in [false, true] {
+            let mut damaged = jpeg.clone();
+            delete_cai_segments(&mut damaged).unwrap();
+            let extracted_size = if resegment {
+                // Simulate a metadata rewriter that splits concatenated APP11 payloads
+                // without moving each JPEG XT continuation header to its new segment.
+                for (index, chunk) in payload.chunks(MAX_JPEG_SEGMENT_PAYLOAD).enumerate() {
+                    damaged.segments_mut().insert(
+                        insertion_point + index,
+                        JpegSegment::new_with_contents(
+                            markers::APP11,
+                            Bytes::copy_from_slice(chunk),
+                        ),
+                    );
+                }
+                MAX_JPEG_SEGMENT_PAYLOAD - 8
+            } else {
+                damaged
+                    .segments_mut()
+                    .insert(insertion_point, jpeg.segments()[insertion_point].clone());
+                MAX_JPEG_MARKER_SIZE
+            };
+            let mut stream = Cursor::new(Vec::new());
+            damaged.encoder().write_to(&mut stream).unwrap();
+            let expected = format!(
+                "Incomplete JPEG C2PA manifest: JUMBF box declares {} bytes, \
+                 but APP11 segments provide {extracted_size}; missing or malformed APP11 continuation segments",
+                store.len()
+            );
+            assert!(
+                matches!(jpeg_io.read_c2pa(&mut stream), Err(Error::InvalidAsset(message)) if message == expected)
+            );
+        }
     }
 
     // A foreign segment placed between two CAI APP11 segments breaks contiguity,
@@ -1438,7 +1740,7 @@ pub mod tests {
     // (unhashed) bytes. get_object_locations must reject it (C2PA 15.12.1).
     #[test]
     fn noncontiguous_cai_segments_rejected() {
-        let jpeg_io = JpegIO {};
+        let jpeg_io = test_handler("jpg");
         let source = crate::utils::test::fixture_path("CA.jpg");
         let mut buf = Vec::new();
         std::fs::File::open(&source)
@@ -1475,7 +1777,8 @@ pub mod tests {
     }
 
     // End-to-end: a signed update-manifest asset with a non-contiguous CAI
-    // injection must not validate as Valid/Trusted through the Reader.
+    // injection must not validate as Valid/Trusted through the Reader
+    // (either Invalid, or refused as having two manifest stores).
     #[test]
     fn noncontiguous_cai_injection_rejected_by_reader() {
         use crate::{Context, Reader, ValidationState};
@@ -1508,9 +1811,44 @@ pub mod tests {
         let mut out = Cursor::new(Vec::new());
         jpeg.encoder().write_to(&mut out).unwrap();
 
-        let tampered = Reader::from_context(Context::new())
-            .with_stream("image/jpeg", out)
+        // Rejected either way: the reader reports the asset as Invalid, or (when the
+        // JPEG is read through asset-io) refuses it for having two manifest stores.
+        match Reader::from_context(Context::new()).with_stream("image/jpeg", out) {
+            Ok(tampered) => assert_eq!(tampered.validation_state(), ValidationState::Invalid),
+            Err(e) => assert!(matches!(e, Error::TooManyManifestStores), "{e:?}"),
+        }
+    }
+
+    // End-to-end: a real box-hash-signed JPEG with a PDF appended after the EOI
+    // marker (a polyglot) must be rejected, not reported Valid/Trusted. Per C2PA
+    // 2.5 §16.3.3.2 the trailing bytes are an unlisted `c2pa.after` box, so
+    // validation fails with `assertion.boxesHash.unknownBox` (§14.12.3).
+    #[test]
+    fn polyglot_data_after_eoi_rejected_by_reader() {
+        use crate::{
+            validation_results::validation_codes::ASSERTION_BOXHASH_UNKNOWN_BOX, Context, Reader,
+            ValidationState,
+        };
+
+        let mut buf = Vec::new();
+        std::fs::File::open(crate::utils::test::fixture_path("polyglot_signed.jpg"))
+            .unwrap()
+            .read_to_end(&mut buf)
             .unwrap();
-        assert_eq!(tampered.validation_state(), ValidationState::Invalid);
+
+        let reader = Reader::from_context(Context::new())
+            .with_stream("image/jpeg", Cursor::new(buf))
+            .unwrap();
+
+        assert_eq!(reader.validation_state(), ValidationState::Invalid);
+        assert!(
+            reader
+                .validation_status()
+                .unwrap_or_default()
+                .iter()
+                .any(|s| s.code() == ASSERTION_BOXHASH_UNKNOWN_BOX),
+            "expected unknownBox failure, got: {:?}",
+            reader.validation_status()
+        );
     }
 }

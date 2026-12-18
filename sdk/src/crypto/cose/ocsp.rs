@@ -13,7 +13,6 @@
 
 use asn1_rs::FromDer;
 use async_generic::async_generic;
-use chrono::{DateTime, Utc};
 use coset::{cbor::value::Value, CoseSign1, Label};
 use x509_parser::prelude::X509Certificate;
 
@@ -22,9 +21,10 @@ use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{
-            cert_chain_from_sign1, check_end_entity_certificate_profile, validate_cose_tst_info,
-            validate_cose_tst_info_async, CertificateTrustError, CertificateTrustPolicy, CoseError,
+            cert_chain_from_sign1, validate_cose_tst_info, validate_cose_tst_info_async,
+            CertificateTrustError, CertificateTrustPolicy, CoseError, TrustAnchorType,
         },
+        internal,
         ocsp::OcspResponse,
     },
     log_item,
@@ -35,8 +35,6 @@ use crate::{
         SIGNING_CREDENTIAL_OCSP_SKIPPED, SIGNING_CREDENTIAL_REVOKED, SIGNING_CREDENTIAL_UNTRUSTED,
     },
 };
-
-const OCSP_OID_STR: &str = "1.3.6.1.5.5.7.3.9";
 
 /// Given a COSE signature, extract the OCSP data and validate the status of
 /// that report.
@@ -203,9 +201,43 @@ pub fn check_ocsp_status(
             }
         }
 
-        // The stapled response could not be used. If online fetching is disabled,
-        // the validator has chosen not to perform an online OCSP check.
+        // The stapled response could not be used. With online fetching disabled,
+        // use any OCSP responses from certificate status assertions (C2PA §15.9);
+        // if none establishes a status, the validator has chosen not to perform an
+        // online OCSP check.
         if fetch_policy == OcspFetchPolicy::DoNotFetch {
+            if let Some(ocsp_response_ders) = ocsp_responses.filter(|ders| !ders.is_empty()) {
+                let mut cert_status_log = StatusTracker::default();
+                let result = if _sync {
+                    process_ocsp_responses(
+                        sign1,
+                        data,
+                        ctp,
+                        ocsp_response_ders,
+                        tst_info,
+                        &mut cert_status_log,
+                        context.settings(),
+                    )
+                } else {
+                    process_ocsp_responses_async(
+                        sign1,
+                        data,
+                        ctp,
+                        ocsp_response_ders,
+                        tst_info,
+                        &mut cert_status_log,
+                        context.settings(),
+                    )
+                    .await
+                };
+                if result.is_err()
+                    || cert_status_log.has_status(validation_status::SIGNING_CREDENTIAL_NOT_REVOKED)
+                {
+                    validation_log.append(&cert_status_log);
+                    return result;
+                }
+            }
+
             log_item!("", "OCSP fetching skipped", "check_ocsp_status")
                 .validation_status(SIGNING_CREDENTIAL_OCSP_SKIPPED)
                 .informational(validation_log);
@@ -474,33 +506,34 @@ fn check_stapled_ocsp_response(
             return Ok(OcspResponse::default());
         };
 
-        // make sure this is an OCSP signing EKU
-        let mut new_ctp = CertificateTrustPolicy::default();
-        new_ctp.clear_ekus();
-        new_ctp.add_mandatory_ekus(OCSP_OID_STR.as_bytes()); // ocsp signing EKU
-        if check_end_entity_certificate_profile(
-            first_cert,
-            &new_ctp,
-            validation_log,
-            tst_info.as_ref(),
-        )
-        .is_err()
-        {
-            return Ok(OcspResponse::default());
-        }
+        if signing_cert_chain.get(1) == Some(first_cert) {
+            if !issuer_response_authorized(&signing_cert_chain, ctp, signing_time, signing_time) {
+                return Ok(OcspResponse::default());
+            }
+        } else {
+            // Only delegated responders require the OCSP signing EKU.
+            if crate::crypto::cose::CertificateRole::DelegatedOcspResponder
+                .check_profile(
+                    first_cert,
+                    &CertificateTrustPolicy::new(),
+                    validation_log,
+                    tst_info.as_ref(),
+                )
+                .is_err()
+            {
+                return Ok(OcspResponse::default());
+            }
 
-        // validate the trust; complete the responder's path from the signer's
-        // x5chain if the response does not embed the responder's issuing CA
-        let ocsp_cert_chain = extend_ocsp_cert_chain(ocsp_certs, &signing_cert_chain);
-        if ctp
-            .check_certificate_trust(
+            // Complete a delegated responder's path from the signer's x5chain.
+            let ocsp_cert_chain = extend_ocsp_cert_chain(ocsp_certs, &signing_cert_chain);
+            if !delegated_response_authorized(
                 &ocsp_cert_chain,
-                first_cert,
-                signing_time.map(|t| t.timestamp()),
-            )
-            .is_err()
-        {
-            return Ok(OcspResponse::default());
+                &signing_cert_chain,
+                ctp,
+                signing_time,
+            ) {
+                return Ok(OcspResponse::default());
+            }
         }
     } else {
         // we cannot validate the OCSP response was signed by a valid authorized responder so treat as unknown
@@ -509,6 +542,70 @@ fn check_stapled_ocsp_response(
     // only append usable OCSP responses to validation_log
     validation_log.append(&current_validation_log);
     Ok(ocsp_data)
+}
+
+/// Direct CA responses inherit authorization from the credential's issuing
+/// path, not an end-entity OCSP EKU (C2PA 2.5 sections 13.5.1 and 14.9.1).
+/// Fetched responses authorize the CA now without changing the historical
+/// signing time used to validate the credential's path.
+fn issuer_response_authorized(
+    signing_chain: &[Vec<u8>],
+    ctp: &CertificateTrustPolicy,
+    signing_time: Option<time::OffsetDateTime>,
+    responder_time: Option<time::OffsetDateTime>,
+) -> bool {
+    let (Some(leaf), Some(issuer_der)) = (signing_chain.first(), signing_chain.get(1)) else {
+        return false;
+    };
+
+    let Ok((_, issuer)) = X509Certificate::from_der(issuer_der) else {
+        return false;
+    };
+
+    let Ok(check_time) = x509_parser::time::ASN1Time::from_timestamp(
+        responder_time
+            .unwrap_or_else(internal::time::utc_now)
+            .unix_timestamp(),
+    ) else {
+        return false;
+    };
+
+    issuer.validity().is_valid_at(check_time)
+        && ctp
+            .check_certificate_trust(
+                signing_chain,
+                leaf,
+                signing_time.map(|t| t.unix_timestamp()),
+            )
+            .is_ok()
+}
+
+fn delegated_response_authorized(
+    responder_chain: &[Vec<u8>],
+    signing_chain: &[Vec<u8>],
+    ctp: &CertificateTrustPolicy,
+    signing_time: Option<time::OffsetDateTime>,
+) -> bool {
+    let Some(responder) = responder_chain.first() else {
+        return false;
+    };
+
+    let Ok((trust_type, _)) = ctp.check_certificate_trust(
+        responder_chain,
+        responder,
+        signing_time.map(|t| t.unix_timestamp()),
+    ) else {
+        return false;
+    };
+
+    // An explicitly trusted responder is RFC 6960 case 2. Otherwise case 3
+    // requires delegation by the same CA that issued the signing credential.
+    matches!(
+        trust_type,
+        TrustAnchorType::EndEntity | TrustAnchorType::NoCheck
+    ) || signing_chain
+        .get(1)
+        .is_some_and(|issuer| crate::crypto::ocsp::certificate_issued_by(responder, issuer))
 }
 
 /// Extends the certificates embedded in an OCSP response with the signer's
@@ -582,6 +679,7 @@ fn ocsp_signing_chain(certs: &[Vec<u8>], ctp: &CertificateTrustPolicy) -> Vec<Ve
 }
 
 /// Fetches and validates an OCSP response for the given COSE signature.
+/// A revoked signing credential returns a certificate trust error.
 #[async_generic(async_signature(
     sign1: &CoseSign1,
     data: &[u8],
@@ -603,7 +701,7 @@ pub(crate) fn fetch_and_check_ocsp_response(
     let certs = ocsp_signing_chain(&certs, ctp);
 
     // use supplied override time if provided
-    let signing_time: Option<DateTime<Utc>> = match tst_info {
+    let signing_time: Option<time::OffsetDateTime> = match tst_info {
         Some(tst_info) => Some(tst_info.gen_time.clone().into()),
         None => validate_cose_tst_info(
             sign1,
@@ -662,13 +760,19 @@ pub(crate) fn fetch_and_check_ocsp_response(
         return Ok(OcspResponse::default());
     };
 
-    Ok(validate_fetched_ocsp(
+    let response = validate_fetched_ocsp(
         &ocsp_response_der,
         &certs,
         ctp,
         signing_time,
         validation_log,
-    ))
+    );
+    if response.revoked_at.is_some() {
+        return Err(CoseError::CertificateTrustError(
+            CertificateTrustError::CertificateNotTrusted,
+        ));
+    }
+    Ok(response)
 }
 
 /// Validate a fetched OCSP response for the certificate identified by
@@ -680,7 +784,7 @@ fn validate_fetched_ocsp(
     ocsp_response_der: &[u8],
     subject_chain: &[Vec<u8>],
     ctp: &CertificateTrustPolicy,
-    signing_time: Option<DateTime<Utc>>,
+    signing_time: Option<time::OffsetDateTime>,
     validation_log: &mut StatusTracker,
 ) -> OcspResponse {
     // Check the OCSP response, but only if it is well-formed.
@@ -712,42 +816,42 @@ fn validate_fetched_ocsp(
             return OcspResponse::default();
         };
 
-        // make sure this is an OCSP signing EKU
-        let mut new_ctp = CertificateTrustPolicy::default();
-        new_ctp.clear_ekus();
-        new_ctp.add_mandatory_ekus(OCSP_OID_STR.as_bytes()); // ocsp signing EKU
-        if check_end_entity_certificate_profile(
-            first_cert,
-            &new_ctp,
-            &mut current_validation_log,
-            None,
-        )
-        .is_err()
-        {
-            return OcspResponse::default();
-        }
+        if subject_chain.get(1) == Some(first_cert) {
+            if !issuer_response_authorized(subject_chain, ctp, signing_time, None) {
+                return OcspResponse::default();
+            }
+        } else {
+            if crate::crypto::cose::CertificateRole::DelegatedOcspResponder
+                .check_profile(
+                    first_cert,
+                    &CertificateTrustPolicy::new(),
+                    &mut current_validation_log,
+                    None,
+                )
+                .is_err()
+            {
+                return OcspResponse::default();
+            }
 
-        // Validate the trust; complete the responder's path from the signer's
-        // x5chain if the response does not embed the responder's issuing CA.
-        //
-        // This is RFC 6960 section 3.2 requirement 4, "the signer is currently
-        // authorized to provide a response for the certificate in question". The
-        // EKU check above does not establish it: `check_certificate_profile`
-        // inspects a single certificate and builds no path, so a self-signed
-        // certificate carrying id-kp-OCSPSigning satisfies it.
-        let ocsp_cert_chain = extend_ocsp_cert_chain(ocsp_certs, subject_chain);
+            // Validate the trust; complete the responder's path from the signer's
+            // x5chain if the response does not embed the responder's issuing CA.
+            //
+            // This is RFC 6960 section 3.2 requirement 4, "the signer is currently
+            // authorized to provide a response for the certificate in question". The
+            // EKU check above does not establish it: `check_certificate_profile`
+            // inspects a single certificate and builds no path, so a self-signed
+            // certificate carrying id-kp-OCSPSigning satisfies it.
+            let ocsp_cert_chain = extend_ocsp_cert_chain(ocsp_certs, subject_chain);
 
-        // Live-fetched OCSP responses are signed by short-lived responder
-        // certificates that rotate frequently. While `from_der_checked` above
-        // evaluates `revocationTime` against the historical `signing_time`,
-        // the responder's own certificate validity and authorization (RFC 6960
-        // section 3.2 requirement 4) must be evaluated at current time (`None`),
-        // matching `check_end_entity_certificate_profile` above.
-        if ctp
-            .check_certificate_trust(&ocsp_cert_chain, first_cert, None)
-            .is_err()
-        {
-            return OcspResponse::default();
+            // Live-fetched OCSP responses are signed by short-lived responder
+            // certificates that rotate frequently. While `from_der_checked` above
+            // evaluates `revocationTime` against the historical `signing_time`,
+            // the responder's own certificate validity and authorization (RFC 6960
+            // section 3.2 requirement 4) must be evaluated at current time (`None`),
+            // matching `check_end_entity_certificate_profile` above.
+            if !delegated_response_authorized(&ocsp_cert_chain, subject_chain, ctp, None) {
+                return OcspResponse::default();
+            }
         }
     } else {
         // OCSP response must be signed by and the cert chain provided.
@@ -794,10 +898,58 @@ pub fn get_ocsp_der(sign1: &coset::CoseSign1) -> Option<Vec<u8>> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use chrono::{TimeZone, Utc};
+    use std::{
+        io::{Cursor, Read},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
 
-    use super::*;
-    use crate::crypto::cert_chain_pem_to_der;
+    #[cfg(not(target_arch = "wasm32"))]
+    use async_trait::async_trait;
+    use coset::{cbor::value::Value, CoseSign1, Header, Label, ProtectedHeader};
+    use der::{asn1::Any, Decode, Encode};
+    use ed25519_dalek::Signer;
+    use http::{Request, Response};
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    use wasm_bindgen_test::wasm_bindgen_test;
+    use x509_cert::{
+        der::{
+            asn1::{ObjectIdentifier, OctetString},
+            Decode as DerDecode, Encode as DerEncode,
+        },
+        Certificate,
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::check_ocsp_status_async;
+    use super::{check_ocsp_status, ocsp_signing_chain, OcspFetchPolicy, *};
+    #[cfg(feature = "openssl")]
+    use crate::crypto::ocsp::test_responder::TestResponder;
+    use crate::{
+        context::Context,
+        crypto::{
+            asn1::{rfc3161::MessageImprint, AlgorithmIdentifier, GeneralizedTime},
+            cert_chain_pem_to_der,
+            cose::{parse_cose_sign1, CertificateTrustPolicy, TrustAnchorType},
+            ocsp::{
+                test_responder::{
+                    encode_response, good_basic_response, ocsp_time, IssuerResponder,
+                },
+                OcspResponse,
+            },
+        },
+        http::{AsyncHttpResolver, HttpResolverError, SyncHttpResolver},
+        settings::Settings,
+        status_tracker::StatusTracker,
+        store::Store,
+        validation_status::{
+            SIGNING_CREDENTIAL_INVALID, SIGNING_CREDENTIAL_NOT_REVOKED,
+            SIGNING_CREDENTIAL_OCSP_INACCESSIBLE, SIGNING_CREDENTIAL_REVOKED,
+        },
+        Reader, ValidationState,
+    };
 
     // es256.pub is a two-certificate chain: [signing leaf, intermediate CA]
     fn leaf_and_intermediate() -> Vec<Vec<u8>> {
@@ -805,7 +957,7 @@ mod tests {
         cert_chain_pem_to_der(pem).unwrap()
     }
 
-    fn ocsp_signing_chain() -> Vec<Vec<u8>> {
+    fn ocsp_signing_chain_fixture() -> Vec<Vec<u8>> {
         let pem = include_bytes!("../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem");
         cert_chain_pem_to_der(pem).unwrap()
     }
@@ -821,9 +973,6 @@ mod tests {
 
     #[test]
     fn ocsp_signing_chain_resolves_issuer_from_anchor() {
-        use super::ocsp_signing_chain;
-        use crate::crypto::cose::{CertificateTrustPolicy, TrustAnchorType};
-
         let chain = leaf_and_intermediate(); // [leaf, issuing CA]
         let leaf = vec![chain[0].clone()];
 
@@ -876,25 +1025,13 @@ mod tests {
     // issuer is resolved from the anchor.
     #[test]
     fn revoked_lone_leaf_detected_after_issuer_resolved() {
-        use chrono::{TimeZone, Utc};
-
-        use super::ocsp_signing_chain;
-        use crate::{
-            crypto::{
-                cose::{CertificateTrustPolicy, TrustAnchorType},
-                ocsp::OcspResponse,
-            },
-            status_tracker::StatusTracker,
-            validation_status::SIGNING_CREDENTIAL_REVOKED,
-        };
-
         let full_chain = cert_chain_pem_to_der(include_bytes!(
             "../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem"
         ))
         .unwrap();
         let leaf = vec![full_chain[0].clone()];
         let revoked = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
-        let test_time = Utc.with_ymd_and_hms(2024, 2, 1, 8, 0, 0).unwrap();
+        let test_time = time::macros::datetime!(2024-02-01 08:00:00 UTC);
 
         // Without the issuer, the certId cannot be matched: revoked not applied.
         let mut log = StatusTracker::default();
@@ -940,8 +1077,8 @@ mod tests {
         // (does not chain to a trust anchor with the OCSP-signing EKU) is
         // discarded, so no revocation is asserted from it (RFC 6960 section 3.2).
         let rsp = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
-        let chain = ocsp_signing_chain();
-        let test_time = Utc.with_ymd_and_hms(2024, 2, 1, 8, 0, 0).unwrap();
+        let chain = ocsp_signing_chain_fixture();
+        let test_time = time::macros::datetime!(2024-02-01 08:00:00 UTC);
 
         let mut log = StatusTracker::default();
         let resp = validate_fetched_ocsp(
@@ -966,8 +1103,8 @@ mod tests {
         // validity at current time while still evaluating `revocationTime`
         // against `signing_time`.
         let rsp = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
-        let chain = ocsp_signing_chain();
-        let test_time = Utc.with_ymd_and_hms(2024, 2, 1, 8, 0, 0).unwrap();
+        let chain = ocsp_signing_chain_fixture();
+        let test_time = time::macros::datetime!(2024-02-01 08:00:00 UTC);
 
         let mut ctp = CertificateTrustPolicy::new();
         ctp.add_end_entity_credentials(include_bytes!(
@@ -988,8 +1125,8 @@ mod tests {
         // carry the claim signature box URI (the caller's current URI), not
         // the "OCSP_RESPONSE" placeholder.
         let rsp = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
-        let chain = ocsp_signing_chain();
-        let test_time = Utc.with_ymd_and_hms(2024, 2, 1, 8, 0, 0).unwrap();
+        let chain = ocsp_signing_chain_fixture();
+        let test_time = time::macros::datetime!(2024-02-01 08:00:00 UTC);
         let signature_uri = "self#jumbf=/c2pa/urn:c2pa:test/c2pa.signature";
 
         let mut ctp = CertificateTrustPolicy::new();
@@ -1013,7 +1150,7 @@ mod tests {
     #[test]
     fn validate_fetched_ocsp_ignores_unusable_response() {
         // An undecodable response yields no cert data and no status.
-        let chain = ocsp_signing_chain();
+        let chain = ocsp_signing_chain_fixture();
         let mut log = StatusTracker::default();
         let resp = validate_fetched_ocsp(
             &[0xde, 0xad, 0xbe, 0xef],
@@ -1048,9 +1185,7 @@ mod tests {
 
     #[test]
     fn process_ocsp_responses_skips_expired_good_response() {
-        use crate::crypto::asn1::{rfc3161::MessageImprint, AlgorithmIdentifier, GeneralizedTime};
-
-        let chain = ocsp_signing_chain();
+        let chain = ocsp_signing_chain_fixture();
         let sign1 = sign1_with_x5chain(&chain);
         let good = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der").to_vec();
         let revoked =
@@ -1117,19 +1252,111 @@ mod tests {
         assert!(!log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
     }
 
+    #[c2pa_macros::c2pa_test_async]
+    async fn fetched_leaf_revocation_returns_trust_error() {
+        struct RevokedResolver(Arc<AtomicUsize>);
+
+        impl SyncHttpResolver for RevokedResolver {
+            fn http_resolve(
+                &self,
+                _: Request<Vec<u8>>,
+            ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let der = include_bytes!(
+                    "../../../tests/fixtures/crypto/ocsp/es256_revoked_response.der"
+                )
+                .to_vec();
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Box::new(Cursor::new(der)) as Box<dyn Read>)
+                    .unwrap())
+            }
+        }
+
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        impl AsyncHttpResolver for RevokedResolver {
+            async fn http_resolve_async(
+                &self,
+                request: Request<Vec<u8>>,
+            ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+                self.http_resolve(request)
+            }
+        }
+
+        let mut chain = leaf_and_intermediate();
+        let mut leaf = Certificate::from_der(&chain[0]).unwrap();
+        let online_leaf = Certificate::from_der(&ca_chain()[0]).unwrap();
+        // Add a fixture AIA without changing the certificate ID matched by OCSP.
+        // This isolates the fetch path; COSE certificate-chain verification is separate.
+        let aia = online_leaf
+            .tbs_certificate
+            .extensions
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|extension| extension.extn_id.to_string() == "1.3.6.1.5.5.7.1.1")
+            .cloned()
+            .unwrap();
+        leaf.tbs_certificate.extensions.as_mut().unwrap().push(aia);
+        chain[0] = leaf.to_der().unwrap();
+        let sign1 = sign1_with_x5chain(&chain);
+        let mut ctp = CertificateTrustPolicy::default();
+        ctp.add_end_entity_credentials(include_bytes!(
+            "../../../tests/fixtures/crypto/ocsp/es256_revoked_responder.pem"
+        ))
+        .unwrap();
+
+        for use_async in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let context = Context::new()
+                .with_resolver(RevokedResolver(calls.clone()))
+                .with_resolver_async(RevokedResolver(calls.clone()))
+                .with_settings(serde_json::json!({
+                    "verify": {"ocsp_fetch": true, "ocsp_fetch_should_override": false}
+                }))
+                .unwrap();
+            let mut log = StatusTracker::default();
+            let result = if use_async {
+                check_ocsp_status_async(
+                    &sign1,
+                    b"payload",
+                    OcspFetchPolicy::FetchAllowed,
+                    &ctp,
+                    None,
+                    None,
+                    &mut log,
+                    &context,
+                )
+                .await
+            } else {
+                check_ocsp_status(
+                    &sign1,
+                    b"payload",
+                    OcspFetchPolicy::FetchAllowed,
+                    &ctp,
+                    None,
+                    None,
+                    &mut log,
+                    &context,
+                )
+            };
+            assert!(calls.load(Ordering::SeqCst) > 0);
+            assert!(log.has_status(SIGNING_CREDENTIAL_REVOKED));
+            assert!(!log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+            assert!(matches!(
+                result,
+                Err(CoseError::CertificateTrustError(
+                    CertificateTrustError::CertificateNotTrusted
+                ))
+            ));
+        }
+    }
+
     // Drives the full online path: each cert (leaf and issuing CA) is queried
     // against its own AIA responder and the responses are processed.
     #[test]
     fn fetch_and_check_queries_leaf_and_ca() {
-        use std::io::{Cursor, Read};
-
-        use http::{Request, Response};
-
-        use crate::{
-            context::Context,
-            http::{HttpResolverError, SyncHttpResolver},
-        };
-
         struct OcspResolver;
         impl SyncHttpResolver for OcspResolver {
             fn http_resolve(
@@ -1164,16 +1391,6 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn fetch_and_check_queries_leaf_and_ca_async() {
-        use std::io::{Cursor, Read};
-
-        use async_trait::async_trait;
-        use http::{Request, Response};
-
-        use crate::{
-            context::Context,
-            http::{AsyncHttpResolver, HttpResolverError},
-        };
-
         struct OcspResolver;
         #[async_trait]
         impl AsyncHttpResolver for OcspResolver {
@@ -1206,15 +1423,6 @@ mod tests {
     // continues) and the leaf is reported inaccessible.
     #[test]
     fn fetch_and_check_handles_unreachable_responders() {
-        use std::io::Read;
-
-        use http::{Request, Response};
-
-        use crate::{
-            context::Context,
-            http::{HttpResolverError, SyncHttpResolver},
-        };
-
         struct FailingResolver;
         impl SyncHttpResolver for FailingResolver {
             fn http_resolve(
@@ -1244,15 +1452,6 @@ mod tests {
     // from the anchor, proving `ocsp_signing_chain` is wired at the call site.
     #[test]
     fn check_ocsp_status_stapled_revoked_lone_leaf() {
-        use coset::{cbor::value::Value, CoseSign1, Header, Label, ProtectedHeader};
-
-        use super::{check_ocsp_status, OcspFetchPolicy};
-        use crate::{
-            context::Context,
-            crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
-            status_tracker::StatusTracker,
-        };
-
         let full_chain = cert_chain_pem_to_der(include_bytes!(
             "../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem"
         ))
@@ -1340,20 +1539,6 @@ mod tests {
     // the OCSP request be built, so the lone leaf is queried rather than skipped.
     #[test]
     fn check_ocsp_status_fetch_resolves_issuer_for_lone_leaf() {
-        use std::io::{Cursor, Read};
-
-        use coset::{cbor::value::Value, CoseSign1, Header, Label, ProtectedHeader};
-        use http::{Request, Response};
-
-        use super::{check_ocsp_status, OcspFetchPolicy};
-        use crate::{
-            context::Context,
-            crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
-            http::{HttpResolverError, SyncHttpResolver},
-            status_tracker::StatusTracker,
-            validation_status::SIGNING_CREDENTIAL_OCSP_INACCESSIBLE,
-        };
-
         let full_chain = cert_chain_pem_to_der(include_bytes!(
             "../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem"
         ))
@@ -1432,30 +1617,6 @@ mod tests {
 
     #[test]
     fn check_ocsp_status_fetch_override_bypasses_staple_and_falls_back_on_failure() {
-        use std::{
-            io::{Cursor, Read},
-            sync::{
-                atomic::{AtomicUsize, Ordering},
-                Arc,
-            },
-        };
-
-        use coset::{cbor::value::Value, CoseSign1, Header, Label, ProtectedHeader};
-        use http::{Request, Response};
-
-        use super::{check_ocsp_status, OcspFetchPolicy};
-        use crate::{
-            context::Context,
-            crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
-            http::{HttpResolverError, SyncHttpResolver},
-            settings::Settings,
-            status_tracker::StatusTracker,
-            validation_status::{
-                SIGNING_CREDENTIAL_NOT_REVOKED, SIGNING_CREDENTIAL_OCSP_INACCESSIBLE,
-                SIGNING_CREDENTIAL_REVOKED,
-            },
-        };
-
         fn sign1_with_staple(ocsp: Option<Vec<u8>>) -> CoseSign1 {
             let full_chain = cert_chain_pem_to_der(include_bytes!(
                 "../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem"
@@ -1555,35 +1716,41 @@ mod tests {
         assert!(log1.has_status(SIGNING_CREDENTIAL_REVOKED));
         assert_eq!(counter1.load(Ordering::SeqCst), 0);
 
-        // Case 2 (Live OCSP response supersedes static stapled responses when override is enabled)
-        let counter2 = Arc::new(AtomicUsize::new(0));
-        let resolver2 = CountingSyncResolver {
-            counter: counter2.clone(),
-            status: 200,
-            body: good.clone(),
-        };
-        let settings2 = Settings::new()
-            .with_json(r#"{"verify": {"ocsp_fetch_should_override": true}}"#)
-            .unwrap();
-        let context2 = Context::new()
-            .with_settings(settings2)
-            .unwrap()
-            .with_resolver(resolver2);
-        let mut log2 = StatusTracker::default();
-        let result2 = check_ocsp_status(
-            &sign1_revoked,
-            b"data",
-            OcspFetchPolicy::FetchAllowed,
-            &anchored,
-            None,
-            None,
-            &mut log2,
-            &context2,
-        );
-        assert!(result2.is_ok());
-        assert!(counter2.load(Ordering::SeqCst) > 0);
-        assert!(log2.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
-        assert!(!log2.has_status(SIGNING_CREDENTIAL_REVOKED));
+        // Case 2 (Live OCSP response supersedes static stapled responses when override is enabled).
+        // The live response must be current: the stale fixture cannot establish "not revoked".
+        #[cfg(feature = "openssl")]
+        {
+            let mut anchored = anchored.clone();
+            let live_good = trusted_fresh_good_response(&mut anchored);
+            let counter2 = Arc::new(AtomicUsize::new(0));
+            let resolver2 = CountingSyncResolver {
+                counter: counter2.clone(),
+                status: 200,
+                body: live_good,
+            };
+            let settings2 = Settings::new()
+                .with_json(r#"{"verify": {"ocsp_fetch_should_override": true}}"#)
+                .unwrap();
+            let context2 = Context::new()
+                .with_settings(settings2)
+                .unwrap()
+                .with_resolver(resolver2);
+            let mut log2 = StatusTracker::default();
+            let result2 = check_ocsp_status(
+                &sign1_revoked,
+                b"data",
+                OcspFetchPolicy::FetchAllowed,
+                &anchored,
+                None,
+                None,
+                &mut log2,
+                &context2,
+            );
+            assert!(result2.is_ok());
+            assert!(counter2.load(Ordering::SeqCst) > 0);
+            assert!(log2.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+            assert!(!log2.has_status(SIGNING_CREDENTIAL_REVOKED));
+        }
 
         // Case 2b: when override is enabled and live fetch fails with 404, fallback to assertion_responses preserves revocation
         let assertion_responses = vec![good.clone(), revoked.clone()];
@@ -1712,36 +1879,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn check_ocsp_status_fetch_override_async() {
-        use std::{
-            io::{Cursor, Read},
-            sync::{
-                atomic::{AtomicUsize, Ordering},
-                Arc,
-            },
-        };
-
-        use async_trait::async_trait;
-        use coset::{cbor::value::Value, CoseSign1, Header, Label, ProtectedHeader};
-        use http::{Request, Response};
-
-        use super::{check_ocsp_status_async, OcspFetchPolicy};
-        use crate::{
-            context::Context,
-            crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
-            http::{AsyncHttpResolver, HttpResolverError},
-            settings::Settings,
-            status_tracker::StatusTracker,
-            validation_status::{
-                SIGNING_CREDENTIAL_NOT_REVOKED, SIGNING_CREDENTIAL_OCSP_INACCESSIBLE,
-                SIGNING_CREDENTIAL_REVOKED,
-            },
-        };
-
         let full_chain = cert_chain_pem_to_der(include_bytes!(
             "../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem"
         ))
         .unwrap();
-        let good = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der").to_vec();
         let revoked =
             include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der").to_vec();
 
@@ -1807,36 +1948,42 @@ mod tests {
             }
         }
 
-        // 1. Live OCSP response supersedes static stapled responses when override is enabled
-        let counter1 = Arc::new(AtomicUsize::new(0));
-        let resolver1 = CountingAsyncResolver {
-            counter: counter1.clone(),
-            status: 200,
-            body: good.clone(),
-        };
-        let settings1 = Settings::new()
-            .with_json(r#"{"verify": {"ocsp_fetch_should_override": true}}"#)
-            .unwrap();
-        let context1 = Context::new()
-            .with_settings(settings1)
-            .unwrap()
-            .with_resolver_async(resolver1);
-        let mut log1 = StatusTracker::default();
-        let result1 = check_ocsp_status_async(
-            &sign1_revoked,
-            b"data",
-            OcspFetchPolicy::FetchAllowed,
-            &anchored,
-            None,
-            None,
-            &mut log1,
-            &context1,
-        )
-        .await;
-        assert!(result1.is_ok());
-        assert!(counter1.load(Ordering::SeqCst) > 0);
-        assert!(log1.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
-        assert!(!log1.has_status(SIGNING_CREDENTIAL_REVOKED));
+        // 1. Live OCSP response supersedes static stapled responses when override is enabled.
+        // The live response must be current: the stale fixture cannot establish "not revoked".
+        #[cfg(feature = "openssl")]
+        {
+            let mut anchored = anchored.clone();
+            let live_good = trusted_fresh_good_response(&mut anchored);
+            let counter1 = Arc::new(AtomicUsize::new(0));
+            let resolver1 = CountingAsyncResolver {
+                counter: counter1.clone(),
+                status: 200,
+                body: live_good,
+            };
+            let settings1 = Settings::new()
+                .with_json(r#"{"verify": {"ocsp_fetch_should_override": true}}"#)
+                .unwrap();
+            let context1 = Context::new()
+                .with_settings(settings1)
+                .unwrap()
+                .with_resolver_async(resolver1);
+            let mut log1 = StatusTracker::default();
+            let result1 = check_ocsp_status_async(
+                &sign1_revoked,
+                b"data",
+                OcspFetchPolicy::FetchAllowed,
+                &anchored,
+                None,
+                None,
+                &mut log1,
+                &context1,
+            )
+            .await;
+            assert!(result1.is_ok());
+            assert!(counter1.load(Ordering::SeqCst) > 0);
+            assert!(log1.has_status(crate::validation_status::SIGNING_CREDENTIAL_NOT_REVOKED));
+            assert!(!log1.has_status(SIGNING_CREDENTIAL_REVOKED));
+        }
 
         // 2. When the AsyncHttpResolver returns 404, check_ocsp_status_async falls back to the stapled response_revoked.der
         let counter2 = Arc::new(AtomicUsize::new(0));
@@ -1872,27 +2019,6 @@ mod tests {
 
     #[test]
     fn reader_ocsp_fetch_should_override_implies_ocsp_fetch_and_falls_back() {
-        use std::{
-            io::{Cursor, Read},
-            sync::{
-                atomic::{AtomicUsize, Ordering},
-                Arc,
-            },
-        };
-
-        use coset::{cbor::value::Value, CoseSign1, Header, Label, ProtectedHeader};
-        use http::{Request, Response};
-
-        use crate::{
-            context::Context,
-            crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
-            http::{HttpResolverError, SyncHttpResolver},
-            settings::Settings,
-            status_tracker::StatusTracker,
-            validation_status::{SIGNING_CREDENTIAL_NOT_REVOKED, SIGNING_CREDENTIAL_REVOKED},
-            Reader, ValidationState,
-        };
-
         #[derive(Clone)]
         struct CountingSyncResolver {
             counter: Arc<AtomicUsize>,
@@ -1992,26 +2118,29 @@ mod tests {
 
         let test_settings = include_str!("../../../tests/fixtures/test_settings.toml");
         let ocsp_jpg = include_bytes!("../../../tests/fixtures/ocsp.jpg");
-        let counter_b = Arc::new(AtomicUsize::new(0));
-        let resolver_b = CountingSyncResolver {
-            counter: counter_b.clone(),
-            status: 404,
-            body: vec![],
-        };
-        let settings_b = Settings::new()
-            .with_toml(test_settings)
-            .unwrap()
-            .with_json(r#"{"verify": {"verify_trust": false, "ocsp_fetch": false, "ocsp_fetch_should_override": true}}"#)
-            .unwrap();
-        let context_b = Context::new()
-            .with_settings(settings_b)
-            .unwrap()
-            .with_resolver(resolver_b);
-        let reader = Reader::from_context(context_b)
-            .with_stream("image/jpeg", Cursor::new(ocsp_jpg))
-            .unwrap();
-        assert!(counter_b.load(Ordering::SeqCst) > 0);
-        assert_eq!(reader.validation_state(), ValidationState::Valid);
+
+        for (status, body) in [(404, vec![]), (200, vec![42; 1_000_001])] {
+            let counter_b = Arc::new(AtomicUsize::new(0));
+            let resolver_b = CountingSyncResolver {
+                counter: counter_b.clone(),
+                status,
+                body,
+            };
+            let settings_b = Settings::new()
+                .with_toml(test_settings)
+                .unwrap()
+                .with_json(r#"{"verify": {"verify_trust": false, "ocsp_fetch": false, "ocsp_fetch_should_override": true}}"#)
+                .unwrap();
+            let context_b = Context::new()
+                .with_settings(settings_b)
+                .unwrap()
+                .with_resolver(resolver_b);
+            let reader = Reader::from_context(context_b)
+                .with_stream("image/jpeg", Cursor::new(ocsp_jpg))
+                .unwrap();
+            assert!(counter_b.load(Ordering::SeqCst) > 0);
+            assert_eq!(reader.validation_state(), ValidationState::Valid);
+        }
     }
 
     fn staple(sign1: &mut CoseSign1, value: Value) {
@@ -2126,6 +2255,8 @@ mod tests {
         Empty,
         InvalidStaple,
         GoodStaple,
+        StaleGoodStapleFetches,
+        StaleStapleUsesSupplied,
         RevokedStaple,
         SuppliedGood,
         SuppliedRevoked,
@@ -2135,17 +2266,55 @@ mod tests {
         OverrideEmpty,
         OverrideMissing,
         StapleWins,
-        InvalidStapleIgnoresSupplied,
+        InvalidStapleUsesSupplied,
         FetchIgnoresSupplied,
         InvalidStapleFetches,
         UntrustedStapleFetches,
     }
 
-    fn status_case(case: StatusCase) -> (CoseSign1, Vec<Vec<u8>>, bool, OcspFetchPolicy, bool) {
-        let good = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der").to_vec();
+    /// The "good" OCSP response used by a matrix run. The bundled fixture is stale,
+    /// so without a trusted timestamp it is unusable evidence; on the OpenSSL backend
+    /// the matrix also runs with a freshly signed response to cover the "good" paths.
+    struct GoodVariant {
+        fresh: bool,
+        good: Vec<u8>,
+        ctp: CertificateTrustPolicy,
+    }
+
+    fn good_variants() -> Vec<GoodVariant> {
+        #[allow(unused_mut)]
+        let mut variants = vec![GoodVariant {
+            fresh: false,
+            good: STALE_GOOD.to_vec(),
+            ctp: trusted_responder(),
+        }];
+
+        #[cfg(feature = "openssl")]
+        {
+            let mut ctp = trusted_responder();
+            let good = trusted_fresh_good_response(&mut ctp);
+            variants.push(GoodVariant {
+                fresh: true,
+                good,
+                ctp,
+            });
+        }
+
+        variants
+    }
+
+    const STALE_GOOD: &[u8] =
+        include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+
+    fn status_case(
+        case: StatusCase,
+        good: &[u8],
+    ) -> (CoseSign1, Vec<Vec<u8>>, bool, OcspFetchPolicy, bool) {
+        let good = good.to_vec();
+        let stale = STALE_GOOD.to_vec();
         let revoked =
             include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der").to_vec();
-        let mut sign1 = sign1_with_x5chain(&ocsp_signing_chain());
+        let mut sign1 = sign1_with_x5chain(&ocsp_signing_chain_fixture());
         let mut supplied = vec![];
         let mut override_status = false;
         let mut fetch = OcspFetchPolicy::DoNotFetch;
@@ -2154,6 +2323,14 @@ mod tests {
             StatusCase::Missing | StatusCase::Empty => {}
             StatusCase::InvalidStaple => staple(&mut sign1, rvals(vec![Value::Bytes(vec![0])])),
             StatusCase::GoodStaple => staple(&mut sign1, rvals(vec![Value::Bytes(good)])),
+            StatusCase::StaleGoodStapleFetches => {
+                fetch = OcspFetchPolicy::FetchAllowed;
+                staple(&mut sign1, rvals(vec![Value::Bytes(stale)]));
+            }
+            StatusCase::StaleStapleUsesSupplied => {
+                staple(&mut sign1, rvals(vec![Value::Bytes(stale)]));
+                supplied = vec![good];
+            }
             StatusCase::RevokedStaple => staple(&mut sign1, rvals(vec![Value::Bytes(revoked)])),
             StatusCase::SuppliedGood => supplied = vec![vec![0], good],
             StatusCase::SuppliedRevoked => supplied = vec![vec![0], revoked],
@@ -2173,7 +2350,7 @@ mod tests {
                 staple(&mut sign1, rvals(vec![Value::Bytes(good)]));
                 supplied = vec![revoked];
             }
-            StatusCase::InvalidStapleIgnoresSupplied => {
+            StatusCase::InvalidStapleUsesSupplied => {
                 staple(&mut sign1, rvals(vec![Value::Bytes(vec![0])]));
                 supplied = vec![good];
             }
@@ -2196,68 +2373,82 @@ mod tests {
 
     fn assert_status_case(
         case: StatusCase,
+        fresh: bool,
         result: Result<OcspResponse, CoseError>,
         log: &StatusTracker,
         calls: usize,
     ) {
+        // A stale "good" response is unusable evidence: it neither asserts "not
+        // revoked" nor fails validation, so an unusable staple defers to any supplied
+        // responses (e.g. a stale staple no longer "wins" over a supplied revocation).
         let revoked = matches!(
             case,
             StatusCase::RevokedStaple | StatusCase::SuppliedRevoked | StatusCase::OverrideRevoked
-        );
-        let good = matches!(
-            case,
-            StatusCase::GoodStaple
-                | StatusCase::SuppliedGood
-                | StatusCase::OverrideGood
-                | StatusCase::StapleWins
-        );
+        ) || (!fresh && matches!(case, StatusCase::StapleWins));
+        let good = fresh
+            && matches!(
+                case,
+                StatusCase::GoodStaple
+                    | StatusCase::StaleStapleUsesSupplied
+                    | StatusCase::SuppliedGood
+                    | StatusCase::OverrideGood
+                    | StatusCase::StapleWins
+                    | StatusCase::InvalidStapleUsesSupplied
+            );
+        // With online fetching disabled, an unusable staple whose supplied responses
+        // (if any) establish no status means the online check was skipped.
         let skipped = matches!(
             case,
             StatusCase::Missing
                 | StatusCase::Empty
                 | StatusCase::InvalidStaple
-                | StatusCase::InvalidStapleIgnoresSupplied
                 | StatusCase::OverrideEmpty
                 | StatusCase::OverrideMissing
-        );
+        ) || (!fresh
+            && matches!(
+                case,
+                StatusCase::GoodStaple
+                    | StatusCase::StaleStapleUsesSupplied
+                    | StatusCase::InvalidStapleUsesSupplied
+            ));
         let fetched = matches!(
             case,
             StatusCase::FetchIgnoresSupplied
                 | StatusCase::InvalidStapleFetches
                 | StatusCase::UntrustedStapleFetches
+                | StatusCase::StaleGoodStapleFetches
         );
-        assert_eq!(result.is_err(), revoked, "{case:?}");
-        assert_eq!(
-            log.has_status(SIGNING_CREDENTIAL_REVOKED),
-            revoked,
-            "{case:?}"
-        );
+        let ctx = format!("{case:?} (fresh: {fresh})");
+        assert_eq!(result.is_err(), revoked, "{ctx}");
+        assert_eq!(log.has_status(SIGNING_CREDENTIAL_REVOKED), revoked, "{ctx}");
         assert_eq!(
             log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED),
             good,
-            "{case:?}"
+            "{ctx}"
         );
         assert_eq!(
             log.has_status(SIGNING_CREDENTIAL_OCSP_SKIPPED),
             skipped,
-            "{case:?}"
+            "{ctx}"
         );
         assert_eq!(
             log.has_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE),
             fetched,
-            "{case:?}"
+            "{ctx}"
         );
-        assert_eq!(calls > 0, fetched, "{case:?}");
+        assert_eq!(calls > 0, fetched, "{ctx}");
         if let Ok(response) = result {
-            assert_eq!(!response.ocsp_der.is_empty(), good);
+            assert_eq!(!response.ocsp_der.is_empty(), good, "{ctx}");
         }
     }
 
-    const STATUS_CASES: [StatusCase; 17] = [
+    const STATUS_CASES: [StatusCase; 19] = [
         StatusCase::Missing,
         StatusCase::Empty,
         StatusCase::InvalidStaple,
         StatusCase::GoodStaple,
+        StatusCase::StaleGoodStapleFetches,
+        StatusCase::StaleStapleUsesSupplied,
         StatusCase::RevokedStaple,
         StatusCase::SuppliedGood,
         StatusCase::SuppliedRevoked,
@@ -2267,7 +2458,7 @@ mod tests {
         StatusCase::OverrideEmpty,
         StatusCase::OverrideMissing,
         StatusCase::StapleWins,
-        StatusCase::InvalidStapleIgnoresSupplied,
+        StatusCase::InvalidStapleUsesSupplied,
         StatusCase::FetchIgnoresSupplied,
         StatusCase::InvalidStapleFetches,
         StatusCase::UntrustedStapleFetches,
@@ -2275,97 +2466,597 @@ mod tests {
 
     #[test]
     fn check_status_policy_matrix() {
-        for case in STATUS_CASES {
-            let (sign1, supplied, override_status, fetch, trusted) = status_case(case);
-            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let context = Context::new()
-                .with_resolver(RecordingResolver {
-                    calls: calls.clone(),
-                })
-                .with_settings_value(
-                    "builder.certificate_status_should_override",
-                    override_status,
-                )
-                .unwrap();
-            let ctp = if trusted {
-                trusted_responder()
-            } else {
-                CertificateTrustPolicy::new()
-            };
+        for variant in good_variants() {
+            for case in STATUS_CASES {
+                let (sign1, supplied, override_status, fetch, trusted) =
+                    status_case(case, &variant.good);
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let context = Context::new()
+                    .with_resolver(RecordingResolver {
+                        calls: calls.clone(),
+                    })
+                    .with_settings_value(
+                        "builder.certificate_status_should_override",
+                        override_status,
+                    )
+                    .unwrap();
+                let untrusted = CertificateTrustPolicy::new();
+                let ctp = if trusted { &variant.ctp } else { &untrusted };
 
-            let mut log = StatusTracker::default();
-            let result = check_ocsp_status(
-                &sign1,
-                b"payload",
-                fetch,
-                &ctp,
-                if matches!(case, StatusCase::Missing | StatusCase::OverrideMissing) {
-                    None
-                } else {
-                    Some(&supplied)
-                },
-                None,
-                &mut log,
-                &context,
-            );
-            assert_status_case(
-                case,
-                result,
-                &log,
-                calls.load(std::sync::atomic::Ordering::SeqCst),
-            );
+                let mut log = StatusTracker::default();
+                let result = check_ocsp_status(
+                    &sign1,
+                    b"payload",
+                    fetch,
+                    ctp,
+                    if matches!(case, StatusCase::Missing | StatusCase::OverrideMissing) {
+                        None
+                    } else {
+                        Some(&supplied)
+                    },
+                    None,
+                    &mut log,
+                    &context,
+                );
+                assert_status_case(
+                    case,
+                    variant.fresh,
+                    result,
+                    &log,
+                    calls.load(std::sync::atomic::Ordering::SeqCst),
+                );
+            }
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn check_status_policy_matrix_async() {
-        for case in STATUS_CASES {
-            let (sign1, supplied, override_status, fetch, trusted) = status_case(case);
-            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let context = Context::new()
-                .with_resolver_async(RecordingResolver {
-                    calls: calls.clone(),
-                })
-                .with_settings_value(
-                    "builder.certificate_status_should_override",
-                    override_status,
-                )
-                .unwrap();
-            let ctp = if trusted {
-                trusted_responder()
-            } else {
-                CertificateTrustPolicy::new()
-            };
+        for variant in good_variants() {
+            for case in STATUS_CASES {
+                let (sign1, supplied, override_status, fetch, trusted) =
+                    status_case(case, &variant.good);
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let context = Context::new()
+                    .with_resolver_async(RecordingResolver {
+                        calls: calls.clone(),
+                    })
+                    .with_settings_value(
+                        "builder.certificate_status_should_override",
+                        override_status,
+                    )
+                    .unwrap();
+                let untrusted = CertificateTrustPolicy::new();
+                let ctp = if trusted { &variant.ctp } else { &untrusted };
 
-            let mut log = StatusTracker::default();
-            let result = check_ocsp_status_async(
-                &sign1,
-                b"payload",
-                fetch,
-                &ctp,
-                if matches!(case, StatusCase::Missing | StatusCase::OverrideMissing) {
-                    None
-                } else {
-                    Some(&supplied)
-                },
-                None,
-                &mut log,
-                &context,
-            )
-            .await;
-            assert_status_case(
-                case,
-                result,
-                &log,
-                calls.load(std::sync::atomic::Ordering::SeqCst),
-            );
+                let mut log = StatusTracker::default();
+                let result = check_ocsp_status_async(
+                    &sign1,
+                    b"payload",
+                    fetch,
+                    ctp,
+                    if matches!(case, StatusCase::Missing | StatusCase::OverrideMissing) {
+                        None
+                    } else {
+                        Some(&supplied)
+                    },
+                    None,
+                    &mut log,
+                    &context,
+                )
+                .await;
+                assert_status_case(
+                    case,
+                    variant.fresh,
+                    result,
+                    &log,
+                    calls.load(std::sync::atomic::Ordering::SeqCst),
+                );
+            }
         }
     }
 
-    fn supplied_timestamp() -> TstInfo {
-        use crate::crypto::asn1::{rfc3161::MessageImprint, AlgorithmIdentifier, GeneralizedTime};
+    /// The fixture's "good" response data, re-dated to be valid at the current time.
+    fn fresh_basic_response() -> crate::crypto::ocsp::asn1::BasicOcspResponse {
+        let now =
+            time::OffsetDateTime::from_unix_timestamp(internal::time::utc_now().unix_timestamp())
+                .unwrap();
+        let mut basic = good_basic_response();
+        basic.tbs_response_data.produced_at = ocsp_time(now - time::Duration::hours(1));
+        let single = &mut basic.tbs_response_data.responses[0];
+        single.this_update = ocsp_time(now - time::Duration::hours(1));
+        single.next_update = Some(ocsp_time(now + time::Duration::hours(24)));
+        basic
+    }
 
+    fn issuer_response_fixture() -> (
+        crate::crypto::ocsp::test_responder::IssuerResponder,
+        CertificateTrustPolicy,
+        Vec<u8>,
+    ) {
+        let responder = IssuerResponder::new();
+        let mut ctp = CertificateTrustPolicy::new();
+        ctp.add_trust_anchors(
+            &pem::encode(&pem::Pem::new("CERTIFICATE", responder.chain[1].clone())).into_bytes(),
+            "https://c2pa-rs/test",
+            crate::crypto::cose::TrustAnchorType::Manifest,
+            None,
+        )
+        .unwrap();
+
+        let fresh = fresh_basic_response();
+        let mut basic = responder.basic_response(false);
+        basic.tbs_response_data.produced_at = fresh.tbs_response_data.produced_at;
+        basic.tbs_response_data.responses[0].this_update =
+            fresh.tbs_response_data.responses[0].this_update.clone();
+
+        basic.tbs_response_data.responses[0].next_update =
+            fresh.tbs_response_data.responses[0].next_update.clone();
+
+        let der = responder.sign(basic);
+        (responder, ctp, der)
+    }
+
+    #[test]
+    fn issuer_signed_ocsp_is_accepted_from_staple_assertion_and_fetch() {
+        let (responder, ctp, der) = issuer_response_fixture();
+        let context = Context::new();
+        // The issuer has no OCSP-signing EKU; its authority is the signed
+        // credential's issuing path, including when resolved from an anchor.
+        for chain in [&responder.chain[..], &responder.chain[..1]] {
+            let sign1 = sign1_with_x5chain(chain);
+            let mut log = StatusTracker::default();
+            let parsed = check_stapled_ocsp_response(
+                &sign1,
+                &der,
+                b"payload",
+                &ctp,
+                None,
+                &mut log,
+                context.settings(),
+            )
+            .unwrap();
+
+            assert_eq!(parsed.ocsp_der, der);
+            assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+
+            let mut log = StatusTracker::default();
+            let parsed = process_ocsp_responses(
+                &sign1,
+                b"payload",
+                &ctp,
+                std::slice::from_ref(&der),
+                None,
+                &mut log,
+                context.settings(),
+            )
+            .unwrap();
+
+            assert_eq!(parsed.ocsp_der, der);
+            assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+        }
+
+        let mut log = StatusTracker::default();
+        let parsed = validate_fetched_ocsp(&der, &responder.chain, &ctp, None, &mut log);
+        assert_eq!(parsed.ocsp_der, der);
+        assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+
+        let mut log = StatusTracker::default();
+        let parsed = validate_fetched_ocsp(
+            &der,
+            &responder.chain,
+            &CertificateTrustPolicy::new(),
+            None,
+            &mut log,
+        );
+        assert!(parsed.ocsp_der.is_empty());
+        assert!(log.logged_items().is_empty());
+    }
+
+    #[test]
+    fn issuer_signed_ocsp_jpg_ingredient_staple_is_accepted() {
+        let context = Context::new();
+        let (manifest, _) = Store::load_jumbf_from_stream(
+            "image/jpeg",
+            &mut Cursor::new(include_bytes!("../../../tests/fixtures/ocsp.jpg")),
+            &context,
+        )
+        .unwrap();
+
+        let store =
+            Store::from_jumbf_with_context(&manifest, &mut StatusTracker::default(), &context)
+                .unwrap();
+
+        let mut issuer_signed_count = 0;
+
+        for claim in store.claims() {
+            let data = claim.data().unwrap();
+            let sign1 =
+                parse_cose_sign1(claim.signature_val(), &data, &mut StatusTracker::default())
+                    .unwrap();
+
+            let der = get_ocsp_der(&sign1).unwrap();
+            let outer = crate::crypto::ocsp::asn1::Response::from_der(&der).unwrap();
+            let basic = crate::crypto::ocsp::asn1::BasicOcspResponse::from_der(
+                outer.response_bytes.unwrap().response.as_bytes(),
+            )
+            .unwrap();
+
+            if basic.certs.is_some() {
+                continue;
+            }
+
+            issuer_signed_count += 1;
+            let chain = cert_chain_from_sign1(&sign1).unwrap();
+            assert!(matches!(
+                basic.tbs_response_data.responder_id,
+                crate::crypto::ocsp::asn1::ResponderId::ByKey(_)
+            ));
+
+            let mut ctp = CertificateTrustPolicy::new();
+            ctp.add_trust_anchors(
+                pem::encode(&pem::Pem::new("CERTIFICATE", chain[1].clone())).as_bytes(),
+                "https://c2pa-rs/test",
+                crate::crypto::cose::TrustAnchorType::Manifest,
+                None,
+            )
+            .unwrap();
+
+            let mut timestamp = supplied_timestamp();
+            timestamp.gen_time = crate::crypto::asn1::GeneralizedTime::from_der_bytes(
+                &basic.tbs_response_data.responses[0]
+                    .this_update
+                    .to_der()
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let mut log = StatusTracker::default();
+            let parsed = check_stapled_ocsp_response(
+                &sign1,
+                &der,
+                &data,
+                &ctp,
+                Some(&timestamp),
+                &mut log,
+                context.settings(),
+            )
+            .unwrap();
+
+            assert_eq!(parsed.ocsp_der, der);
+            assert_eq!(parsed.ocsp_certs.as_ref().unwrap()[0], chain[1],);
+
+            assert_eq!(
+                parsed.certificate_serial_num,
+                x509_parser::num_bigint::BigInt::from_signed_bytes_be(
+                    basic.tbs_response_data.responses[0]
+                        .cert_id
+                        .serial_number
+                        .as_bytes()
+                )
+                .to_string(),
+            );
+
+            assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+            assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+        }
+
+        assert_eq!(
+            issuer_signed_count, 1,
+            "exercise the issue #2722 ingredient"
+        );
+    }
+
+    #[test]
+    fn fetched_issuer_response_keeps_historical_leaf_validation_time() {
+        let (mut responder, _, _) = issuer_response_fixture();
+        let mut leaf = x509_cert::Certificate::from_der(&responder.chain[0]).unwrap();
+        leaf.tbs_certificate.validity.not_after = x509_cert::time::Time::GeneralTime(
+            x509_cert::der::asn1::GeneralizedTime::from_system_time(
+                time::macros::datetime!(2025-06-01 00:00:00 UTC).into(),
+            )
+            .unwrap(),
+        );
+
+        leaf.signature = x509_cert::der::asn1::BitString::from_bytes(
+            &ed25519_dalek::SigningKey::from_bytes(&[42; 32])
+                .sign(&leaf.tbs_certificate.to_der().unwrap())
+                .to_bytes(),
+        )
+        .unwrap();
+
+        responder.chain[0] = leaf.to_der().unwrap();
+        let mut ctp = CertificateTrustPolicy::new();
+        ctp.add_trust_anchors(
+            pem::encode(&pem::Pem::new("CERTIFICATE", responder.chain[1].clone())).as_bytes(),
+            "https://c2pa-rs/test",
+            crate::crypto::cose::TrustAnchorType::Manifest,
+            None,
+        )
+        .unwrap();
+
+        let mut log = StatusTracker::default();
+        let parsed = validate_fetched_ocsp(
+            &responder.sign(responder.basic_response(false)),
+            &responder.chain,
+            &ctp,
+            Some(time::macros::datetime!(2025-03-07 15:00:00 UTC)),
+            &mut log,
+        );
+        assert!(!parsed.ocsp_der.is_empty());
+        assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn issuer_signed_ocsp_async_uses_resolved_issuer() {
+        let (responder, ctp, der) = issuer_response_fixture();
+        let context = Context::new();
+        let sign1 = sign1_with_x5chain(&responder.chain[..1]);
+        let mut log = StatusTracker::default();
+        let parsed = check_stapled_ocsp_response_async(
+            &sign1,
+            &der,
+            b"payload",
+            &ctp,
+            None,
+            &mut log,
+            context.settings(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(parsed.ocsp_der, der);
+        assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+    }
+
+    #[test]
+    fn issuer_response_rejects_ca_outside_validity_even_with_pinned_leaf() {
+        let (responder, mut ctp, der) = issuer_response_fixture();
+        ctp.add_end_entity_credentials(
+            pem::encode(&pem::Pem::new("CERTIFICATE", responder.chain[0].clone())).as_bytes(),
+        )
+        .unwrap();
+
+        for future in [false, true] {
+            let mut chain = responder.chain.clone();
+            let mut issuer = x509_cert::Certificate::from_der(&chain[1]).unwrap();
+            if future {
+                issuer.tbs_certificate.validity.not_before =
+                    issuer.tbs_certificate.validity.not_after;
+            } else {
+                issuer.tbs_certificate.validity.not_after =
+                    issuer.tbs_certificate.validity.not_before;
+            }
+
+            chain[1] = issuer.to_der().unwrap();
+            let mut log = StatusTracker::default();
+            let parsed = validate_fetched_ocsp(&der, &chain, &ctp, None, &mut log);
+            assert!(parsed.ocsp_der.is_empty());
+            assert!(log.logged_items().is_empty());
+        }
+    }
+
+    #[test]
+    fn delegated_response_requires_issuing_ca_or_explicit_responder_trust() {
+        let (responder, ctp, der) = issuer_response_fixture();
+        let outer = crate::crypto::ocsp::asn1::Response::from_der(&der).unwrap();
+        let basic = crate::crypto::ocsp::asn1::BasicOcspResponse::from_der(
+            outer.response_bytes.unwrap().response.as_bytes(),
+        )
+        .unwrap();
+        let der = responder.delegated_response(basic);
+        let mut log = StatusTracker::default();
+        let parsed = validate_fetched_ocsp(&der, &responder.chain, &ctp, None, &mut log);
+        assert_eq!(parsed.ocsp_der, der);
+        assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+        let responder_chain =
+            extend_ocsp_cert_chain(parsed.ocsp_certs.as_ref().unwrap(), &responder.chain);
+        let wrong_chain = ocsp_signing_chain_fixture();
+        assert!(!super::delegated_response_authorized(
+            &responder_chain,
+            &wrong_chain,
+            &ctp,
+            None,
+        ));
+
+        let mut pinned = CertificateTrustPolicy::new();
+        pinned
+            .add_end_entity_credentials(
+                pem::encode(&pem::Pem::new("CERTIFICATE", responder_chain[0].clone())).as_bytes(),
+            )
+            .unwrap();
+
+        assert!(super::delegated_response_authorized(
+            &responder_chain,
+            &wrong_chain,
+            &pinned,
+            None,
+        ));
+    }
+
+    #[test]
+    fn responder_authorization_rejects_incomplete_and_malformed_chains() {
+        let (responder, ctp, _) = issuer_response_fixture();
+        for chain in [
+            vec![],
+            responder.chain[..1].to_vec(),
+            vec![responder.chain[0].clone(), vec![0xde, 0xad]],
+        ] {
+            assert!(!super::issuer_response_authorized(&chain, &ctp, None, None));
+        }
+
+        assert!(!super::delegated_response_authorized(
+            &[],
+            &responder.chain,
+            &ctp,
+            None,
+        ));
+    }
+
+    /// Trusts a new ephemeral test responder in `ctp` and returns a currently valid
+    /// "good" response signed by it. The bundled fixture is long expired and so
+    /// cannot establish "not revoked" without a trusted time-stamp.
+    #[cfg(feature = "openssl")]
+    fn trusted_fresh_good_response(ctp: &mut CertificateTrustPolicy) -> Vec<u8> {
+        let responder = TestResponder::new();
+        ctp.add_end_entity_credentials(&responder.cert_pem())
+            .unwrap();
+        responder.sign(fresh_basic_response())
+    }
+
+    /// A trust policy that trusts the ephemeral test responder, plus a stale
+    /// "Good" response (the fixture's data) and a freshly signed "Good" response,
+    /// both signed by that responder.
+    #[cfg(feature = "openssl")]
+    fn stale_and_fresh_good_responses() -> (CertificateTrustPolicy, Vec<u8>, Vec<u8>) {
+        let responder = TestResponder::new();
+        let mut policy = CertificateTrustPolicy::new();
+        policy
+            .add_end_entity_credentials(&responder.cert_pem())
+            .unwrap();
+
+        // Same data as the stale fixture (long expired), signed by the trusted responder
+        // so it reaches the freshness check instead of being dropped as untrusted.
+        let stale = responder.sign(good_basic_response());
+        (policy, stale, responder.sign(fresh_basic_response()))
+    }
+
+    // With a trusted timestamp, a "good" response whose window ended before the
+    // attested time is inconclusive: it must neither fail validation as revoked nor
+    // hide a later usable response or the online-fetch fallback.
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn out_of_window_response_with_timestamp_is_inconclusive() {
+        let timestamp = supplied_timestamp();
+        let attested: time::OffsetDateTime = timestamp.gen_time.clone().into();
+        let responder = TestResponder::new();
+        let mut ctp = CertificateTrustPolicy::new();
+        ctp.add_end_entity_credentials(&responder.cert_pem())
+            .unwrap();
+        let response_for = |this_update_hours: i64, next_update_hours: i64| {
+            let this_update = attested + time::Duration::hours(this_update_hours);
+            let mut basic = good_basic_response();
+            basic.tbs_response_data.produced_at = ocsp_time(this_update);
+            let single = &mut basic.tbs_response_data.responses[0];
+            single.this_update = ocsp_time(this_update);
+            single.next_update = Some(ocsp_time(
+                attested + time::Duration::hours(next_update_hours),
+            ));
+            responder.sign(basic)
+        };
+        let expired = response_for(-48, -24);
+        let valid = response_for(-1, 24);
+
+        let supplied = vec![expired.clone(), valid.clone()];
+        let mut log = StatusTracker::default();
+        let response = check_ocsp_status(
+            &sign1_with_x5chain(&ocsp_signing_chain_fixture()),
+            b"payload",
+            OcspFetchPolicy::DoNotFetch,
+            &ctp,
+            Some(&supplied),
+            Some(&timestamp),
+            &mut log,
+            &Context::new(),
+        )
+        .unwrap();
+        assert_eq!(response.ocsp_der, valid);
+        assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+        assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+
+        let mut sign1 = sign1_with_x5chain(&ocsp_signing_chain_fixture());
+        staple(&mut sign1, rvals(vec![Value::Bytes(expired)]));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let context = Context::new().with_resolver(RecordingResolver {
+            calls: calls.clone(),
+        });
+        let mut log = StatusTracker::default();
+        check_ocsp_status(
+            &sign1,
+            b"payload",
+            OcspFetchPolicy::FetchAllowed,
+            &ctp,
+            None,
+            Some(&timestamp),
+            &mut log,
+            &context,
+        )
+        .unwrap();
+        assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+        assert!(log.has_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // A stale response is inconclusive, so it must not stop a later usable response
+    // from being considered, regardless of order.
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn stale_good_response_does_not_hide_fresh_good_response() {
+        let (ctp, stale, fresh) = stale_and_fresh_good_responses();
+        let sign1 = sign1_with_x5chain(&ocsp_signing_chain_fixture());
+
+        for override_status in [false, true] {
+            for supplied in [
+                vec![stale.clone(), fresh.clone()],
+                vec![fresh.clone(), stale.clone()],
+            ] {
+                let context = Context::new()
+                    .with_settings_value(
+                        "builder.certificate_status_should_override",
+                        override_status,
+                    )
+                    .unwrap();
+                let mut log = StatusTracker::default();
+                let response = check_ocsp_status(
+                    &sign1,
+                    b"payload",
+                    OcspFetchPolicy::DoNotFetch,
+                    &ctp,
+                    Some(&supplied),
+                    None,
+                    &mut log,
+                    &context,
+                )
+                .unwrap();
+
+                assert_eq!(response.ocsp_der, fresh);
+                assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+                assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+            }
+        }
+    }
+
+    #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn stale_good_response_does_not_hide_fresh_good_response_async() {
+        let (ctp, stale, fresh) = stale_and_fresh_good_responses();
+        let sign1 = sign1_with_x5chain(&ocsp_signing_chain_fixture());
+        let supplied = vec![stale, fresh.clone()];
+        let context = Context::new()
+            .with_settings_value("builder.certificate_status_should_override", true)
+            .unwrap();
+
+        let mut log = StatusTracker::default();
+        let response = check_ocsp_status_async(
+            &sign1,
+            b"payload",
+            OcspFetchPolicy::DoNotFetch,
+            &ctp,
+            Some(&supplied),
+            None,
+            &mut log,
+            &context,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.ocsp_der, fresh);
+        assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+        assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+    }
+
+    fn supplied_timestamp() -> TstInfo {
         TstInfo {
             version: bcder::Integer::from(1u8),
             policy: "1.2.3.4".parse().unwrap(),
@@ -2387,7 +3078,7 @@ mod tests {
 
     #[test]
     fn supplied_timestamp_bypasses_missing_cose_timestamp_for_stapled_and_fetched_paths() {
-        let sign1 = sign1_with_x5chain(&ocsp_signing_chain());
+        let sign1 = sign1_with_x5chain(&ocsp_signing_chain_fixture());
         let timestamp = supplied_timestamp();
         let ctp = trusted_responder();
         let context = Context::new();
@@ -2427,7 +3118,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn supplied_timestamp_async_and_bad_signing_chain() {
-        let sign1 = sign1_with_x5chain(&ocsp_signing_chain());
+        let sign1 = sign1_with_x5chain(&ocsp_signing_chain_fixture());
         let timestamp = supplied_timestamp();
         let ctp = trusted_responder();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2524,22 +3215,103 @@ mod tests {
     }
 
     fn response_without_responder_extensions() -> Vec<u8> {
-        let mut outer: rasn_ocsp::OcspResponse = rasn::der::decode(include_bytes!(
+        let mut outer = crate::crypto::ocsp::asn1::Response::from_der(include_bytes!(
             "../../../tests/fixtures/crypto/ocsp/response_good.der"
         ))
         .unwrap();
-        let bytes = outer.bytes.as_mut().unwrap();
-        let mut basic: rasn_ocsp::BasicOcspResponse = rasn::der::decode(&bytes.response).unwrap();
+        let bytes = outer.response_bytes.as_mut().unwrap();
+        let mut basic =
+            crate::crypto::ocsp::asn1::BasicOcspResponse::from_der(bytes.response.as_bytes())
+                .unwrap();
         // The responder certificate is outside ResponseData: changing its
         // profile leaves the OCSP signature and certificate binding intact.
-        basic.certs.as_mut().unwrap()[0].tbs_certificate.extensions = None;
-        bytes.response = rasn::der::encode(&basic).unwrap().into();
-        rasn::der::encode(&outer).unwrap()
+        let cert = &mut basic.certs.as_mut().unwrap()[0];
+        let mut decoded = x509_cert::Certificate::from_der(&cert.to_der().unwrap()).unwrap();
+        decoded.tbs_certificate.extensions = None;
+        *cert = Any::from_der(&decoded.to_der().unwrap()).unwrap();
+        bytes.response = der::asn1::OctetString::new(basic.to_der().unwrap()).unwrap();
+        outer.to_der().unwrap()
+    }
+
+    #[test]
+    fn ocsp_responder_requires_ocsp_signing_eku() {
+        let timestamp = supplied_timestamp();
+        let context = Context::new();
+        let chain = ocsp_signing_chain_fixture();
+        let sign1 = sign1_with_x5chain(&chain);
+        for purpose in [
+            "1.3.6.1.4.1.62558.2.1",
+            "1.3.6.1.5.5.7.3.4",
+            "1.3.6.1.5.5.7.3.8",
+            "1.3.6.1.5.5.7.3.9",
+        ] {
+            let is_ocsp = purpose == "1.3.6.1.5.5.7.3.9";
+            let mut basic = good_basic_response();
+            let cert_der = &mut basic.certs.as_mut().unwrap()[0];
+            let mut cert = x509_cert::Certificate::from_der(&cert_der.to_der().unwrap()).unwrap();
+            // The response signature covers ResponseData, not this certificate.
+            // Trust the edited certificate directly to isolate its role profile.
+            let eku = cert
+                .tbs_certificate
+                .extensions
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|ext| ext.extn_id == ObjectIdentifier::new_unwrap("2.5.29.37"))
+                .unwrap();
+            eku.extn_value = OctetString::new(
+                vec![ObjectIdentifier::new(purpose).unwrap()]
+                    .to_der()
+                    .unwrap(),
+            )
+            .unwrap();
+            cert.tbs_certificate.validity.not_after = x509_cert::time::Time::UtcTime(
+                x509_cert::der::asn1::UtcTime::from_system_time(
+                    (internal::time::utc_now() + time::Duration::days(1)).into(),
+                )
+                .unwrap(),
+            );
+            *cert_der = Any::from_der(&cert.to_der().unwrap()).unwrap();
+            let pem = pem::encode(&pem::Pem::new("CERTIFICATE", cert.to_der().unwrap()));
+            let mut ctp = CertificateTrustPolicy::default();
+            ctp.add_end_entity_credentials(pem.as_bytes()).unwrap();
+            let der = encode_response(&basic);
+
+            let mut log = StatusTracker::default();
+            let stapled = check_stapled_ocsp_response(
+                &sign1,
+                &der,
+                b"payload",
+                &ctp,
+                Some(&timestamp),
+                &mut log,
+                context.settings(),
+            )
+            .unwrap();
+            assert_eq!(!stapled.ocsp_der.is_empty(), is_ocsp);
+            assert_eq!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED), is_ocsp);
+            assert_eq!(log.has_status(SIGNING_CREDENTIAL_INVALID), !is_ocsp);
+
+            let mut log = StatusTracker::default();
+            let fetched = validate_fetched_ocsp(
+                &der,
+                &chain,
+                &ctp,
+                Some(timestamp.gen_time.clone().into()),
+                &mut log,
+            );
+            assert_eq!(!fetched.ocsp_der.is_empty(), is_ocsp);
+            assert_eq!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED), is_ocsp);
+
+            if !is_ocsp {
+                assert!(log.logged_items().is_empty());
+            }
+        }
     }
 
     #[test]
     fn invalid_responder_profile_and_untrusted_responder_do_not_assert_good_status() {
-        let sign1 = sign1_with_x5chain(&ocsp_signing_chain());
+        let sign1 = sign1_with_x5chain(&ocsp_signing_chain_fixture());
         let der = response_without_responder_extensions();
         let context = Context::new();
         let ctp = trusted_responder();
@@ -2566,7 +3338,8 @@ mod tests {
             ),
         ] {
             let mut log = StatusTracker::default();
-            let response = validate_fetched_ocsp(der, &ocsp_signing_chain(), &ctp, None, &mut log);
+            let response =
+                validate_fetched_ocsp(der, &ocsp_signing_chain_fixture(), &ctp, None, &mut log);
             assert!(response.ocsp_der.is_empty());
             assert!(log.logged_items().is_empty());
         }
@@ -2577,7 +3350,7 @@ mod tests {
     async fn invalid_stapled_responder_profile_async() {
         let mut log = StatusTracker::default();
         let response = check_stapled_ocsp_response_async(
-            &sign1_with_x5chain(&ocsp_signing_chain()),
+            &sign1_with_x5chain(&ocsp_signing_chain_fixture()),
             &response_without_responder_extensions(),
             b"payload",
             &trusted_responder(),
@@ -2622,7 +3395,7 @@ mod tests {
     }
 
     fn chain_with_revoked_issuer_slot() -> CoseSign1 {
-        let chain = ocsp_signing_chain();
+        let chain = ocsp_signing_chain_fixture();
         // Isolate this function's CA-status policy, not certificate path
         // validation: put the fixture's revoked subject in the CA slot so its
         // existing signed response identifies certs[1] using certs[2] as issuer.
