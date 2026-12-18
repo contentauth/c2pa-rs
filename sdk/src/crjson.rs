@@ -303,7 +303,13 @@ impl<'a> CrJsonExporter<'a> {
 
         Ok(CrJsonClaim {
             instance_id: claim.instance_id().to_string(),
-            signature: format!("self#jumbf=/c2pa/{}/c2pa.signature", claim.label()),
+            // crJSON reports the claim as stored, so a relative or wrong signature reference stays
+            // visible. A claim not yet signed has no reference, so use the one it will get.
+            signature: if claim.signature_ref().is_empty() {
+                claim.signature_uri()
+            } else {
+                claim.signature_ref().to_string()
+            },
             claim_generator_info,
             alg: Some(claim.alg().to_string()),
             alg_soft: claim.alg_soft().map(|s| s.to_string()),
@@ -1366,6 +1372,46 @@ mod tests {
             has_icon,
             "claim_generator_info should include icon as hashedUriMap (url, hash)"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_claim_signature_reference_is_reported_as_stored() -> Result<()> {
+        // (fixture, manifest label, claim key, signature reference stored in the claim)
+        let cases = [
+            (
+                include_bytes!("../tests/fixtures/conformance/sig_es256.jpg").as_slice(),
+                "urn:c2pa:sig_es256",
+                "claim.v2",
+                "self#jumbf=c2pa.signature",
+            ),
+            (
+                include_bytes!("../tests/fixtures/XCA.jpg").as_slice(),
+                "",
+                "claim",
+                "self#jumbf=c2pa.signature",
+            ),
+            (
+                include_bytes!("../tests/fixtures/ocsp.jpg").as_slice(),
+                "adobe:urn:uuid:f3a46a78-8103-4e04-9f98-abcf03ebab19",
+                "claim",
+                "self#jumbf=/c2pa/adobe:urn:uuid:f3a46a78-8103-4e04-9f98-abcf03ebab19/c2pa.signature",
+            ),
+        ];
+
+        for (image, label, claim_key, stored) in cases {
+            let reader =
+                Reader::default().with_stream("image/jpeg", std::io::Cursor::new(image))?;
+            let json_value = reader.to_crjson_value()?;
+            let manifests = json_value["manifests"].as_array().unwrap();
+            let manifest = if label.is_empty() {
+                &manifests[0]
+            } else {
+                manifests.iter().find(|m| m["label"] == label).unwrap()
+            };
+            assert_eq!(manifest[claim_key]["signature"].as_str(), Some(stored));
+        }
 
         Ok(())
     }
