@@ -100,7 +100,7 @@ pub(crate) fn open_structure(
 }
 
 /// Parse `input` to read its manifest. Most assets have none, and a metadata-only
-/// parse finds that out without reading their media data (JPEG and GIF skip it).
+/// parse can find that out without reading their media data (as JPEG does).
 /// An asset with a manifest, or XMP that might point to one, is parsed whole: its
 /// hard binding is validated against the complete structure.
 pub(crate) fn open_structure_for_read(
@@ -880,26 +880,36 @@ mod tests {
     fn read_unsigned(format: &str, bytes: &[u8]) -> Error {
         let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
         Store::from_stream(format, Cursor::new(bytes), &mut report, &test_context())
-            .err()
-            .expect("an unsigned asset has no store")
+            .expect_err("an unsigned asset has no store")
     }
 
     #[test]
     fn an_asset_with_no_metadata_is_read_without_parsing_its_media_data() {
-        let gif = include_bytes!("../../tests/fixtures/sample1.gif");
-        assert!(matches!(
-            read_unsigned("image/gif", gif),
-            Error::JumbfNotFound
-        ));
-        // Cut in the middle of the image data, which only a full parse reads.
-        let cut = &gif[..gif.len() / 2];
+        let mut input = Cursor::new(include_bytes!("../../tests/fixtures/thumbnail.jpg"));
         let handler = test_context()
             .io()
-            .container_handler_for_read("image/gif")
+            .container_handler_for_read("image/jpeg")
             .unwrap();
+        let structure = open_structure(Arc::clone(&handler), &mut input).unwrap();
+        let mut output = Cursor::new(Vec::new());
+        structure
+            .write(
+                &mut input,
+                &mut output,
+                &::asset_io::Updates::new().remove_xmp().remove_c2pa(),
+                &mut ::asset_io::NullSink,
+            )
+            .unwrap();
+        let jpeg = output.into_inner();
+        assert!(matches!(
+            read_unsigned("image/jpeg", &jpeg),
+            Error::JumbfNotFound
+        ));
+        // Remove EOI, which only a full parse looks for after the image data.
+        let cut = &jpeg[..jpeg.len() - 2];
         assert!(open_structure(handler, &mut Cursor::new(cut)).is_err());
         assert!(matches!(
-            read_unsigned("image/gif", cut),
+            read_unsigned("image/jpeg", cut),
             Error::JumbfNotFound
         ));
     }
