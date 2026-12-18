@@ -833,7 +833,8 @@ impl AssetIO for AssetIoAdapter {
         (self.container() != Some(aio::containers::c2pa::ID)).then_some(self as _)
     }
 
-    // ISO BMFF is bound by its own BMFF hash.
+    // ISO BMFF is bound by its own BMFF hash. TIFF, ID3, SVG and PDF have no
+    // named boxes to list, so they keep the data hash.
     fn asset_box_hash_ref(&self) -> Option<&dyn AssetBoxHash> {
         self.handler
             .as_ref()
@@ -843,6 +844,8 @@ impl AssetIO for AssetIoAdapter {
                     aio::containers::tiff::ID
                         | aio::containers::id3::ID
                         | aio::containers::bmff::ID
+                        | aio::containers::svg::ID
+                        | aio::containers::pdf::ID
                 )
             })
             .map(|_| self as &dyn AssetBoxHash)
