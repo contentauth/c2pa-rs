@@ -1398,14 +1398,11 @@ impl Claim {
         label: &str,
         databox_cbor: &[u8],
         salt: Option<Vec<u8>>,
+        hash: &[u8],
     ) -> Result<()> {
         let link = jumbf::labels::to_databox_uri(self.label(), label);
 
-        // assertion JUMBF box hash for 1.2 validation
-        let assertion = Assertion::from_data_cbor(label, databox_cbor);
-        let hash = Claim::calc_assertion_box_hash(label, &assertion, salt.clone(), self.alg())?;
-
-        let mut uri = C2PAAssertion::new(link, Some(self.alg().to_string()), &hash);
+        let mut uri = C2PAAssertion::new(link, Some(self.alg().to_string()), hash);
         uri.add_salt(salt);
 
         let db: DataBox = c2pa_cbor::from_slice(databox_cbor)
@@ -1500,17 +1497,14 @@ impl Claim {
         &mut self,
         vc_json: &str,
         salt: Option<Vec<u8>>,
+        hash: &[u8],
     ) -> Result<()> {
         let id = Claim::vc_id(vc_json)?;
         let credential = AssertionData::Json(vc_json.to_string());
 
         let link = jumbf::labels::to_verifiable_credential_uri(self.label(), &id);
 
-        // assertion JUMBF box hash for 1.2 validation
-        let assertion = Assertion::from_data_json(&id, vc_json.as_bytes())?;
-        let hash = Claim::calc_assertion_box_hash(&id, &assertion, salt.clone(), self.alg())?;
-
-        let mut c2pa_assertion = C2PAAssertion::new(link, Some(self.alg().to_string()), &hash);
+        let mut c2pa_assertion = C2PAAssertion::new(link, Some(self.alg().to_string()), hash);
         c2pa_assertion.add_salt(salt);
 
         // add credential to vcstore

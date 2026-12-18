@@ -1681,17 +1681,190 @@ fn test_c2md_manifest_preserved_on_round_trip() {
 }
 
 #[test]
-fn test_manifest_box_hash_uses_box_uuid_not_label() {
+fn test_jumbf_padding_samples_validate() {
+    let samples: &[&[u8]] = &[
+        include_bytes!("../../tests/fixtures/jumbf-padding/test1.jpg"),
+        include_bytes!("../../tests/fixtures/jumbf-padding/jumbf_manifest_store_padding_box.jpg"),
+        include_bytes!("../../tests/fixtures/jumbf-padding/jumbf_manifest_padding_box.jpg"),
+        include_bytes!("../../tests/fixtures/jumbf-padding/jumbf_assertion_store_padding_box.jpg"),
+        include_bytes!("../../tests/fixtures/jumbf-padding/jumbf_assertion_padding_box.jpg"),
+    ];
+
+    for (index, sample) in samples.iter().enumerate() {
+        let mut report = StatusTracker::default();
+        let store = Store::from_stream(
+            "image/jpeg",
+            Cursor::new(sample),
+            &mut report,
+            &Context::new(),
+        )
+        .unwrap();
+        assert_eq!(store.claims().len(), 1);
+        assert!(
+            !report.has_status(validation_status::ASSERTION_HASHEDURI_MISMATCH),
+            "sample {index}: {report:?}"
+        );
+        assert_eq!(
+            report
+                .logged_items()
+                .iter()
+                .filter(|item| item.validation_status.as_deref()
+                    == Some(validation_status::ASSERTION_HASHEDURI_MATCH))
+                .count(),
+            2,
+            "sample {index}: {report:?}"
+        );
+        assert!(
+            report.has_status(validation_status::ASSERTION_DATAHASH_MATCH),
+            "sample {index}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn test_jumbf_padding_hashes_include_original_bytes() {
+    use crate::{
+        jumbf::boxes::{
+            BMFFBox, BoxReader, Cai, JUMBFBrotliContentBox, JUMBFPaddingContentBox, JUMBFSuperBox,
+            CAI_COMPRESSED_MANIFEST_UUID,
+        },
+        utils::{hash_utils::hash_by_alg, test::create_test_store_v1},
+    };
+
+    fn pad_superbox(bytes: &[u8]) -> Vec<u8> {
+        let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        if &bytes[4..8] != b"jumb" {
+            return bytes[..size].to_vec();
+        }
+        let mut padded = bytes[..8].to_vec();
+        let mut offset = 8;
+        while offset < size {
+            let child_size =
+                u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            padded.extend(pad_superbox(&bytes[offset..offset + child_size]));
+            offset += child_size;
+        }
+        JUMBFPaddingContentBox::new(16)
+            .write_box(&mut padded)
+            .unwrap();
+        let padded_size = padded.len() as u32;
+        padded[..4].copy_from_slice(&padded_size.to_be_bytes());
+        padded
+    }
+
+    let original = create_test_store_v1()
+        .unwrap()
+        .to_jumbf_internal(0)
+        .unwrap();
+    let padded = pad_superbox(&original);
+    let parsed = BoxReader::read_super_box(&mut Cursor::new(&padded)).unwrap();
+    let manifest = parsed.data_box_as_superbox(0).unwrap();
+    let restored =
+        Store::from_jumbf_with_context(&padded, &mut StatusTracker::default(), &Context::new())
+            .unwrap();
+    let claim = restored.provenance_claim().unwrap();
+    let hashes = restored.get_manifest_box_hashes(claim);
+    let manifest_start = 8 + u32::from_be_bytes(padded[8..12].try_into().unwrap()) as usize;
+    let manifest_size = u32::from_be_bytes(
+        padded[manifest_start..manifest_start + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    assert_eq!(
+        hashes.manifest_box_hash,
+        hash_by_alg(
+            claim.alg(),
+            &padded[manifest_start + 8..manifest_start + manifest_size],
+            None
+        )
+    );
+    for child in manifest.content_boxes() {
+        let child = child.as_any().downcast_ref::<JUMBFSuperBox>().unwrap();
+        match child.desc_box().label().as_str() {
+            "c2pa.signature" => assert_eq!(
+                hashes.signature_box_hash,
+                hash_by_alg(claim.alg(), child.original_payload(&padded).unwrap(), None)
+            ),
+            "c2pa.assertions" => {
+                for assertion in child.content_boxes() {
+                    let assertion = assertion.as_any().downcast_ref::<JUMBFSuperBox>().unwrap();
+                    let (label, instance) =
+                        Claim::assertion_label_from_link(&assertion.desc_box().label());
+                    assert_eq!(
+                        claim.get_claim_assertion(&label, instance).unwrap().hash(),
+                        hash_by_alg(
+                            claim.alg(),
+                            assertion.original_payload(&padded).unwrap(),
+                            None
+                        )
+                    );
+                }
+            }
+            "c2pa.credentials" | "c2pa.databoxes" => {
+                let uris: Vec<_> = if child.desc_box().label() == "c2pa.credentials" {
+                    claim
+                        .get_verifiable_credentials_store()
+                        .iter()
+                        .map(|(uri, _)| uri)
+                        .collect()
+                } else {
+                    claim.databoxes().iter().map(|(uri, _)| uri).collect()
+                };
+                assert_eq!(uris.len(), child.content_boxes().count());
+                for (uri, content) in uris.iter().zip(child.content_boxes()) {
+                    let content = content.as_any().downcast_ref::<JUMBFSuperBox>().unwrap();
+                    assert_eq!(
+                        uri.hash(),
+                        hash_by_alg(
+                            claim.alg(),
+                            content.original_payload(&padded).unwrap(),
+                            None
+                        )
+                    );
+                }
+            }
+            _ => (),
+        }
+    }
+
+    let mut compressed = Vec::new();
+    brotli::BrotliCompress(
+        &mut Cursor::new(&padded[manifest_start..manifest_start + manifest_size]),
+        &mut compressed,
+        &brotli::enc::BrotliEncoderParams::default(),
+    )
+    .unwrap();
+    let mut compressed_manifest =
+        JUMBFSuperBox::new(claim.label(), Some(CAI_COMPRESSED_MANIFEST_UUID));
+    compressed_manifest.add_data_box(Box::new(JUMBFBrotliContentBox::new(compressed)));
+    compressed_manifest.add_data_box(Box::new(JUMBFPaddingContentBox::new(16)));
+    let mut compressed_store = Cai::new();
+    compressed_store.add_box(Box::new(compressed_manifest));
+    let mut bytes = Vec::new();
+    compressed_store.write_box(&mut bytes).unwrap();
+    let decompressed =
+        Store::from_jumbf_with_context(&bytes, &mut StatusTracker::default(), &Context::new())
+            .unwrap();
+    let decompressed_claim = decompressed.provenance_claim().unwrap();
+    assert!(decompressed_claim.compressed());
+    assert_eq!(
+        decompressed
+            .get_manifest_box_hashes(decompressed_claim)
+            .manifest_box_hash,
+        hashes.manifest_box_hash
+    );
+    assert_eq!(
+        decompressed_claim.claim_assertion_store(),
+        claim.claim_assertion_store()
+    );
+}
+
+#[test]
+fn test_manifest_box_hash_includes_original_description() {
     use crate::utils::test::create_test_store;
 
-    // Core boxes (claim, signature, assertion store) are located by their
-    // JUMBF type UUID, so the manifest box hash must be regenerated from the
-    // same UUIDs. Relabeling the signature box as `c2pa.databoxes` while
-    // leaving its type UUID intact must not change the manifest box hash: if
-    // the box order were derived from the label, the signature box would be
-    // dropped from the regenerated manifest and byte-distinct parents could
-    // collapse to the same hash, defeating ingredient validation
-    // (vuln-37402).
+    // Core boxes are located by UUID, but their original descriptions must
+    // still be hashed so byte-distinct ingredient manifests cannot collide.
     let store = create_test_store().unwrap();
     let jumbf = store.to_jumbf_internal(0).unwrap();
 
@@ -1724,9 +1897,9 @@ fn test_manifest_box_hash_uses_box_uuid_not_label() {
         .get_manifest_box_hashes(tampered_pc)
         .manifest_box_hash;
 
-    assert_eq!(
+    assert_ne!(
         baseline_hash, tampered_hash,
-        "manifest box hash must be derived from box UUIDs, not labels"
+        "manifest box hash must include the original signature box label"
     );
 }
 
