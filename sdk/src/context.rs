@@ -171,7 +171,7 @@ const MAX_PHASE_KEY_LEN: usize = 255;
 /// * `phase` – the current [`ProgressPhase`], which fully describes what the SDK
 ///   is doing.  No separate message string is provided; callers should derive any
 ///   user-visible text from `phase` in whatever language they need.
-/// * `step`  – monotonically increasing counter within the current phase, starting
+/// * `step`  – non-decreasing counter within the current phase, starting
 ///   at `1`.  Resets to `1` at the start of each new phase.  Use it as a liveness
 ///   signal: as long as `step` keeps rising, the SDK is making forward progress.
 ///   The unit is phase-specific (e.g. chunk index for [`ProgressPhase::Hashing`],
@@ -1083,8 +1083,8 @@ impl Context {
     /// Register a progress callback that will be invoked at key phases of
     /// long-running operations (signing, hashing, embedding, etc.).
     ///
-    /// The callback receives the current [`ProgressPhase`], a monotonically
-    /// increasing step counter, and an optional total (see [`ProgressCallbackFunc`]
+    /// The callback receives the current [`ProgressPhase`], a
+    /// non-decreasing step counter, and an optional total (see [`ProgressCallbackFunc`]
     /// for the full `step`/`total` semantics).  Returning `false` from the callback
     /// will cause the operation to return [`Error::OperationCancelled`] at the next
     /// safe checkpoint.
@@ -1121,11 +1121,11 @@ impl Context {
         self.progress_callback.clone()
     }
 
-    /// Registers the named phase `key` on this context and returns its slot, the same slot
-    /// for a key registered before. For the C API.
+    /// Registers the named phase `key` on this context and returns its slot,
+    /// the same slot for a (unique) key registered before.
     ///
-    /// A clone copies the registered keys but shares the progress callback, so register
-    /// every key before cloning.
+    /// A clone copies the registered keys but shares the progress callback,
+    /// so register every key before cloning.
     ///
     /// # Errors
     /// Returns [`Error::BadParam`] for a key [`NamedPhase::new`] rejects, or when
@@ -1204,7 +1204,7 @@ impl Context {
     /// embedded cancel flag.  Returns [`Error::OperationCancelled`] if either
     /// signals a stop.
     ///
-    /// `step` is a monotonically increasing counter within `phase` (resets to `1`
+    /// `step` is a non-decreasing counter within `phase` (resets to `1`
     /// at each new phase).  `total` is `0` for indeterminate, `1` for single-shot,
     /// or `> 1` for a determinate phase where `step / total` gives a completion
     /// fraction.  See [`ProgressCallbackFunc`] for the full semantics.

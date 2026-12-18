@@ -56,10 +56,13 @@ Only embedded mode reports `Embedding`.
 
 **Creating a placeholder for embeddable signing (`Builder::placeholder`):**
 `BuildingPlaceholder` → `SerializingPlaceholder`
+When `Builder::placeholder` returns empty bytes because the format uses a BoxHash, it reports neither phase.
 
 ### Named phases
 
 Code outside the SDK reports its own phases with `Context::report_progress` or a `ProgressReporter` from `Context::progress`. The callback receives them as `ProgressPhase::Named`, and `NamedPhase::key()` returns the key. Phases with the same key are the same phase, so each phase needs a unique key. A C callback receives a named phase only if its context builder registered the key with `c2pa_context_builder_register_progress_phase()`. The callback then gets the value that call returned, from 128 to 159.
+
+C code reports a registered phase with `c2pa_context_check_progress(ctx, phase, step, total)`. It returns `0` to continue and `1` when the operation is cancelled. It returns `-1` on error: a `phase` that `ctx` did not register, a bad `step`, or a call from inside the progress callback of `ctx`. A context from `c2pa_context_new()` has no registered keys, so every call on it returns `-1`.
 
 ## Callback signature
 
@@ -68,7 +71,7 @@ fn(phase: ProgressPhase, step: u32, total: u32) -> bool
 ```
 
 - `phase`: the current phase (see table above). Callers should derive user-visible text from this value; the SDK does not provide a localized string.
-- `step`: monotonically increasing counter within the current phase, starting at `1`. Resets to `1` at the start of each new phase. Use it as a liveness heartbeat: as long as `step` keeps rising, the SDK is making progress. Do not assume any particular unit; for example, `Hashing` uses chunk index and `VerifyingIngredient` uses ingredient index. The unit is phase-specific and may change between SDK versions.
+- `step`: non-decreasing counter within the current phase, starting at `1`. Resets to `1` at the start of each new phase. Use it as a liveness heartbeat: as long as `step` keeps rising, the SDK is making progress. Do not assume any particular unit; for example, `Hashing` uses chunk index and `VerifyingIngredient` uses ingredient index. The unit is phase-specific and may change between SDK versions.
 - `total`: interpreted as follows:
   - `0`: indeterminate; the total is not known in advance. Display a spinner and use the rising `step` value as a liveness signal.
   - `1`: single-shot phase; the callback itself is the notification. No subdivision is meaningful.
