@@ -248,7 +248,7 @@ pub use c2pa_raw_crypto::{RawSignatureValidationError, RawSigner, RawSignerError
 pub use callback_signer::{CallbackFunc, CallbackSigner};
 pub use claim_generator_info::ClaimGeneratorInfo;
 #[doc(inline)]
-pub use context::{Context, ProgressCallbackFunc, ProgressPhase};
+pub use context::{Context, NamedPhase, ProgressCallbackFunc, ProgressPhase, ProgressReporter};
 
 /// JSON Schema proxy for [`SigningAlg`].
 ///

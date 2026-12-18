@@ -2727,6 +2727,8 @@ impl Builder {
             }
         }
 
+        self.context
+            .check_progress(ProgressPhase::BuildingPlaceholder, 1, 1)?;
         let mut store = self.to_store()?;
         let jumbf = store.get_placeholder(format, self.context())?;
         // Store the raw JUMBF length so sign_embeddable() can zero-pad the signed
@@ -12314,6 +12316,49 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_progress_placeholder_phases_go_in_order() {
+        use std::sync::{Arc, Mutex};
+
+        let run = |cancel_at: Option<ProgressPhase>| {
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let callback_received = received.clone();
+            let ctx = test_context()
+                .with_progress_callback(move |phase, _, _| {
+                    let keep_going = cancel_at.as_ref() != Some(&phase);
+                    callback_received.lock().unwrap().push(phase);
+                    keep_going
+                })
+                .into_shared();
+            let mut builder = Builder::from_shared_context(&ctx)
+                .with_definition(simple_manifest_json())
+                .unwrap();
+            let result = builder.placeholder("image/jpeg").map(|_| ());
+            let phases = received.lock().unwrap().clone();
+            (result, phases)
+        };
+        let position = |phases: &[ProgressPhase], phase: ProgressPhase| {
+            phases.iter().position(|reported| *reported == phase)
+        };
+
+        let (result, phases) = run(None);
+        result.unwrap();
+        let building_at = position(&phases, ProgressPhase::BuildingPlaceholder).unwrap();
+        let serializing_at = position(&phases, ProgressPhase::SerializingPlaceholder).unwrap();
+        assert!(building_at < serializing_at, "{phases:?}");
+
+        for phase in [
+            ProgressPhase::BuildingPlaceholder,
+            ProgressPhase::SerializingPlaceholder,
+        ] {
+            let (result, _) = run(Some(phase.clone()));
+            assert!(
+                matches!(result, Err(Error::OperationCancelled)),
+                "cancel at {phase:?}: {result:?}"
+            );
+        }
     }
 
     #[test]

@@ -81,4 +81,9 @@ deprecated_with_note = "C2PA_DEPRECATED_MSG({})"
 
 [export]
 # Exclude internal functions from C API
-exclude = ["cimpl_free"]
+include = ["C2paProgressPhase"]
+exclude = ["cimpl_free", "C2paProgressPhaseValue"]
+
+[export.rename]
+# C passes the phase as the C2paProgressPhase enum.
+"C2paProgressPhaseValue" = "enum C2paProgressPhase"

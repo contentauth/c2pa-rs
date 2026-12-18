@@ -32,6 +32,11 @@ The SDK reports progress as a sequence of named phases, each represented by the 
 | 9 | `Embedding` | Embedding the signed JUMBF manifest store into the output asset |
 | 10 | `FetchingRemoteManifest` | Fetching a remote manifest over the network |
 | 11 | `Writing` | Streaming the asset with the placeholder JUMBF to the output stream |
+| 12 | `FetchingOCSP` | Fetching an OCSP response over the network |
+| 13 | `FetchingTimestamp` | Fetching a timestamp from a remote TSA over the network |
+| 14 | `BuildingPlaceholder` | Building the manifest store that the placeholder holds |
+| 15 | `SerializingPlaceholder` | Serializing the placeholder manifest store to JUMBF |
+| | `Named` | A phase reported by code outside the SDK, named by a unique key |
 
 > [!NOTE]
 > `ProgressPhase` is marked `#[non_exhaustive]`. Future SDK versions may add new phases: Always include a default/wildcard arm in any `match` or `switch` statement.
@@ -39,7 +44,7 @@ The SDK reports progress as a sequence of named phases, each represented by the 
 ### Typical phase sequences
 
 **Signing a new asset:**
-`AddingIngredient` (0–N times) → `Thumbnail` → `Hashing` → `Signing` → `Writing` → `Embedding`
+`AddingIngredient` (0–N times) → `Thumbnail` → `Writing` → `Hashing` → `Signing` → `Embedding`
 
 The [experimental direct asset-io save path](asset-io.md) hashes bytes as they are written:
 `Writing` (start) → `Hashing` (streaming chunks) → `Writing` (complete) → `Signing` → `Embedding` (manifest patch).
@@ -48,6 +53,13 @@ Only embedded mode reports `Embedding`.
 
 **Reading / verifying an existing asset:**
 `Reading` → `VerifyingManifest` → `VerifyingSignature` (×2 steps per claim) → `VerifyingIngredient` (×N) → `VerifyingAssetHash`
+
+**Creating a placeholder for embeddable signing (`Builder::placeholder`):**
+`BuildingPlaceholder` → `SerializingPlaceholder`
+
+### Named phases
+
+Code outside the SDK reports its own phases with `Context::report_progress` or a `ProgressReporter` from `Context::progress`. The callback receives them as `ProgressPhase::Named`, and `NamedPhase::key()` returns the key. Phases with the same key are the same phase, so each phase needs a unique key. A C callback receives a named phase only if its context builder registered the key with `c2pa_context_builder_register_progress_phase()`. The callback then gets the value that call returned, from 128 to 159.
 
 ## Callback signature
 
