@@ -519,7 +519,7 @@ impl Pdf {
             .ok()?
             .as_dict()
             .ok()?
-            .get(b"EF")
+            .get_deref(b"EF", &self.document)
             .ok()?
             .as_dict()
             .ok()?
