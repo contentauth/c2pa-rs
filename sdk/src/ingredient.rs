@@ -718,6 +718,7 @@ impl Ingredient {
                 self.validation_status = Some(vec![status]);
                 Ok(())
             }
+            Err(Error::OperationCancelled) => Err(Error::OperationCancelled),
             Err(err) => match context.settings().builder.ignore_ingredient_errors {
                 true => {
                     debug!("ignoring ingredient error: {err:?}");
@@ -1844,6 +1845,37 @@ mod tests {
             result.is_err(),
             "invalid detached manifests must be rejected"
         );
+    }
+
+    /// `ignore_ingredient_errors` does not turn a cancelled read into an ingredient without its
+    /// manifest.
+    #[test]
+    fn test_cancel_is_not_an_ignored_ingredient_error() {
+        use crate::context::ProgressPhase;
+
+        for refused in [
+            ProgressPhase::VerifyingManifest,
+            ProgressPhase::VerifyingSignature,
+            ProgressPhase::VerifyingAssetHash,
+        ] {
+            let context = crate::Context::new()
+                .with_settings(r#"{"builder": {"ignore_ingredient_errors": true}}"#)
+                .unwrap()
+                .with_progress_callback({
+                    let refused = refused.clone();
+                    move |phase, _, _| phase != refused
+                });
+            let mut builder = Builder::from_context(context);
+            let result = builder.add_ingredient_from_stream(
+                r#"{"title":"Test Ingredient"}"#,
+                "image/jpeg",
+                &mut std::io::Cursor::new(include_bytes!("../tests/fixtures/C.jpg")),
+            );
+            assert!(
+                matches!(result, Err(Error::OperationCancelled)),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]

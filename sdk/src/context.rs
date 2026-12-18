@@ -119,6 +119,16 @@ enum SyncResolverState {
     Default(OnceLock<Arc<dyn SyncHttpResolver>>),
 }
 
+/// Shares a custom resolver. A default resolver is built again from the clone's settings.
+impl Clone for SyncResolverState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(resolver) => Self::Custom(resolver.clone()),
+            Self::Default(_) => Self::Default(OnceLock::new()),
+        }
+    }
+}
+
 /// Internal state for async HTTP resolver selection.
 enum AsyncResolverState {
     /// User-provided custom resolver.
@@ -127,20 +137,55 @@ enum AsyncResolverState {
     Default(OnceLock<Arc<dyn AsyncHttpResolver>>),
 }
 
+/// Shares a custom resolver. A default resolver is built again from the clone's settings.
+impl Clone for AsyncResolverState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(resolver) => Self::Custom(resolver.clone()),
+            Self::Default(_) => Self::Default(OnceLock::new()),
+        }
+    }
+}
+
+/// A [`Signer`] that is `Send + Sync` except on WASM.
+trait MaybeSendSyncSigner: Signer + MaybeSend + MaybeSync {}
+
+impl<T: Signer + MaybeSend + MaybeSync + ?Sized> MaybeSendSyncSigner for T {}
+
 /// Internal state for signer selection.
 enum SignerState {
     /// User-provided custom signer.
-    Custom(BoxedSigner),
+    Custom(Arc<dyn MaybeSendSyncSigner>),
     /// Signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedSigner>>),
+}
+
+/// Shares a custom signer. A signer from settings is built again from the clone's settings.
+impl Clone for SignerState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(signer) => Self::Custom(signer.clone()),
+            Self::FromSettings(_) => Self::FromSettings(OnceLock::new()),
+        }
+    }
 }
 
 /// Internal state for async signer selection.
 enum AsyncSignerState {
     /// User-provided custom async signer.
-    Custom(BoxedAsyncSigner),
+    Custom(Arc<dyn AsyncSigner>),
     /// Async signer created from context's settings with lazy initialization.
     FromSettings(OnceLock<Result<BoxedAsyncSigner>>),
+}
+
+/// Shares a custom signer. A signer from settings is built again from the clone's settings.
+impl Clone for AsyncSignerState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(signer) => Self::Custom(signer.clone()),
+            Self::FromSettings(_) => Self::FromSettings(OnceLock::new()),
+        }
+    }
 }
 
 /// A trait for types that can be converted into Settings.
@@ -271,13 +316,39 @@ impl IntoSettings for serde_json::Value {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// ## Cloning
+///
+/// A clone shares the progress callback, custom signers and resolvers, request scheduler and
+/// cancellation. Cancelling either Context cancels both. The clone builds its signer and default
+/// resolvers from its own settings.
+///
+/// To run an operation with other settings:
+///
+/// ```
+/// # use c2pa::{settings::Settings, Context, Result};
+/// # fn main() -> Result<()> {
+/// let shared = Context::new()
+///     .with_progress_callback(|_, _, _| true)
+///     .into_shared();
+///
+/// let mut settings = Settings::default();
+/// settings.verify.verify_after_sign = false;
+/// let context = Context::clone(&shared).with_settings(settings)?;
+///
+/// assert!(!context.settings().verify.verify_after_sign);
+/// assert!(context.progress_callback().is_some());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
 pub struct Context {
     settings: Settings,
     sync_resolver_state: SyncResolverState,
     async_resolver_state: AsyncResolverState,
     signer: SignerState,
     async_signer: AsyncSignerState,
-    progress_callback: Option<Box<ProgressCallbackFunc>>,
+    progress_callback: Option<Arc<ProgressCallbackFunc>>,
     /// Embedded cancellation token.  Any thread holding an `Arc<Context>` can call
     /// [`cancel()`](Context::cancel) without needing a separate token object.
     cancel_token: CancellationToken,
@@ -296,9 +367,9 @@ impl Default for Context {
             sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
             async_resolver_state: AsyncResolverState::Default(OnceLock::new()),
             #[cfg(test)]
-            signer: SignerState::Custom(crate::utils::test_signer::test_signer(
+            signer: SignerState::Custom(Arc::new(crate::utils::test_signer::test_signer(
                 crate::SigningAlg::Ps256,
-            )),
+            ))),
             #[cfg(not(test))]
             signer: SignerState::FromSettings(OnceLock::new()),
             async_signer: AsyncSignerState::FromSettings(OnceLock::new()),
@@ -520,6 +591,15 @@ impl Context {
         self.unscheduled_resolver()
     }
 
+    /// Returns the sync resolver set with [`with_resolver`](Self::with_resolver), or `None` when
+    /// this context uses the default resolver.
+    pub fn custom_resolver(&self) -> Option<Arc<dyn SyncHttpResolver>> {
+        match &self.sync_resolver_state {
+            SyncResolverState::Custom(resolver) => Some(resolver.clone()),
+            SyncResolverState::Default(_) => None,
+        }
+    }
+
     fn unscheduled_resolver(&self) -> Arc<dyn SyncHttpResolver> {
         let resolver = match &self.sync_resolver_state {
             SyncResolverState::Custom(resolver) => resolver.clone(),
@@ -588,6 +668,15 @@ impl Context {
             resolver,
             self.http_request_timeout(),
         ))
+    }
+
+    /// Returns the async resolver set with [`with_resolver_async`](Self::with_resolver_async), or
+    /// `None` when this context uses the default resolver.
+    pub fn custom_resolver_async(&self) -> Option<Arc<dyn AsyncHttpResolver>> {
+        match &self.async_resolver_state {
+            AsyncResolverState::Custom(resolver) => Some(resolver.clone()),
+            AsyncResolverState::Default(_) => None,
+        }
     }
 
     /// Routes this context's HTTP requests through `scheduler`'s worker threads.
@@ -708,7 +797,7 @@ impl Context {
     /// # }
     /// ```
     pub fn with_signer<T: Signer + MaybeSend + MaybeSync + 'static>(mut self, signer: T) -> Self {
-        self.signer = SignerState::Custom(Box::new(signer));
+        self.signer = SignerState::Custom(Arc::new(signer));
         self
     }
 
@@ -716,7 +805,7 @@ impl Context {
         &mut self,
         signer: T,
     ) -> Result<()> {
-        self.signer = SignerState::Custom(Box::new(signer));
+        self.signer = SignerState::Custom(Arc::new(signer));
         Ok(())
     }
 
@@ -724,7 +813,7 @@ impl Context {
         &mut self,
         signer: T,
     ) -> Result<()> {
-        self.async_signer = AsyncSignerState::Custom(Box::new(signer));
+        self.async_signer = AsyncSignerState::Custom(Arc::new(signer));
         Ok(())
     }
 
@@ -888,13 +977,13 @@ impl Context {
     /// ```
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_async_signer(mut self, signer: impl AsyncSigner + Send + Sync + 'static) -> Self {
-        self.async_signer = AsyncSignerState::Custom(Box::new(signer));
+        self.async_signer = AsyncSignerState::Custom(Arc::new(signer));
         self
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn with_async_signer(mut self, signer: impl AsyncSigner + 'static) -> Self {
-        self.async_signer = AsyncSignerState::Custom(Box::new(signer));
+        self.async_signer = AsyncSignerState::Custom(Arc::new(signer));
         self
     }
 
@@ -921,7 +1010,7 @@ impl Context {
     where
         F: Fn(ProgressPhase, u32, u32) -> bool + MaybeSend + MaybeSync + 'static,
     {
-        self.progress_callback = Some(Box::new(callback));
+        self.progress_callback = Some(Arc::new(callback));
         self
     }
 
@@ -931,10 +1020,15 @@ impl Context {
     where
         F: Fn(ProgressPhase, u32, u32) -> bool + MaybeSend + MaybeSync + 'static,
     {
-        self.progress_callback = Some(Box::new(callback));
+        self.progress_callback = Some(Arc::new(callback));
     }
 
-    /// Request cancellation of any in-progress operation on this context.
+    /// Returns the progress callback, if any.
+    pub fn progress_callback(&self) -> Option<Arc<ProgressCallbackFunc>> {
+        self.progress_callback.clone()
+    }
+
+    /// Request cancellation of any in-progress operation on this context and its clones.
     ///
     /// This is thread-safe and may be called from any thread that holds an
     /// `Arc<Context>`.  The operation will return [`Error::OperationCancelled`]
@@ -1436,6 +1530,71 @@ mod tests {
         let mut buffer = Vec::new();
         body.read_to_end(&mut buffer).unwrap();
         assert_eq!(buffer, b"mock response");
+    }
+
+    #[test]
+    fn test_custom_resolver_is_none_until_set() {
+        let context = Context::new();
+        assert!(context.custom_resolver().is_none());
+        assert!(context.custom_resolver_async().is_none());
+
+        let context = context
+            .with_resolver(Context::new().resolver())
+            .with_resolver_async(Context::new().resolver_async());
+        assert!(context.custom_resolver().is_some());
+        assert!(context.custom_resolver_async().is_some());
+    }
+
+    #[test]
+    fn test_clone_shares_dependencies_and_cancellation() {
+        let source = Context::new()
+            .with_resolver(Context::new().resolver())
+            .with_progress_callback(|_, _, _| true);
+        let cloned = source.clone();
+
+        assert!(std::ptr::addr_eq(
+            cloned.signer().unwrap(),
+            source.signer().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &cloned.custom_resolver().unwrap(),
+            &source.custom_resolver().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &cloned.progress_callback().unwrap(),
+            &source.progress_callback().unwrap()
+        ));
+        cloned.cancel();
+        assert!(source.is_cancelled());
+    }
+
+    #[test]
+    fn test_clone_rebuilds_the_signer_and_resolver_from_its_settings() {
+        let source = Context {
+            settings: Settings::default(),
+            sync_resolver_state: SyncResolverState::Default(OnceLock::new()),
+            async_resolver_state: AsyncResolverState::Default(OnceLock::new()),
+            signer: SignerState::FromSettings(OnceLock::new()),
+            async_signer: AsyncSignerState::FromSettings(OnceLock::new()),
+            progress_callback: None,
+            cancel_token: CancellationToken::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scheduler: None,
+            io: HandlerRegistry::new(),
+        };
+        assert!(matches!(source.signer(), Err(Error::MissingSignerSettings)));
+        let _ = source.resolver();
+
+        let mut settings = crate::utils::test::test_settings();
+        settings.core.allowed_network_hosts = Some(Vec::new());
+        let cloned = source.clone().with_settings(settings).unwrap();
+
+        assert!(cloned.signer().is_ok());
+        let request = Request::get("https://example.com/").body(vec![]).unwrap();
+        assert!(matches!(
+            cloned.resolver().http_resolve(request),
+            Err(HttpResolverError::UriDisallowed { .. })
+        ));
     }
 
     #[test]
