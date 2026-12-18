@@ -1136,13 +1136,15 @@ impl Context {
         if let Some(slot) = self.progress_phase_slot(&key) {
             return Ok(slot);
         }
-        if self.progress_phases.len() == Self::PROGRESS_PHASE_SLOTS {
-            return Err(Error::BadParam(format!(
-                "all {} named progress phase numbers are registered on this context",
-                Self::PROGRESS_PHASE_SLOTS
-            )));
-        }
-        let slot = self.progress_phases.len() as u8;
+        let slot = u8::try_from(self.progress_phases.len())
+            .ok()
+            .filter(|&slot| usize::from(slot) < Self::PROGRESS_PHASE_SLOTS)
+            .ok_or_else(|| {
+                Error::BadParam(format!(
+                    "all {} named progress phase numbers are registered on this context",
+                    Self::PROGRESS_PHASE_SLOTS
+                ))
+            })?;
         self.progress_phases.push(key);
         Ok(slot)
     }

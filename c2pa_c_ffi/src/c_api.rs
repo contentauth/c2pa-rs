@@ -1039,7 +1039,7 @@ pub unsafe extern "C" fn c2pa_context_cancel(ctx: *mut C2paContext) -> c_int {
     0
 }
 
-/// Registers the named phase `key` on a context builder,
+/// Registers the uniquely named phase `key` on a context builder,
 /// so the progress callback of the built context receives it.
 ///
 /// Numbers follow registration order, from `CustomPhaseFirstSlot`.
