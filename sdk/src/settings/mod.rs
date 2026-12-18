@@ -35,11 +35,6 @@ use crate::{
 
 const VERSION: u32 = 1;
 
-/// The newer `trust.anchors` field and the deprecated `trust.trust_anchors` /
-/// `trust.user_anchors` fields, as extracted from an overlay JSON value by
-/// [`Settings::take_trust_anchor_overlay_fields`].
-type LegacyTrustAnchorFields = (Option<Vec<TrustAnchor>>, Option<String>, Option<String>);
-
 /// Maximum recursion depth for JSON merging.
 const MERGE_MAX_DEPTH: usize = 64;
 
@@ -50,6 +45,18 @@ pub(crate) const MAX_ASSERTIONS: usize = 100_000;
 
 /// Default maximum remote manifest response size in bytes (10 MiB).
 pub(crate) const DEFAULT_MAX_MANIFEST_RESPONSE_SIZE: u64 = 10 * 1024 * 1024;
+
+/// Default number of attempts of a blocking time-stamp request.
+pub(crate) const DEFAULT_TIME_STAMP_REQUEST_ATTEMPTS: u32 = 3;
+
+/// Default time limit of each time-stamp request attempt, in milliseconds.
+pub(crate) const DEFAULT_TIME_STAMP_REQUEST_TIMEOUT_IN_MS: u64 = 10_000;
+
+/// Default time limit of an SDK HTTP request that sets no limit of its own, in milliseconds.
+pub(crate) const DEFAULT_HTTP_REQUEST_TIMEOUT_IN_MS: u64 = 10_000;
+
+/// Default pause before the second time-stamp request attempt, in milliseconds.
+pub(crate) const DEFAULT_TIME_STAMP_RETRY_DELAY_IN_MS: u64 = 500;
 
 thread_local!(
     static SETTINGS: RefCell<Value> = RefCell::new(
@@ -85,7 +92,7 @@ pub enum TrustListKind {
 )]
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct TrustAnchor {
-    /// Specifies the details of a specific trust list.  
+    /// Specifies the details of a specific trust list.
     ///
     /// Normally this option contains the official C2PA-recognized trust anchors found here:
     /// <https://github.com/c2pa-org/conformance-public/tree/main/trust-list>
@@ -95,7 +102,7 @@ pub struct TrustAnchor {
     /// When validating CAWG X.509 identity signatures.
     ///
     /// Under the CAWG interim trust model (CAWG identity assertion spec §8.2.4.1,
-    /// valid for assertions issued on or before 31 March 2027 and carrying a
+    /// valid for assertions issued on or before 31 December 2027 and carrying a
     /// trusted time stamp), these are the CAWG-recognized trust anchors – the
     /// Mozilla Root Store with the Email (S/MIME) trust bit enabled
     /// (<https://ccadb.my.salesforce-sites.com/mozilla/IncludedRootsPEMTxt?TrustBitsInclude=Email>)
@@ -111,10 +118,11 @@ pub struct TrustAnchor {
     pub trust_kind: TrustListKind,
 
     /// List of allowed extended key usage (EKU) object identifiers (OID) that
-    /// certificates must have. This will overlay the default top level trust_config.
-    /// If the trust_kind is CAWG it will override the top level trust config
+    /// certificates must have. These add to the effective top-level EKUs for
+    /// this anchor set only; they do not enable a purpose for unrelated anchors.
+    /// Claim signers cannot use timeStamping or OCSPSigning, even if listed.
     ///
-    ///  When validating CAWG identity certificates.
+    /// When validating CAWG identity certificates.
     ///
     /// The CAWG interim trust model (CAWG identity assertion spec §8.2.4.1)
     /// requires the `id-kp-emailProtection` EKU (1.3.6.1.5.5.7.3.4) together with
@@ -123,6 +131,24 @@ pub struct TrustAnchor {
     /// sponsor-validated (2.23.140.1.5.3.2 / 2.23.140.1.5.3.3), or
     /// individual-validated (2.23.140.1.5.4.2 / 2.23.140.1.5.4.3). Mailbox-validated
     /// and legacy certificate purposes are not accepted.
+    ///
+    /// These six policy OIDs are enforced by CAWG X.509 validation, not parsed
+    /// from this EKU-only setting. An emailProtection certificate is trusted
+    /// under the interim model only through 31 December 2027 (inclusive, UTC), or
+    /// when a trusted, associated timestamp attests to issuance by that date.
+    /// Assertion-local timestamps must be v2 (`sigTst2`). Manifest timestamps
+    /// and timestamp assertions are accepted only after checking their binding
+    /// to the containing claim's signature and this assertion's signed hash.
+    /// Timestamp signature, imprint, TSA profile, and TSA trust are checked even
+    /// if claim timestamp trust checking is disabled.
+    ///
+    /// `id-kp-documentSigning` is a separate, non-interim acceptance path. If
+    /// that purpose is accepted by the effective EKU policy, a certificate
+    /// containing both documentSigning and emailProtection does not need an
+    /// interim S/MIME policy or cutoff check. Existing certificate-profile and
+    /// configured CAWG trust-anchor/allowed-list checks still apply. Claim
+    /// signers, TSA certificates, and OCSP responders do not acquire these CAWG
+    /// interim restrictions.
     pub trust_config: Option<String>,
 
     /// List of explicitly allowed CAWG identity or Singing certificates as a PEM bundle.
@@ -133,6 +159,9 @@ pub struct TrustAnchor {
     ///
     /// When used for C2PA this will not be C2PA trust list recognized or acknowledged certificates and
     /// should only be used for non-C2PA conformant cases.
+    ///
+    /// Only the allowed list of a [`TrustListKind::Manifest`] entry trusts claim signers.
+    /// The allowed list of a [`TrustListKind::CAWG`] entry trusts CAWG identities only.
     pub allowed_list: Option<String>,
 
     /// Exact-match allow-list of trusted CAWG identity claims aggregation (ICA)
@@ -220,19 +249,96 @@ impl SettingsValidate for TrustAnchor {
 }
 
 /// Settings to configure the trust list.
+///
+/// The deprecated PEM keys `trust_anchors` and `user_anchors` are accepted with a warning.
+/// Each replaces the manifest entries in `anchors` whose `trust_uri` is `system_anchors` or
+/// `user_anchors` respectively; `null` removes them. Any other unknown key is an error.
 #[cfg_attr(
     feature = "json_schema",
     derive(schemars::JsonSchema),
     schemars(default)
 )]
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Trust {
     /// This option contains the set of trust anchors used to validate certificates.
     pub anchors: Option<Vec<TrustAnchor>>,
 
     /// List of allowed extended key usage (EKU) object identifiers (OID) that
     /// certificates must have.
+    ///
+    /// When [`Trust::use_default_ekus`] is true (the default), the EKUs defined by
+    /// the C2PA specification are always accepted and any OIDs listed here are
+    /// added to that set rather than replacing it.
     pub trust_config: Option<String>,
+
+    /// Whether to accept the built-in set of extended key usage (EKU) OIDs defined
+    /// by the C2PA specification in addition to those listed in [`Trust::trust_config`].
+    ///
+    /// When false, only the EKUs listed in [`Trust::trust_config`] (and any
+    /// [`TrustAnchor::trust_config`]) are accepted for claim signing.
+    /// For legacy compatibility, `id-kp-emailProtection` is also accepted when
+    /// no valid EKUs are loaded. Claim signing always rejects `id-kp-timeStamping`
+    /// and `id-kp-OCSPSigning`, including when explicitly configured. The shared
+    /// certificate profile still accepts these purposes for their own roles:
+    /// TSA and delegated OCSP responder profiles require their respective EKU.
+    ///
+    /// The default value is true.
+    pub use_default_ekus: bool,
+}
+
+/// [`Trust`] and its deprecated keys, for deserialization.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustRepr {
+    anchors: Option<Vec<TrustAnchor>>,
+    trust_config: Option<String>,
+    use_default_ekus: bool,
+    // `Some(None)` for `null`, so that `null` removes the entry.
+    #[serde(default, with = "serde_with::rust::double_option")]
+    trust_anchors: Option<Option<String>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    user_anchors: Option<Option<String>>,
+}
+
+// Not `#[serde(try_from = "TrustRepr")]`: schemars would then publish TrustRepr schema.
+impl<'de> Deserialize<'de> for Trust {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let repr = TrustRepr::deserialize(deserializer)?;
+        let mut anchors = repr.anchors;
+        for (key, uri, pem) in [
+            ("trust_anchors", "system_anchors", repr.trust_anchors),
+            ("user_anchors", "user_anchors", repr.user_anchors),
+        ] {
+            let Some(pem) = pem else { continue };
+            log::warn!("settings key `trust.{key}` is deprecated; add the PEM to `trust.anchors`");
+            if pem.as_deref() == Some("") {
+                return Err(serde::de::Error::custom(format!("`trust.{key}` is empty")));
+            }
+            if let Some(anchors) = &mut anchors {
+                anchors.retain(|a| {
+                    a.trust_kind != TrustListKind::Manifest || a.trust_uri.as_deref() != Some(uri)
+                });
+            }
+            if let Some(pem) = pem {
+                anchors.get_or_insert_with(Vec::new).push(TrustAnchor {
+                    trust_anchors: pem,
+                    trust_uri: Some(uri.to_string()),
+                    trust_kind: TrustListKind::Manifest,
+                    trust_config: None,
+                    allowed_list: None,
+                    trusted_ica_issuers: None,
+                });
+            }
+        }
+        Ok(Trust {
+            anchors,
+            trust_config: repr.trust_config,
+            use_default_ekus: repr.use_default_ekus,
+        })
+    }
 }
 
 impl Trust {
@@ -325,6 +431,7 @@ impl Default for Trust {
             let mut trust = Self {
                 anchors: None,
                 trust_config: None,
+                use_default_ekus: true,
             };
 
             trust.trust_config = Some(
@@ -343,6 +450,7 @@ impl Default for Trust {
             Self {
                 anchors: None,
                 trust_config: None,
+                use_default_ekus: true,
             }
         }
     }
@@ -505,6 +613,34 @@ pub struct Core {
     ///
     /// The default is 32 MB.
     pub max_decompressed_manifest_size_in_mb: usize,
+    /// Number of times a blocking time-stamp request is sent before its last error is
+    /// returned. A new attempt is made only after a transient failure: no answer, a
+    /// timeout, or an HTTP 408, 429, 500, 502, 503 or 504 response. `1` disables retries.
+    ///
+    /// The default is 3. The value must be at least 1. Async time-stamp requests are sent
+    /// once, as are blocking requests on browser WASM (which cannot sleep between attempts).
+    pub time_stamp_request_attempts: u32,
+    /// Time limit of each time-stamp request attempt, in milliseconds, applied by the
+    /// SDK's built-in HTTP resolvers. A time-stamp service answers in well under a second;
+    /// without a limit an attempt that hangs would wait for the HTTP client's default.
+    ///
+    /// The default is 10,000 (10 seconds). The value must be positive.
+    pub time_stamp_request_timeout_in_ms: u64,
+    /// Pause before the second time-stamp request attempt, in milliseconds, doubled before
+    /// each later one.
+    ///
+    /// The default is 500.
+    pub time_stamp_retry_delay_in_ms: u64,
+    /// Total time limit, in milliseconds, of an SDK HTTP request: remote manifest fetches,
+    /// OCSP fetches, CAWG `did:web` resolution and settings-based remote signing.
+    /// Time-stamp requests use the `time_stamp_*` settings instead.
+    ///
+    /// Native built-in HTTP resolvers enforce this limit. Custom resolvers, including C/C++
+    /// callbacks, receive it as [`crate::http::RequestTimeout`] (`timeout_ms` in C) and must
+    /// apply it themselves.
+    ///
+    /// The default is 10,000 (10 seconds). The value must be positive.
+    pub http_request_timeout_in_ms: u64,
 }
 
 impl Default for Core {
@@ -518,6 +654,10 @@ impl Default for Core {
             allow_redirects: true,
             prefer_compress_manifests: false,
             max_decompressed_manifest_size_in_mb: 32,
+            time_stamp_request_attempts: DEFAULT_TIME_STAMP_REQUEST_ATTEMPTS,
+            time_stamp_request_timeout_in_ms: DEFAULT_TIME_STAMP_REQUEST_TIMEOUT_IN_MS,
+            time_stamp_retry_delay_in_ms: DEFAULT_TIME_STAMP_RETRY_DELAY_IN_MS,
+            http_request_timeout_in_ms: DEFAULT_HTTP_REQUEST_TIMEOUT_IN_MS,
         }
     }
 }
@@ -529,6 +669,21 @@ impl SettingsValidate for Core {
             return Err(Error::BadParam(format!(
                 "max_decompressed_manifest_size_in_mb must not exceed {MAX_MANIFEST_SIZE_MB} MB"
             )));
+        }
+        if self.time_stamp_request_attempts == 0 {
+            return Err(Error::BadParam(
+                "time_stamp_request_attempts must be at least 1".to_string(),
+            ));
+        }
+        if self.time_stamp_request_timeout_in_ms == 0 {
+            return Err(Error::BadParam(
+                "time_stamp_request_timeout_in_ms must be positive".to_string(),
+            ));
+        }
+        if self.http_request_timeout_in_ms == 0 {
+            return Err(Error::BadParam(
+                "http_request_timeout_in_ms must be positive".to_string(),
+            ));
         }
         Ok(())
     }
@@ -944,144 +1099,33 @@ impl Settings {
         let mut merged =
             serde_json::to_value(self).map_err(|err| Error::OtherError(Box::new(err)))?;
 
-        // Remove any trust anchor settings that will be manually merged since
-        // `merge_json` does not handle arrays.
-        let (new_anchors, legacy_trust_anchors, legacy_user_anchors) =
-            Self::take_trust_anchor_overlay_fields(&mut overlay)?;
+        // `merge_json` replaces arrays, so new `trust.anchors` are added to the existing ones.
+        if let (Some(Value::Array(new)), Some(Value::Array(existing))) = (
+            overlay.pointer_mut("/trust/anchors"),
+            merged.pointer("/trust/anchors"),
+        ) {
+            new.splice(0..0, existing.iter().cloned());
+        }
 
         merge_json(&mut merged, overlay);
 
         let mut settings: Settings =
             serde_json::from_value(merged).map_err(|err| Error::BadParam(err.to_string()))?;
+        if let Some(anchors) = &mut settings.trust.anchors {
+            let mut seen = HashSet::new();
+            anchors.retain(|a| seen.insert(a.clone()));
+        }
         settings.validate()?;
 
-        Self::merge_legacy_trust_anchors(
-            &mut settings,
-            new_anchors,
-            legacy_trust_anchors,
-            legacy_user_anchors,
-        )?;
-
         Ok(settings)
-    }
-
-    /// Takes the newer `trust.anchors` field and the deprecated
-    /// `trust.trust_anchors` / `trust.user_anchors` fields out of an overlay
-    /// JSON value, removing them from the overlay so that `merge_json` (which
-    /// does not handle arrays) does not clobber the existing values.
-    fn take_trust_anchor_overlay_fields(overlay: &mut Value) -> Result<LegacyTrustAnchorFields> {
-        let mut new_anchors = None;
-        let mut legacy_trust_anchors = None;
-        let mut legacy_user_anchors = None;
-
-        if let Some(overlay_map) = overlay.as_object_mut() {
-            if let Some(trust) = overlay_map.get_mut("trust").and_then(|t| t.as_object_mut()) {
-                if let Some(new_anchors_value) = trust.get_mut("anchors") {
-                    let v = new_anchors_value.take();
-                    new_anchors = serde_json::from_value(v)
-                        .map_err(|err| Error::OtherError(Box::new(err)))?;
-                }
-
-                if let Some(trust_anchors_value) = trust.get_mut("trust_anchors") {
-                    let v = trust_anchors_value.take();
-                    legacy_trust_anchors = serde_json::from_value(v)
-                        .map_err(|err| Error::OtherError(Box::new(err)))?;
-                }
-
-                if let Some(user_anchors_value) = trust.get_mut("user_anchors") {
-                    let v = user_anchors_value.take();
-                    legacy_user_anchors = serde_json::from_value(v)
-                        .map_err(|err| Error::OtherError(Box::new(err)))?;
-                }
-
-                // Remove so that these do not override existing values improperly.
-                if new_anchors.is_some() {
-                    trust.remove("anchors");
-                }
-                if legacy_trust_anchors.is_some() {
-                    trust.remove("trust_anchors");
-                }
-                if legacy_user_anchors.is_some() {
-                    trust.remove("user_anchors");
-                }
-            }
-        }
-
-        Ok((new_anchors, legacy_trust_anchors, legacy_user_anchors))
-    }
-
-    /// Merges the newer `trust.anchors` field and the deprecated
-    /// `trust.trust_anchors` / `trust.user_anchors` fields (as extracted by
-    /// [`Self::take_trust_anchor_overlay_fields`]) into `settings.trust.anchors`,
-    /// deduping and clearing the deprecated fields for backwards compatibility.
-    #[allow(deprecated)]
-    fn merge_legacy_trust_anchors(
-        settings: &mut Settings,
-        new_anchors: Option<Vec<TrustAnchor>>,
-        legacy_trust_anchors: Option<String>,
-        legacy_user_anchors: Option<String>,
-    ) -> Result<()> {
-        if new_anchors.is_none() && legacy_trust_anchors.is_none() && legacy_user_anchors.is_none()
-        {
-            return Ok(());
-        }
-
-        let mut unique = HashSet::new();
-
-        // Load existing anchors.
-        if let Some(existing_anchors) = settings.trust.anchors.take() {
-            unique.extend(existing_anchors);
-        }
-
-        // Load new_anchors.
-        if let Some(new_anchors) = new_anchors {
-            unique.extend(new_anchors);
-        }
-
-        // Load legacy trust_anchors.
-        if let Some(ta) = legacy_trust_anchors {
-            test_load_trust(ta.as_bytes())?;
-
-            // Add in those anchors to the anchors list for backwards compatibility.
-            let a = TrustAnchor {
-                trust_anchors: ta.clone(),
-                trust_uri: Some("system_anchors".to_string()),
-                trust_kind: TrustListKind::Manifest,
-                trust_config: None,
-                allowed_list: None,
-                trusted_ica_issuers: None,
-            };
-            a.validate()?;
-
-            unique.insert(a);
-        }
-
-        if let Some(ua) = legacy_user_anchors {
-            test_load_trust(ua.as_bytes())?;
-
-            // Add in those anchors to the anchors list for backwards compatibility.
-            let a = TrustAnchor {
-                trust_anchors: ua.clone(),
-                trust_uri: Some("user_anchors".to_string()),
-                trust_kind: TrustListKind::Manifest,
-                trust_config: None,
-                allowed_list: None,
-                trusted_ica_issuers: None,
-            };
-            a.validate()?;
-
-            unique.insert(a);
-        }
-
-        settings.trust.anchors = Some(unique.into_iter().collect());
-
-        Ok(())
     }
 
     /// Sets a value at the specified path in this Settings instance using the builder pattern.
     ///
     /// The path uses dot notation to navigate nested structures.
     /// For example: "verify.verify_trust", "core.hash_alg", "builder.thumbnail.enabled"
+    ///
+    /// Also accepts the deprecated `trust.trust_anchors` and `trust.user_anchors`; see [`Trust`].
     ///
     /// # Arguments
     ///
@@ -1414,6 +1458,36 @@ pub mod tests {
     }
 
     #[test]
+    fn test_http_request_timeout_configuration() {
+        assert_eq!(
+            Settings::default().core.http_request_timeout_in_ms,
+            DEFAULT_HTTP_REQUEST_TIMEOUT_IN_MS
+        );
+        for context in [
+            crate::Context::new()
+                .with_settings(r#"{"core":{"http_request_timeout_in_ms":250}}"#)
+                .unwrap(),
+            crate::Context::new()
+                .with_settings("[core]\nhttp_request_timeout_in_ms = 250")
+                .unwrap(),
+            crate::Context::new()
+                .with_settings_value("core.http_request_timeout_in_ms", 250u64)
+                .unwrap(),
+        ] {
+            assert_eq!(context.settings().core.http_request_timeout_in_ms, 250);
+        }
+        for value in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!("never"),
+        ] {
+            assert!(Settings::new()
+                .with_value("core.http_request_timeout_in_ms", value)
+                .is_err());
+        }
+    }
+
+    #[test]
     fn test_max_manifest_response_size_configuration() {
         assert_eq!(
             Settings::default().verify.max_manifest_response_size,
@@ -1461,6 +1535,53 @@ pub mod tests {
     }
 
     #[test]
+    fn test_time_stamp_request_configuration() {
+        let core = Settings::default().core;
+        assert_eq!(
+            (
+                core.time_stamp_request_attempts,
+                core.time_stamp_request_timeout_in_ms,
+                core.time_stamp_retry_delay_in_ms
+            ),
+            (
+                DEFAULT_TIME_STAMP_REQUEST_ATTEMPTS,
+                DEFAULT_TIME_STAMP_REQUEST_TIMEOUT_IN_MS,
+                DEFAULT_TIME_STAMP_RETRY_DELAY_IN_MS
+            )
+        );
+
+        for context in [
+            crate::Context::new()
+                .with_settings(
+                    r#"{"core":{"time_stamp_request_attempts":5,"time_stamp_request_timeout_in_ms":2000,"time_stamp_retry_delay_in_ms":0}}"#,
+                )
+                .unwrap(),
+            crate::Context::new()
+                .with_settings(
+                    "[core]\ntime_stamp_request_attempts = 5\ntime_stamp_request_timeout_in_ms = 2000\ntime_stamp_retry_delay_in_ms = 0",
+                )
+                .unwrap(),
+            crate::Context::new()
+                .with_settings_value("core.time_stamp_request_attempts", 5u32)
+                .unwrap()
+                .with_settings_value("core.time_stamp_request_timeout_in_ms", 2000u64)
+                .unwrap()
+                .with_settings_value("core.time_stamp_retry_delay_in_ms", 0u64)
+                .unwrap(),
+        ] {
+            let core = &context.settings().core;
+            assert_eq!(
+                (
+                    core.time_stamp_request_attempts,
+                    core.time_stamp_request_timeout_in_ms,
+                    core.time_stamp_retry_delay_in_ms
+                ),
+                (5, 2000, 0)
+            );
+        }
+    }
+
+    #[test]
     fn test_max_manifest_response_size_validation() {
         for value in [0, isize::MAX as u64 + 1, u64::MAX] {
             let result = Settings::new().with_value("verify.max_manifest_response_size", value);
@@ -1482,6 +1603,25 @@ pub mod tests {
         for value in [serde_json::json!(-1), serde_json::json!("unlimited")] {
             assert!(Settings::new()
                 .with_value("verify.max_manifest_response_size", value)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn test_time_stamp_request_validation() {
+        for (key, value) in [
+            ("core.time_stamp_request_attempts", 0u64),
+            ("core.time_stamp_request_timeout_in_ms", 0u64),
+        ] {
+            let result = Settings::new().with_value(key, value);
+            assert!(
+                matches!(result, Err(Error::BadParam(ref msg)) if msg.contains(&key[5..])),
+                "expected an invalid {key} error, got {result:?}"
+            );
+        }
+        for value in [serde_json::json!(-1), serde_json::json!("never")] {
+            assert!(Settings::new()
+                .with_value("core.time_stamp_request_attempts", value)
                 .is_err());
         }
     }
@@ -1806,7 +1946,7 @@ pub mod tests {
                             "trust_anchors": "",
                             "trust_uri": "custom_ica_trust_anchor",
                             "trust_kind": "cawg",
-                            "trusted_ica_issuers": ["did:jwk:eyJhbGciOiJFZERTQSIsImt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiTXA1LTBlODNuTmdRaGRoQlc4UnNoa2p5OTBzYTFBOUpJemtJdGNEcUN1SSJ9"] 
+                            "trusted_ica_issuers": ["did:jwk:eyJhbGciOiJFZERTQSIsImt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiTXA1LTBlODNuTmdRaGRoQlc4UnNoa2p5OTBzYTFBOUpJemtJdGNEcUN1SSJ9"]
                         }
                     ]
                 }
@@ -1845,7 +1985,7 @@ pub mod tests {
                             "trust_anchors": "",
                             "trust_uri": "custom_ica_trust_anchor",
                             "trust_kind": "cawg",
-                            "trusted_ica_issuers": ["did:jwk:eyJhbGciOiJFZERTQSIsImt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiTXA1LTBlODNuTmdRaGRoQlc4UnNoa2p5OTBzYTFBOUpJemtJdGNEcUN1SSJ9"] 
+                            "trusted_ica_issuers": ["did:jwk:eyJhbGciOiJFZERTQSIsImt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiTXA1LTBlODNuTmdRaGRoQlc4UnNoa2p5OTBzYTFBOUpJemtJdGNEcUN1SSJ9"]
                         }
                     ]
                 }
@@ -1975,5 +2115,71 @@ pub mod tests {
             has_system_trust_anchor,
             "Expected system trust anchor to be present"
         );
+    }
+
+    // Setting a deprecated path again replaces its entry. Other kinds with that `trust_uri` stay.
+    #[test]
+    fn test_set_value_replaces_legacy_trust_anchors() {
+        const OLD: &str =
+            include_str!("../../tests/fixtures/certs/trust/test_cert_root_bundle.pem");
+        const NEW: &str = include_str!("../../tests/fixtures/certs/es256.pub");
+
+        for (path, uri) in [
+            ("trust.trust_anchors", "system_anchors"),
+            ("trust.user_anchors", "user_anchors"),
+        ] {
+            let others: Vec<_> = [TrustListKind::TSA, TrustListKind::CAWG]
+                .into_iter()
+                .map(|trust_kind| TrustAnchor {
+                    trust_kind,
+                    trust_uri: Some(uri.to_string()),
+                    ..TrustAnchor::default()
+                })
+                .collect();
+            let mut settings = Settings::new()
+                .with_value("trust.anchors", serde_json::to_value(&others).unwrap())
+                .unwrap();
+            settings.set_value(path, OLD).unwrap();
+            settings.set_value(path, NEW).unwrap();
+
+            let anchors = settings.trust.anchors.as_ref().unwrap();
+            let migrated: Vec<_> = anchors
+                .iter()
+                .filter(|a| a.trust_kind == TrustListKind::Manifest)
+                .map(|a| a.trust_anchors.as_str())
+                .collect();
+            assert_eq!(migrated, [NEW], "{path}");
+            assert!(others.iter().all(|a| anchors.contains(a)), "{path}");
+
+            settings.set_value(path, Value::Null).unwrap();
+            let anchors = settings.trust.anchors.as_ref().unwrap();
+            assert!(
+                anchors
+                    .iter()
+                    .all(|a| a.trust_kind != TrustListKind::Manifest),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_with_value_rejects_empty_or_invalid_legacy_pem() {
+        for path in ["trust.trust_anchors", "trust.user_anchors"] {
+            let result = Settings::new().with_value(path, "");
+            assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
+            let result = Settings::new().with_value(path, "not a certificate");
+            assert!(matches!(result, Err(Error::CoseInvalidCert)), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn test_trust_rejects_unknown_keys_and_invalid_anchors() {
+        let result = Settings::new().with_value("trust.trust_anchor", "typo");
+        assert!(matches!(result, Err(Error::BadParam(_))), "{result:?}");
+
+        let result = Settings::new().with_json(
+            r#"{ "trust": { "anchors": [{ "trust_anchors": "garbage", "trust_kind": "manifest" }] } }"#,
+        );
+        assert!(matches!(result, Err(Error::CoseInvalidCert)), "{result:?}");
     }
 }

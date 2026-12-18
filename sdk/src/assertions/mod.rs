@@ -26,6 +26,9 @@ pub use asset_reference::AssetReference;
 mod asset_types;
 pub use asset_types::{AssetTypeEnum, AssetTypes};
 
+#[cfg(feature = "unstable_asset_io")]
+pub(crate) mod asset_binding;
+
 mod bmff_hash;
 pub use bmff_hash::{
     BmffHash, BmffMerkleMap, DataMap, ExclusionsMap, MerkleMap, MerkleUuidBoxes, SubsetMap,
@@ -73,7 +76,10 @@ mod schema_org;
 #[allow(deprecated)]
 pub use schema_org::{SchemaDotOrg, SchemaDotOrgPerson};
 
+// Only tests still build v1 claims, which use the legacy thumbnail label format.
+#[cfg(test)]
 mod thumbnail;
+#[cfg(test)]
 pub(crate) use thumbnail::Thumbnail;
 
 mod timestamp;

@@ -12,11 +12,19 @@
 // each license.
 
 mod invalid_claim;
+#[cfg(feature = "unstable_asset_io")]
+// Kept separate from save_to_stream until the direct flow reaches parity.
+#[cfg_attr(not(test), allow(dead_code))]
+mod store_asset_io;
+#[cfg(all(feature = "unstable_asset_io", feature = "file_io"))]
+mod store_asset_io_fragments;
 mod store_core;
 mod store_io;
 mod store_signature;
 mod store_verify;
 
+#[cfg(feature = "unstable_asset_io")]
+pub(crate) use self::store_asset_io::open_structure;
 pub(crate) use self::store_verify::StoreValidationInfo;
 pub use self::{invalid_claim::InvalidClaimError, store_core::Store};
 

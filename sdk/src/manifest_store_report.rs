@@ -17,9 +17,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    assertion::AssertionData, claim::Claim, crypto::base64, store::Store,
-    validation_results::ValidationResults, validation_status::ValidationStatus, Result,
-    ValidationState,
+    assertion::AssertionData,
+    claim::Claim,
+    crypto::{base64, internal},
+    store::Store,
+    validation_results::ValidationResults,
+    validation_status::ValidationStatus,
+    Result, ValidationState,
 };
 
 /// Low level JSON based representation of Manifest Store - used for debugging
@@ -125,11 +129,11 @@ impl ManifestReport {
                 alg: info.alg.map_or_else(String::new, |a| a.to_string()),
                 issuer: info.issuer_org,
                 common_name: info.common_name,
-                time: info.date.map(|d| d.to_rfc3339()),
+                time: info.date.map(internal::time::format_with_offset),
             },
             None => SignatureReport::default(),
         };
-        let mut claim_value = serde_json::to_value(claim)?; // todo:  this will lose tagging info
+        let mut claim_value = crate::utils::json_b64::to_json_b64(claim)?;
         if let Value::Object(map) = &mut claim_value {
             map.insert(
                 "claim_version".to_string(),

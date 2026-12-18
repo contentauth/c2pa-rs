@@ -126,6 +126,9 @@ impl Store {
 
         // use the incoming trust settings
         store.ctp.clear();
+        if settings.trust.use_default_ekus {
+            store.ctp.add_default_valid_ekus();
+        }
 
         // Add all of the trust anchors
         if let Some(anchors) = &settings.trust.anchors {
@@ -156,8 +159,13 @@ impl Store {
                     anchor.trust_config.clone(),
                 );
 
-                if let Some(al) = &anchor.allowed_list {
-                    let _v = store.add_trust_allowed_list(al.as_bytes());
+                // The allowed list is the private credential store, limited by C2PA 2.5 13.4.3  to signer credentials.
+                // CAWG identities read cawg entries' allowed lists in the identity assertion handlers.
+                // OCSP responder checks read this same list, so cawg and tsa allowed lists no longer authorize responders.
+                if anchor.trust_kind == TrustListKind::Manifest {
+                    if let Some(al) = &anchor.allowed_list {
+                        let _v = store.add_trust_allowed_list(al.as_bytes());
+                    }
                 }
             }
         }
@@ -254,12 +262,6 @@ impl Store {
                     .unwrap_or_default(),
             }
         }
-    }
-
-    // remove a claim from the store
-    pub(crate) fn remove_claim(&mut self, label: &str) -> Option<Claim> {
-        self.claims.retain(|l| l != label);
-        self.claims_map.remove(label)
     }
 
     /// Add a new Claim to this Store. The function
@@ -1440,7 +1442,6 @@ impl Store {
         context: &Context,
         target_len: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let settings = context.settings();
         let signer = context.signer()?;
         let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
 
@@ -1491,10 +1492,10 @@ impl Store {
             // with the real assertions and cleared cached claim data, so the
             // claim must be re-fetched before signing.
             let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-            self.sign_claim(pc, signer, signer.reserve_size(), settings)?
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
         } else {
             // No dynamic assertions - sign directly using the claim fetched above.
-            self.sign_claim(pc, signer, signer.reserve_size(), settings)?
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
         };
 
         let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
@@ -1552,9 +1553,9 @@ impl Store {
 
         // sign contents
         let sig = if _sync {
-            self.sign_claim(pc, signer, signer.reserve_size(), context.settings())?
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
         } else {
-            self.sign_claim_async(pc, signer, signer.reserve_size(), context.settings())
+            self.sign_claim_async(pc, signer, signer.reserve_size(), context)
                 .await?
         };
 
@@ -1563,6 +1564,34 @@ impl Store {
         pc.set_signature_val(sig);
 
         self.to_jumbf_internal(signer.reserve_size())
+    }
+
+    /// CBOR placeholder of exactly `size` bytes. An indefinite-length array has
+    /// two framing bytes whatever its length, unlike a definite array whose
+    /// header grows at length boundaries and can make some sizes unreachable.
+    fn dynamic_assertion_placeholder(size: usize) -> Result<Vec<u8>> {
+        if size == 0 {
+            return Err(Error::BadParam(
+                "dynamic assertion reserve size must be at least one byte".into(),
+            ));
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|_| {
+            Error::BadParam(format!(
+                "dynamic assertion reserve size of {size} bytes is too large"
+            ))
+        })?;
+        let mut encoder = c2pa_cbor::Encoder::new(&mut data);
+        if size == 1 {
+            encoder.encode(&0u8)?;
+        } else {
+            encoder.write_array_indefinite()?;
+            for _ in 2..size {
+                encoder.encode(&0u8)?;
+            }
+            encoder.write_break()?;
+        }
+        Ok(data)
     }
 
     /// Inserts placeholders for dynamic assertions to be updated later.
@@ -1582,9 +1611,7 @@ impl Store {
         let mut assertions = Vec::new();
         for da in dyn_assertions.iter() {
             let reserve_size = da.reserve_size()?;
-            let data1 = c2pa_cbor::ser::to_vec_packed(&vec![0; reserve_size])?;
-            let cbor_delta = data1.len() - reserve_size;
-            let da_data = c2pa_cbor::ser::to_vec_packed(&vec![0; reserve_size - cbor_delta])?;
+            let da_data = Self::dynamic_assertion_placeholder(reserve_size)?;
             assertions.push(UserCbor::new(&da.label(), da_data));
         }
 
@@ -1898,16 +1925,16 @@ impl Store {
 
     /// Load Store from memory and add its content as a claim ingredient
     /// claim: claim to add an ingredient
-    /// provenance_label: label of the provenance claim used as key into ingredient map
     /// data: jumbf data block
-    /// returns new Store with ingredients loaded, claim is modified to include resolved
-    /// ingredients conflicts
+    /// returns the label the ingredient's active manifest is stored under in `claim`. It
+    /// differs from the manifest's own label when it conflicted with an existing manifest
+    /// and was relabeled. `claim` is modified to include the resolved ingredients conflicts
     pub fn load_ingredient_to_claim(
         claim: &mut Claim,
         data: &[u8],
         redactions: Option<Vec<String>>,
         context: &Context,
-    ) -> Result<Store> {
+    ) -> Result<String> {
         // constants for ingredient conflict reasons
         const CONFLICTING_MANIFEST: usize = 1; // Conflicts with another C2PA Manifest
 
@@ -1926,6 +1953,8 @@ impl Store {
         if claim.version() < ingredient_pc.version() {
             return Err(Error::OtherError("ingredient version too new".into()));
         }
+
+        let mut new_ingredient_active_manifest_label = ingredient_pc.label().to_owned();
 
         // get list of referenced manifests and redactions from ingredient provenance claim
         let mut validation_log = StatusTracker::default();
@@ -2047,6 +2076,14 @@ impl Store {
                                 None,
                                 &svi.ingredient_references,
                             )?;
+
+                            // the relabeled copy replaces the incoming one, so the incoming
+                            // manifest must not overwrite the existing one under the old label
+                            to_remove_from_incoming.push(conflict_label.clone());
+
+                            if conflict_label == ingredient_pc.label() {
+                                new_ingredient_active_manifest_label = new_label;
+                            }
                         }
                     }
                 }
@@ -2054,7 +2091,6 @@ impl Store {
         }
 
         // make necessary changes to the incoming store
-        let mut i_store_mut = Store::from_jumbf_with_context(data, &mut report, context)?;
         let mut final_redactions = HashSet::new();
         if let Some(redactions) = redactions {
             for r in redactions {
@@ -2120,11 +2156,6 @@ impl Store {
             }
         }
 
-        // remove the claims from the incoming store as to not overwrite the current claim
-        for label in to_remove_from_incoming {
-            i_store_mut.remove_claim(&label);
-        }
-
         // if there are redactions in both apply the current redaction to incoming claim
         if !to_both.is_empty() {
             for r in to_both.iter() {
@@ -2135,13 +2166,20 @@ impl Store {
             final_redactions.retain(|f| !svi.redactions.contains(f));
         }
 
-        let claims_to_add: Vec<Claim> = i_store_mut.claims().into_iter().cloned().collect();
+        // skip the claims that must not overwrite the current claim
+        let claims_to_add: Vec<Claim> = i_store
+            .claims()
+            .into_iter()
+            .filter(|c| !to_remove_from_incoming.iter().any(|l| l == c.label()))
+            .cloned()
+            .collect();
         claim.add_ingredient_data(
             claims_to_add,
             Some(final_redactions.into_iter().collect()),
             &svi.ingredient_references,
         )?;
-        Ok(i_store)
+
+        Ok(new_ingredient_active_manifest_label)
     }
 }
 
