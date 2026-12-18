@@ -22,7 +22,7 @@ jobs:
     name: Build benchmarks
 
     # Only same-repo PR branches are trusted to run benchmarks; the benchmark
-    # job needs AWS/S3 and Codspeed secrets, which are never available to
+    # job needs AWS/S3 credentials, which are never available to
     # fork-originated PR runs, so there is deliberately no label escape hatch
     # here. We key off the PR's head repository rather than `author_association`
     # (see tier-1a.yml) so private org members with write access are not
@@ -193,4 +193,3 @@ jobs:
           #       is refactored.
           cycle-estimation: false
           run: cargo codspeed run --bench ${{ matrix.bench }} ${{ matrix.format && format('-- "{0} {1}{2}"', matrix.bench, matrix.format, steps.size.outputs.suffix) || '' }}
-          token: ${{ secrets.CODSPEED_TOKEN }}
