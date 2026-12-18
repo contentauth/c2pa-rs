@@ -6381,12 +6381,20 @@ verify_after_sign = true
             (ProgressPhase::Writing, 11),
             (ProgressPhase::FetchingOCSP, 12),
             (ProgressPhase::FetchingTimestamp, 13),
-            (ProgressPhase::BuildingPlaceholder, 14),
-            (ProgressPhase::SerializingPlaceholder, 15),
         ];
         for (sdk_phase, expected) in cases {
             let c_phase = C2paProgressPhase::from(sdk_phase.clone());
             assert_eq!(c_phase as i32, *expected, "mismatch for {sdk_phase:?}");
+        }
+    }
+
+    #[test]
+    fn test_new_progress_phases_to_c2pa_progress_phase() {
+        for (sdk_phase, expected) in [
+            (ProgressPhase::BuildingPlaceholder, 14),
+            (ProgressPhase::SerializingPlaceholder, 15),
+        ] {
+            assert_eq!(C2paProgressPhase::from(sdk_phase) as i32, expected);
         }
         let named = NamedPhase::new("org.example.ffi.mapping").unwrap();
         assert_eq!(
@@ -6539,14 +6547,14 @@ verify_after_sign = true
         };
         unsafe {
             assert_eq!(c2pa_context_check_progress(context, phase, 0, 0), -1);
-            assert!(last_error().contains("BadParam"));
+            assert!(last_error().contains("bad parameter"));
             assert_eq!(
                 c2pa_context_check_progress(std::ptr::null_mut(), phase, 1, 1),
                 -1
             );
             assert_eq!(c2pa_context_cancel(context), 0);
             assert_eq!(c2pa_context_check_progress(context, phase, 1, 1), 1);
-            assert!(last_error().contains("OperationCancelled"));
+            assert!(last_error().contains("operation cancelled"));
             c2pa_free(context as *mut c_void);
         }
     }
@@ -6615,7 +6623,9 @@ verify_after_sign = true
             let builder = unsafe { c2pa_context_builder_new() };
             let user_data = received as *const Received as *const c_void;
             assert_eq!(
-                unsafe { c2pa_context_builder_set_progress_callback(builder, user_data, Some(record)) },
+                unsafe {
+                    c2pa_context_builder_set_progress_callback(builder, user_data, Some(record))
+                },
                 0
             );
             for (slot, key) in keys.iter().enumerate() {
