@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Until the 1.0.0 version is released, the CAI team will only make minor version changes (incrementing the `x` in `0.x.0`) if breaking changes are made. Features will now result in a patch version change (incrementing the `y` in `0.x.y`). This brings us into closer compliance with typical SemVer practice (and follows the default behavior of [`release-plz`](https://release-plz.dev/docs/config#the-features_always_increment_minor-field).
 
+## [0.92.9](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.8...c2pa-v0.92.9)
+_18 December 2026_
+
+### Documented
+
+* Update changelog in stable with info from release notes ([#3188](https://github.com/contentauth/c2pa-rs/pull/3188))
+
+### Fixed
+
+* Resolve indirect EF dictionaries when locating manifests (backport #3199) ([#3222](https://github.com/contentauth/c2pa-rs/pull/3222))
+
 ## [0.92.8](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.7...c2pa-v0.92.8)
 _11 December 2026_
 
