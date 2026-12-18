@@ -83,9 +83,9 @@ pub enum ProgressPhase {
     Named(NamedPhase),
 }
 
-/// A progress phase named by a key.
+/// A progress phase named by a unique key.
 ///
-/// Two named phases are equal when their keys are equal, so each phase needs a unique key.
+/// Two named phases are considered equal when their keys are equal.
 #[derive(Debug, Clone)]
 pub struct NamedPhase {
     key: Arc<str>,
@@ -1234,7 +1234,7 @@ impl Context {
     /// Use a [`ProgressReporter`] to count the steps.
     ///
     /// # Errors
-    /// Returns [`Error::BadParam`] if `step` is `0` or greater than a non-zero `total`, o
+    /// Returns [`Error::BadParam`] if `step` is `0` or greater than a non-zero `total`,
     /// or if called while this context's progress callback runs on this thread.
     /// Returns [`Error::OperationCancelled`] if the progress callback returns `false`
     /// or the context was cancelled.
@@ -1310,6 +1310,11 @@ impl ProgressReporter<'_> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    };
+
     use http::Request;
 
     use super::*;
@@ -1574,7 +1579,6 @@ mod tests {
 
     #[test]
     fn test_named_phase_carries_the_registered_slot() {
-        use std::sync::Mutex;
         let received = Arc::new(Mutex::new(Vec::new()));
         let callback_received = received.clone();
         let mut context = Context::new().with_progress_callback(move |phase, _, _| {
@@ -1601,7 +1605,6 @@ mod tests {
 
     #[test]
     fn test_nested_progress_report_callbacks_are_rejected() {
-        use std::sync::Mutex;
         let phase = NamedPhase::new("org.example.test.reentrant").unwrap();
         let same_callback: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
         let nested = Arc::new(Mutex::new(Vec::new()));
@@ -1630,10 +1633,6 @@ mod tests {
 
     #[test]
     fn test_progress_reporter_counts_a_cancelled_step() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Mutex,
-        };
         let refused_once = Arc::new(AtomicBool::new(false));
         let received = Arc::new(Mutex::new(Vec::new()));
         let (callback_refused, callback_received) = (refused_once.clone(), received.clone());
@@ -1684,7 +1683,6 @@ mod tests {
 
     #[test]
     fn test_valid_progress_reporter_counts_steps_and_report_progress() {
-        use std::sync::Mutex;
         let named = NamedPhase::new("org.example.test.reporter").unwrap();
         let phase = ProgressPhase::Named(named.clone());
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -1732,7 +1730,6 @@ mod tests {
 
     #[test]
     fn test_registered_slots_are_from_one_context() {
-        use std::sync::Mutex;
         let mut context = Context::new();
         context
             .register_progress_phase("org.example.test.first")

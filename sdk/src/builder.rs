@@ -4056,6 +4056,7 @@ mod tests {
     #![allow(deprecated)]
     use std::{
         io::{self, Cursor},
+        sync::Mutex,
         vec,
     };
 
@@ -12320,8 +12321,6 @@ mod tests {
 
     #[test]
     fn test_progress_placeholder_phases_go_in_order() {
-        use std::sync::{Arc, Mutex};
-
         let run = |cancel_at: Option<ProgressPhase>| {
             let received = Arc::new(Mutex::new(Vec::new()));
             let callback_received = received.clone();

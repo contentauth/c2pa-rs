@@ -2986,6 +2986,7 @@ mod tests {
         ffi::{CStr, CString},
         io::{Read, Seek},
         panic::catch_unwind,
+        sync::Mutex,
     };
 
     use c2pa::NamedPhase;
@@ -6405,8 +6406,6 @@ verify_after_sign = true
 
     #[test]
     fn test_c2pa_context_check_progress_reaches_the_callback_only_for_registered_phases() {
-        use std::{ffi::CString, sync::Mutex};
-
         type Checkpoints = Mutex<Vec<(C2paProgressPhaseValue, u32, u32)>>;
 
         unsafe extern "C" fn record(
@@ -6480,8 +6479,6 @@ verify_after_sign = true
 
     #[test]
     fn test_c2pa_context_builder_register_progress_phase_rejects_bad_input_and_a_33rd_key() {
-        use std::ffi::CString;
-
         let builder = unsafe { c2pa_context_builder_new() };
         let empty = CString::new("").unwrap();
         let too_long = CString::new("k".repeat(256)).unwrap();
@@ -6528,8 +6525,6 @@ verify_after_sign = true
 
     #[test]
     fn test_c2pa_context_check_progress_rejects_bad_steps_and_respects_cancel() {
-        use std::ffi::CString;
-
         let builder = unsafe { c2pa_context_builder_new() };
         let key = CString::new("org.example.ffi.steps").unwrap();
         let phase = unsafe { c2pa_context_builder_register_progress_phase(builder, key.as_ptr()) };
@@ -6549,8 +6544,6 @@ verify_after_sign = true
 
     #[test]
     fn test_progress_phase_numbers_belong_to_the_context_that_registered_them() {
-        use std::{ffi::CString, sync::Mutex};
-
         type Received = Mutex<Vec<C2paProgressPhaseValue>>;
 
         unsafe extern "C" fn record(
