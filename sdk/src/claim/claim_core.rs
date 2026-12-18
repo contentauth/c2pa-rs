@@ -894,6 +894,14 @@ impl Claim {
         jumbf::labels::to_signature_uri(self.label())
     }
 
+    /// Return the claim's `signature` field as stored: the URI reference to its signature box.
+    ///
+    /// Unlike [`Self::signature_uri`], this may be relative (`self#jumbf=c2pa.signature`) or name
+    /// another box. It is empty for a claim that has not been signed.
+    pub(crate) fn signature_ref(&self) -> &str {
+        &self.signature
+    }
+
     // Add link to the signature box for this claim.
     fn add_signature_box_link(&mut self) {
         // full path to signature box
