@@ -17,8 +17,8 @@
 //! This example is not supported on WASI targets.
 //!
 //! ```bash
-//! cargo run --example fragmented_cawg -- /path/to/source/init_segment_or_glob  fragment_glob_pattern path/to/destination/folder
-//! cargo run --example fragmented_bmff -- "sdk/tests/fixtures/bunny/bunny_89283bps/BigBuckBunny_2s_init.mp4" "BigBuckBunny_2s*.m4s" target/bunny
+//! cargo run -p c2pa --features file_io --example fragmented_bmff -- "/path/to/source/init_segment_or_glob" "fragment_glob_pattern" /path/to/destination/folder
+//! cargo run -p c2pa --features file_io --example fragmented_bmff -- "sdk/tests/fixtures/bunny/bunny_89283bps/BigBuckBunny_2s_init.mp4" "BigBuckBunny_2s*.m4s" target/bunny
 //! ```
 
 mod cawg {
