@@ -93,7 +93,10 @@ jobs:
           RUST_BACKTRACE: "1"
           FEATURES: ${{needs.get-features.outputs.openssl-features}}
         run: |
-          cargo llvm-cov --tests --features "$FEATURES" --lcov --output-path lcov-openssl.info
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --workspace --exclude c2pa-c-ffi --tests --features "$FEATURES"
+          cargo llvm-cov --no-report -p c2pa-c-ffi --lib
+          cargo llvm-cov report --lcov --output-path lcov-openssl.info
 
       - name: Filter out tests
         uses: scouten/uncover-tests@33042d179886791f4de35ca390b95abb82f0e347 # v1.1.2

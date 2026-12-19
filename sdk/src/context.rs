@@ -75,7 +75,7 @@ pub enum ProgressPhase {
     FetchingOCSP,
     /// Fetching a timestamp from a remote TSA over the network.
     FetchingTimestamp,
-    /// Building the manifest store that the placeholder holds.
+    /// Building the manifest store for the placeholder.
     BuildingPlaceholder,
     /// Serializing the placeholder manifest store to JUMBF.
     SerializingPlaceholder,
@@ -85,8 +85,9 @@ pub enum ProgressPhase {
 
 /// A progress phase named by a unique key.
 ///
-/// Two named phases are considered equal when their keys are equal.
-#[derive(Debug, Clone)]
+/// Two named phases are equal when their keys and slots are equal. A received phase has the
+/// slot of the reporting context, so compare received phases by [`NamedPhase::key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedPhase {
     key: Arc<str>,
     slot: Option<u8>,
@@ -115,49 +116,12 @@ impl NamedPhase {
         &self.key
     }
 
-    /// Returns the slot the reporting context registered this key in, if any. For the C API.
+    /// Returns the slot of this key on the reporting context, or `None` if that context did
+    /// not register the key. A phase from [`NamedPhase::new`] has no slot. The C API derives
+    /// the phase number from the slot.
     #[doc(hidden)]
     pub fn slot(&self) -> Option<u8> {
         self.slot
-    }
-}
-
-impl PartialEq for NamedPhase {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-
-impl Eq for NamedPhase {}
-
-thread_local! {
-    static RUNNING_PROGRESS_CALLBACKS: std::cell::RefCell<Vec<usize>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn progress_callback_address(callback: &ProgressCallbackFunc) -> usize {
-    std::ptr::from_ref(callback).cast::<()>().addr()
-}
-
-/// Marks `callback` as running.
-struct ProgressCallbackScope(usize);
-
-impl ProgressCallbackScope {
-    fn enter(callback: &ProgressCallbackFunc) -> Self {
-        let address = progress_callback_address(callback);
-        let _ = RUNNING_PROGRESS_CALLBACKS.try_with(|running| running.borrow_mut().push(address));
-        Self(address)
-    }
-}
-
-impl Drop for ProgressCallbackScope {
-    fn drop(&mut self) {
-        let _ = RUNNING_PROGRESS_CALLBACKS.try_with(|running| {
-            let mut running = running.borrow_mut();
-            if let Some(index) = running.iter().rposition(|&address| address == self.0) {
-                running.remove(index);
-            }
-        });
     }
 }
 
@@ -480,7 +444,7 @@ impl std::fmt::Debug for Context {
 }
 
 impl Context {
-    /// The number of keys one context can register with [`Context::register_progress_phase`].
+    /// The maximum number of keys [`Context::register_progress_phase`] accepts on one context.
     #[doc(hidden)]
     pub const PROGRESS_PHASE_SLOTS: usize = 32;
 
@@ -1121,44 +1085,41 @@ impl Context {
         self.progress_callback.clone()
     }
 
-    /// Registers the named phase `key` on this context and returns its slot,
-    /// the same slot for a (unique) key registered before.
+    /// Registers the named phase `key` on this context and returns its slot.
+    /// A key registered before keeps its slot.
     ///
     /// A clone copies the registered keys but shares the progress callback,
     /// so register every key before cloning.
     ///
     /// # Errors
-    /// Returns [`Error::BadParam`] for a key [`NamedPhase::new`] rejects, or when
-    /// [`Context::PROGRESS_PHASE_SLOTS`] keys are registered.
+    /// Returns [`Error::BadParam`] for a key [`NamedPhase::new`] rejects, or for a new key
+    /// when [`Context::PROGRESS_PHASE_SLOTS`] keys are registered.
     #[doc(hidden)]
     pub fn register_progress_phase(&mut self, key: &str) -> Result<u8> {
         let key = NamedPhase::new(key)?.key;
         if let Some(slot) = self.progress_phase_slot(&key) {
             return Ok(slot);
         }
-        let slot = u8::try_from(self.progress_phases.len())
-            .ok()
-            .filter(|&slot| usize::from(slot) < Self::PROGRESS_PHASE_SLOTS)
-            .ok_or_else(|| {
-                Error::BadParam(format!(
-                    "all {} named progress phase numbers are registered on this context",
-                    Self::PROGRESS_PHASE_SLOTS
-                ))
-            })?;
+        if self.progress_phases.len() >= Self::PROGRESS_PHASE_SLOTS {
+            return Err(Error::BadParam(format!(
+                "this context already has the maximum of {} progress phase keys registered",
+                Self::PROGRESS_PHASE_SLOTS
+            )));
+        }
         self.progress_phases.push(key);
-        Ok(slot)
+        Ok((self.progress_phases.len() - 1) as u8)
     }
 
-    /// Returns the slot `key` is registered in on this context, if any.
+    /// Returns the slot of `key` on this context, if `key` is registered.
     fn progress_phase_slot(&self, key: &str) -> Option<u8> {
-        let slot = self
-            .progress_phases
+        self.progress_phases
             .iter()
-            .position(|known| **known == *key)?;
-        u8::try_from(slot).ok()
+            .position(|known| **known == *key)
+            .map(|slot| slot as u8)
     }
 
-    /// Returns the named phase registered in `slot` on this context, if any. For the C API.
+    /// Returns the named phase registered in `slot` on this context, if any.
+    /// `c2pa_context_check_progress` calls this method.
     #[doc(hidden)]
     pub fn progress_phase_by_slot(&self, slot: u8) -> Option<NamedPhase> {
         self.progress_phases
@@ -1208,18 +1169,13 @@ impl Context {
     /// at each new phase).  `total` is `0` for indeterminate, `1` for single-shot,
     /// or `> 1` for a determinate phase where `step / total` gives a completion
     /// fraction.  See [`ProgressCallbackFunc`] for the full semantics.
-    pub(crate) fn check_progress(
-        &self,
-        mut phase: ProgressPhase,
-        step: u32,
-        total: u32,
-    ) -> Result<()> {
+    pub(crate) fn check_progress(&self, phase: ProgressPhase, step: u32, total: u32) -> Result<()> {
+        let mut phase = phase;
         if let ProgressPhase::Named(named) = &mut phase {
             named.slot = self.progress_phase_slot(&named.key);
         }
         log::info!("progress: phase={phase:?} step={step}/{total}");
         if let Some(cb) = self.progress_callback.as_deref() {
-            let _scope = ProgressCallbackScope::enter(cb);
             if !cb(phase, step, total) {
                 return Err(Error::OperationCancelled);
             }
@@ -1235,9 +1191,11 @@ impl Context {
     /// `step` and `total` follow the [`ProgressCallbackFunc`] contract.
     /// Use a [`ProgressReporter`] to count the steps.
     ///
+    /// If the progress callback calls this method, the callback runs again inside itself.
+    /// A callback that does this on every call recurses until the stack overflows.
+    ///
     /// # Errors
-    /// Returns [`Error::BadParam`] if `step` is `0` or greater than a non-zero `total`,
-    /// or if called while this context's progress callback runs on this thread.
+    /// Returns [`Error::BadParam`] if `step` is `0` or greater than a non-zero `total`.
     /// Returns [`Error::OperationCancelled`] if the progress callback returns `false`
     /// or the context was cancelled.
     pub fn report_progress(&self, phase: &NamedPhase, step: u32, total: u32) -> Result<()> {
@@ -1246,36 +1204,24 @@ impl Context {
                 "progress step {step} of {total} must be at least 1 and at most a non-zero total"
             )));
         }
-        if let Some(cb) = self.progress_callback.as_deref() {
-            let address = progress_callback_address(cb);
-            if RUNNING_PROGRESS_CALLBACKS
-                .try_with(|running| running.borrow().contains(&address))
-                .unwrap_or(false)
-            {
-                return Err(Error::BadParam(
-                    "report_progress must not be called from this context's progress callback"
-                        .into(),
-                ));
-            }
-        }
         self.check_progress(ProgressPhase::Named(phase.clone()), step, total)
     }
 
-    /// Returns a [`ProgressReporter`] for a run of `phase`. `total` is the step count,
-    /// or `0` when it is not known.
-    pub fn progress(&self, phase: NamedPhase, total: u32) -> ProgressReporter<'_> {
+    /// Returns a [`ProgressReporter`] for a run of `phase`.
+    /// `total` is the step count, or `0` when it is not known.
+    pub fn progress_reporter(&self, phase: &NamedPhase, total: u32) -> ProgressReporter<'_> {
         ProgressReporter {
             context: self,
-            phase,
+            phase: phase.clone(),
             step: 0,
             total,
         }
     }
 }
 
-/// Reports the checkpoints of one run of one [`NamedPhase`], counting steps from 1.
+/// Reports the checkpoints of one run of one [`NamedPhase`], with steps from 1.
 ///
-/// Created by [`Context::progress`].
+/// Created by [`Context::progress_reporter`].
 #[derive(Debug)]
 #[must_use = "a ProgressReporter reports nothing until advance_progress() is called"]
 pub struct ProgressReporter<'a> {
@@ -1292,20 +1238,14 @@ impl ProgressReporter<'_> {
     ///
     /// # Errors
     /// Returns [`Error::OperationCancelled`] if the progress callback returns `false`
-    /// or the context was cancelled. The step counts as reported.
-    /// Returns [`Error::BadParam`] if called while this context's progress callback runs on
-    /// this thread. The step does not count, and the next call reports it again.
+    /// or the context was cancelled. The reporter counts the step even when this call
+    /// returns an error.
     pub fn advance_progress(&mut self) -> Result<()> {
-        let step = if self.total == 0 || self.step < self.total {
-            self.step.saturating_add(1)
-        } else {
-            self.step
-        };
-        let result = self.context.report_progress(&self.phase, step, self.total);
-        if !matches!(result, Err(Error::BadParam(_))) {
-            self.step = step;
+        if self.total == 0 || self.step < self.total {
+            self.step = self.step.saturating_add(1);
         }
-        result
+        self.context
+            .report_progress(&self.phase, self.step, self.total)
     }
 }
 
@@ -1602,35 +1542,28 @@ mod tests {
         let received = received.lock().unwrap();
         let slots: Vec<_> = received.iter().map(NamedPhase::slot).collect();
         assert_eq!(slots, [Some(0), None, Some(0)]);
-        assert_eq!(received[0], registered);
+        assert_eq!(received[0], context.progress_phase_by_slot(0).unwrap());
+        assert_ne!(received[0], registered);
     }
 
     #[test]
-    fn test_nested_progress_report_callbacks_are_rejected() {
-        let phase = NamedPhase::new("org.example.test.reentrant").unwrap();
-        let same_callback: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
-        let nested = Arc::new(Mutex::new(Vec::new()));
-        let (callback_phase, callback_same, callback_nested) =
-            (phase.clone(), same_callback.clone(), nested.clone());
-        let context = Context::new().with_progress_callback(move |_, _, _| {
-            let same = callback_same.lock().unwrap().clone();
-            if let Some(same) = same {
-                let mut reporter = same.progress(callback_phase.clone(), 0);
-                let rejected = matches!(reporter.advance_progress(), Err(Error::BadParam(_)))
-                    && reporter.step == 0;
-                let unrelated = Context::new().report_progress(&callback_phase, 1, 1);
-                callback_nested
-                    .lock()
-                    .unwrap()
-                    .push((rejected, unrelated.is_ok()));
+    fn test_a_progress_callback_can_report_progress() {
+        let phase = NamedPhase::new("org.example.test.nested").unwrap();
+        let nested_context: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (callback_phase, callback_nested, callback_received) =
+            (phase.clone(), nested_context.clone(), received.clone());
+        let context = Context::new().with_progress_callback(move |_, step, _| {
+            callback_received.lock().unwrap().push(step);
+            let nested = callback_nested.lock().unwrap().take();
+            if let Some(nested) = nested {
+                nested.report_progress(&callback_phase, 2, 2).unwrap();
             }
             true
         });
-        *same_callback.lock().unwrap() = Some(Context::clone(&context));
-        context.report_progress(&phase, 1, 1).unwrap();
-        same_callback.lock().unwrap().take();
-        assert_eq!(*nested.lock().unwrap(), [(true, true)]);
-        context.report_progress(&phase, 1, 1).unwrap();
+        *nested_context.lock().unwrap() = Some(Context::clone(&context));
+        context.report_progress(&phase, 1, 2).unwrap();
+        assert_eq!(*received.lock().unwrap(), [1, 2]);
     }
 
     #[test]
@@ -1642,7 +1575,8 @@ mod tests {
             callback_received.lock().unwrap().push(step);
             callback_refused.swap(true, Ordering::Relaxed)
         });
-        let mut reporter = context.progress(NamedPhase::new("org.example.test.retry").unwrap(), 2);
+        let mut reporter =
+            context.progress_reporter(&NamedPhase::new("org.example.test.retry").unwrap(), 2);
         assert!(matches!(
             reporter.advance_progress(),
             Err(Error::OperationCancelled)
@@ -1693,11 +1627,11 @@ mod tests {
             callback_received.lock().unwrap().push((phase, step, total));
             true
         });
-        let mut determinate = context.progress(named.clone(), 2);
+        let mut determinate = context.progress_reporter(&named, 2);
         determinate.advance_progress().unwrap();
         determinate.advance_progress().unwrap();
         determinate.advance_progress().unwrap();
-        let mut indeterminate = context.progress(named.clone(), 0);
+        let mut indeterminate = context.progress_reporter(&named, 0);
         indeterminate.advance_progress().unwrap();
         indeterminate.advance_progress().unwrap();
         let mut near_max = ProgressReporter {

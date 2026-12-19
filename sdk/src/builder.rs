@@ -2685,6 +2685,11 @@ impl Builder {
             ));
         }
 
+        if hash_count > 0 || self.needs_placeholder(format) {
+            self.context
+                .check_progress(ProgressPhase::BuildingPlaceholder, 1, 1)?;
+        }
+
         // If no hash exists, add an appropriate placeholder based on format
         if hash_count == 0 {
             if self.context().io().is_bmff_format(format) {
@@ -2727,8 +2732,6 @@ impl Builder {
             }
         }
 
-        self.context
-            .check_progress(ProgressPhase::BuildingPlaceholder, 1, 1)?;
         let mut store = self.to_store()?;
         let jumbf = store.get_placeholder(format, self.context())?;
         // Store the raw JUMBF length so sign_embeddable() can zero-pad the signed
@@ -12336,14 +12339,16 @@ mod tests {
                 .unwrap();
             let result = builder.placeholder("image/jpeg").map(|_| ());
             let phases = received.lock().unwrap().clone();
-            (result, phases)
+            let has_data_hash = builder.find_assertion::<DataHash>(DataHash::LABEL).is_ok();
+            (result, phases, has_data_hash)
         };
         let position = |phases: &[ProgressPhase], phase: ProgressPhase| {
             phases.iter().position(|reported| *reported == phase)
         };
 
-        let (result, phases) = run(None);
+        let (result, phases, has_data_hash) = run(None);
         result.unwrap();
+        assert!(has_data_hash);
         let building_at = position(&phases, ProgressPhase::BuildingPlaceholder).unwrap();
         let serializing_at = position(&phases, ProgressPhase::SerializingPlaceholder).unwrap();
         assert!(building_at < serializing_at, "{phases:?}");
@@ -12352,10 +12357,16 @@ mod tests {
             ProgressPhase::BuildingPlaceholder,
             ProgressPhase::SerializingPlaceholder,
         ] {
-            let (result, _) = run(Some(phase.clone()));
+            let (result, phases, has_data_hash) = run(Some(phase.clone()));
             assert!(
                 matches!(result, Err(Error::OperationCancelled)),
                 "cancel at {phase:?}: {result:?}"
+            );
+            assert_eq!(phases.last(), Some(&phase));
+            assert_eq!(
+                has_data_hash,
+                phase == ProgressPhase::SerializingPlaceholder,
+                "{phase:?}"
             );
         }
 

@@ -85,5 +85,5 @@ include = ["C2paProgressPhase"]
 exclude = ["cimpl_free", "C2paProgressPhaseValue"]
 
 [export.rename]
-# C passes the phase as the C2paProgressPhase enum.
+# The C header declares every phase as enum C2paProgressPhase.
 "C2paProgressPhaseValue" = "enum C2paProgressPhase"
