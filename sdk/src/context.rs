@@ -136,7 +136,8 @@ const MAX_PHASE_KEY_LEN: usize = 255;
 ///   is doing.  No separate message string is provided; callers should derive any
 ///   user-visible text from `phase` in whatever language they need.
 /// * `step`  – non-decreasing counter within the current phase, starting
-///   at `1`.  Resets to `1` at the start of each new phase.  Use it as a liveness
+///   at `1`.  Resets to `1` at the start of each new phase.  A named phase can resume
+///   after other phases report, and a new run of it restarts at `1`.  Use it as a liveness
 ///   signal: as long as `step` keeps rising, the SDK is making forward progress.
 ///   The unit is phase-specific (e.g. chunk index for [`ProgressPhase::Hashing`],
 ///   ingredient index for [`ProgressPhase::VerifyingIngredient`]) and should

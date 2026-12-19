@@ -72,7 +72,7 @@ fn(phase: ProgressPhase, step: u32, total: u32) -> bool
 ```
 
 - `phase`: the current phase (see table above). Callers should derive user-visible text from this value; the SDK does not provide a localized string.
-- `step`: non-decreasing counter within the current phase, starting at `1`. Resets to `1` at the start of each new phase. Use it as a liveness heartbeat: as long as `step` keeps rising, the SDK is making progress. Do not assume any particular unit; for example, `Hashing` uses chunk index and `VerifyingIngredient` uses ingredient index. The unit is phase-specific and may change between SDK versions.
+- `step`: non-decreasing counter within the current phase, starting at `1`. Resets to `1` at the start of each new phase. A named phase can resume after other phases report, and a new run of it restarts at `1`. Use it as a liveness heartbeat: as long as `step` keeps rising, the SDK is making progress. Do not assume any particular unit; for example, `Hashing` uses chunk index and `VerifyingIngredient` uses ingredient index. The unit is phase-specific and may change between SDK versions.
 - `total`: interpreted as follows:
   - `0`: indeterminate; the total is not known in advance. Display a spinner and use the rising `step` value as a liveness signal.
   - `1`: single-shot phase; the callback itself is the notification. No subdivision is meaningful.

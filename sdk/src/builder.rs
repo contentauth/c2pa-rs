@@ -2639,6 +2639,8 @@ impl Builder {
     /// This method automatically adds an appropriate hash assertion if none exists,
     /// based on the asset format. For BMFF formats, it adds a BmffHash; otherwise,
     /// it adds a DataHash. If a hash assertion already exists, it is used as-is.
+    /// An added hash assertion stays on the Builder, also when a later step fails
+    /// or is cancelled.
     ///
     /// # Workflow
     /// 1. (Optional) Add a pre-sized hash assertion to the Builder
@@ -12357,13 +12359,12 @@ mod tests {
             ProgressPhase::BuildingPlaceholder,
             ProgressPhase::SerializingPlaceholder,
         ] {
-            let (result, phases, has_data_hash) = run(Some(phase.clone()));
+            let (result, phases, _) = run(Some(phase.clone()));
             assert!(
                 matches!(result, Err(Error::OperationCancelled)),
                 "cancel at {phase:?}: {result:?}"
             );
             assert_eq!(phases.last(), Some(&phase));
-            assert!(phase == ProgressPhase::SerializingPlaceholder || !has_data_hash);
         }
 
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -12380,6 +12381,18 @@ mod tests {
             .unwrap();
         assert!(builder.placeholder("image/jpeg").unwrap().is_empty());
         assert!(received.lock().unwrap().is_empty());
+
+        let mut data_hash = DataHash::new("jumbf manifest", "sha256");
+        data_hash.add_exclusion(HashRange::new(0u64, 2u64));
+        data_hash
+            .gen_hash_from_stream(&mut std::io::Cursor::new(vec![0u8; 10]))
+            .unwrap();
+        builder.add_assertion(DataHash::LABEL, &data_hash).unwrap();
+        builder.placeholder("image/jpeg").unwrap();
+        let phases = received.lock().unwrap().clone();
+        let building_at = position(&phases, ProgressPhase::BuildingPlaceholder).unwrap();
+        let serializing_at = position(&phases, ProgressPhase::SerializingPlaceholder).unwrap();
+        assert!(building_at < serializing_at, "{phases:?}");
     }
 
     #[test]

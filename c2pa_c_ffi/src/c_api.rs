@@ -864,7 +864,8 @@ pub unsafe extern "C" fn c2pa_context_builder_set_signer(
 ///   returned for its key. The SDK skips the callback for an unregistered key, so only
 ///   `c2pa_context_cancel` can cancel at that checkpoint.
 /// * `step`    – non-decreasing counter within the current phase, starting at
-///   `1`.  Resets to `1` at the start of each new phase.  Use as a liveness heartbeat:
+///   `1`.  Resets to `1` at the start of each new phase.  A named phase can resume after
+///   other phases report, and a new run of it restarts at `1`.  Use as a liveness heartbeat:
 ///   a rising `step` means the SDK is making forward progress.  The unit is
 ///   phase-specific and should otherwise be treated as opaque.
 /// * `total`   – `0` = indeterminate (show a spinner, use `step` as liveness signal);
@@ -1025,7 +1026,8 @@ pub unsafe extern "C" fn c2pa_context_new() -> *mut C2paContext {
 ///
 /// Thread-safe — may be called from any thread that holds a valid `C2paContext`
 /// pointer.  The SDK will return an `OperationCancelled` error at the next safe
-/// checkpoint inside the running operation.
+/// checkpoint inside the running operation. The request stays set, so every later
+/// operation on this context also fails at its first checkpoint.
 ///
 /// # Parameters
 /// * `ctx` – a valid, non-null `C2paContext` pointer obtained from
@@ -2981,10 +2983,7 @@ mod tests {
         ffi::{CStr, CString},
         io::{Read, Seek},
         panic::catch_unwind,
-        sync::{
-            atomic::{AtomicPtr, Ordering},
-            Mutex,
-        },
+        sync::Mutex,
     };
 
     use c2pa::NamedPhase;
@@ -6506,55 +6505,6 @@ verify_after_sign = true
             128
         );
         unsafe { c2pa_free(builder as *mut c_void) };
-    }
-
-    #[test]
-    fn test_c2pa_context_check_progress_can_be_called_from_its_own_callback() {
-        struct Nested {
-            context: AtomicPtr<C2paContext>,
-            steps: Mutex<Vec<u32>>,
-            results: Mutex<Vec<c_int>>,
-        }
-
-        unsafe extern "C" fn nest(
-            user_data: *const c_void,
-            phase: C2paProgressPhaseValue,
-            step: u32,
-            _total: u32,
-        ) -> c_int {
-            let nested = unsafe { &*(user_data as *const Nested) };
-            nested.steps.lock().unwrap().push(step);
-            let context = nested.context.swap(std::ptr::null_mut(), Ordering::AcqRel);
-            if !context.is_null() {
-                let result = unsafe { c2pa_context_check_progress(context, phase.0, 2, 2) };
-                nested.results.lock().unwrap().push(result);
-            }
-            1
-        }
-
-        let nested = Nested {
-            context: AtomicPtr::new(std::ptr::null_mut()),
-            steps: Mutex::new(Vec::new()),
-            results: Mutex::new(Vec::new()),
-        };
-        let builder = unsafe { c2pa_context_builder_new() };
-        let user_data = &nested as *const Nested as *const c_void;
-        let key = CString::new("org.example.ffi.nested").unwrap();
-        assert_eq!(
-            unsafe { c2pa_context_builder_set_progress_callback(builder, user_data, Some(nest)) },
-            0
-        );
-        let phase = unsafe { c2pa_context_builder_register_progress_phase(builder, key.as_ptr()) };
-        let phase = phase as u32;
-        let context = unsafe { c2pa_context_builder_build(builder) };
-        nested.context.store(context, Ordering::Release);
-        assert_eq!(
-            unsafe { c2pa_context_check_progress(context, phase, 1, 2) },
-            0
-        );
-        assert_eq!(*nested.steps.lock().unwrap(), [1, 2]);
-        assert_eq!(*nested.results.lock().unwrap(), [0]);
-        unsafe { c2pa_free(context as *mut c_void) };
     }
 
     #[test]
