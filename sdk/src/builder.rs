@@ -12358,6 +12358,21 @@ mod tests {
                 "cancel at {phase:?}: {result:?}"
             );
         }
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let callback_received = received.clone();
+        let ctx = Context::new()
+            .with_settings(serde_json::json!({"builder": {"prefer_box_hash": true}}).to_string())
+            .unwrap()
+            .with_progress_callback(move |phase, _, _| {
+                callback_received.lock().unwrap().push(phase);
+                true
+            });
+        let mut builder = Builder::from_context(ctx)
+            .with_definition(simple_manifest_json())
+            .unwrap();
+        assert!(builder.placeholder("image/jpeg").unwrap().is_empty());
+        assert!(received.lock().unwrap().is_empty());
     }
 
     #[test]

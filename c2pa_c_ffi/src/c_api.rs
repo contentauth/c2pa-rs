@@ -6394,6 +6394,10 @@ verify_after_sign = true
             (ProgressPhase::BuildingPlaceholder, 14),
             (ProgressPhase::SerializingPlaceholder, 15),
         ] {
+            assert_eq!(
+                C2paProgressPhaseValue::from_progress_phase(sdk_phase.clone()),
+                Some(C2paProgressPhaseValue(expected as u32))
+            );
             assert_eq!(C2paProgressPhase::from(sdk_phase) as i32, expected);
         }
         let named = NamedPhase::new("org.example.ffi.mapping").unwrap();
