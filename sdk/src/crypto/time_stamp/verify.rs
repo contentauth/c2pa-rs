@@ -1334,9 +1334,9 @@ pub(crate) mod message_imprint_regression {
             test_signer::test_signer,
         },
         validation_status::{
-            CLAIM_SIGNATURE_MISMATCH, SIGNING_CREDENTIAL_EXPIRED, SIGNING_CREDENTIAL_INVALID,
-            TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH, TIMESTAMP_OUTSIDE_VALIDITY, TIMESTAMP_TRUSTED,
-            TIMESTAMP_UNTRUSTED, TIMESTAMP_VALIDATED,
+            CLAIM_SIGNATURE_MISMATCH, SIGNING_CREDENTIAL_INVALID, TIMESTAMP_MALFORMED,
+            TIMESTAMP_MISMATCH, TIMESTAMP_OUTSIDE_VALIDITY, TIMESTAMP_TRUSTED, TIMESTAMP_UNTRUSTED,
+            TIMESTAMP_VALIDATED,
         },
         Context, Reader, SigningAlg, ValidationState,
     };
@@ -2626,7 +2626,11 @@ pub(crate) mod message_imprint_regression {
                         && claim_case != "bad_claim_eku"
                         && claim_case != "bad_claim_signature"
                     {
-                        assert!(has("failure", SIGNING_CREDENTIAL_EXPIRED));
+                        // The claim signer's expiry is reported with the spec code.
+                        assert!(has(
+                            "failure",
+                            crate::validation_status::CLAIM_SIGNATURE_OUTSIDE_VALIDITY
+                        ));
                     }
 
                     if claim_case == "bad_claim_signature" {

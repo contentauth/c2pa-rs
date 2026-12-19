@@ -68,7 +68,33 @@ impl CertificateRole {
             }
         }
 
-        check_end_entity_certificate_profile(certificate_der, &policy, validation_log, timestamp)
+        match self {
+            // `claimSignature.outsideValidity` describes the claim signer. Report an expired
+            // time-stamp or OCSP responder certificate as `signingCredential.expired`, which
+            // the time-stamp and OCSP paths translate for their own results.
+            Self::TimestampSigner | Self::DelegatedOcspResponder => {
+                let mut profile_log = StatusTracker::default();
+                let result = check_end_entity_certificate_profile(
+                    certificate_der,
+                    &policy,
+                    &mut profile_log,
+                    timestamp,
+                );
+                for item in profile_log.logged_items_mut() {
+                    if item.validation_status.as_deref() == Some(CLAIM_SIGNATURE_OUTSIDE_VALIDITY) {
+                        item.validation_status = Some(SIGNING_CREDENTIAL_EXPIRED.into());
+                    }
+                }
+                validation_log.append(&profile_log);
+                result
+            }
+            Self::ClaimSigner | Self::CawgIdentity => check_end_entity_certificate_profile(
+                certificate_der,
+                &policy,
+                validation_log,
+                timestamp,
+            ),
+        }
     }
 
     pub(crate) fn check_purpose(
@@ -237,12 +263,16 @@ pub fn check_certificate_profile(
             x509_parser::time::ASN1Time::from_timestamp(signing_time.unix_timestamp())
                 .map_err(|_| CertificateProfileError::InvalidCertificate)?,
         ) {
-            log_item!("", "certificate expired", "check_certificate_profile")
-                .validation_status(SIGNING_CREDENTIAL_EXPIRED)
-                .failure_no_throw(
-                    validation_log,
-                    CertificateProfileError::CertificateNotValidAtTime,
-                );
+            log_item!(
+                "",
+                "certificate outside validity period",
+                "check_certificate_profile"
+            )
+            .validation_status(CLAIM_SIGNATURE_OUTSIDE_VALIDITY)
+            .failure_no_throw(
+                validation_log,
+                CertificateProfileError::CertificateNotValidAtTime,
+            );
 
             return Err(CertificateProfileError::CertificateNotValidAtTime);
         }
@@ -259,12 +289,16 @@ pub fn check_certificate_profile(
             x509_parser::time::ASN1Time::from_timestamp(now.as_secs() as i64)
                 .map_err(|_| CertificateProfileError::InvalidCertificate)?,
         ) {
-            log_item!("", "certificate expired", "check_certificate_profile")
-                .validation_status(SIGNING_CREDENTIAL_EXPIRED)
-                .failure_no_throw(
-                    validation_log,
-                    CertificateProfileError::CertificateNotValidAtTime,
-                );
+            log_item!(
+                "",
+                "certificate outside validity period",
+                "check_certificate_profile"
+            )
+            .validation_status(CLAIM_SIGNATURE_OUTSIDE_VALIDITY)
+            .failure_no_throw(
+                validation_log,
+                CertificateProfileError::CertificateNotValidAtTime,
+            );
 
             return Err(CertificateProfileError::CertificateNotValidAtTime);
         }
@@ -786,7 +820,7 @@ mod tests {
         status_tracker::StatusTracker,
         utils::ephemeral_cert::generate_ephemeral_chain,
         validation_results::validation_codes::{
-            SIGNING_CREDENTIAL_EXPIRED, SIGNING_CREDENTIAL_INVALID,
+            CLAIM_SIGNATURE_OUTSIDE_VALIDITY, SIGNING_CREDENTIAL_INVALID,
         },
     };
 
@@ -822,7 +856,7 @@ mod tests {
 
         assert_eq!(
             validation_log.logged_items()[0].validation_status,
-            Some(SIGNING_CREDENTIAL_EXPIRED.into())
+            Some(CLAIM_SIGNATURE_OUTSIDE_VALIDITY.into())
         );
     }
 
@@ -1661,8 +1695,11 @@ mod tests {
                     result,
                     Err(super::CertificateProfileError::CertificateNotValidAtTime)
                 );
-                assert!(log.has_status(SIGNING_CREDENTIAL_EXPIRED));
-                assert_eq!(log.logged_items()[0].description, "certificate expired");
+                assert!(log.has_status(CLAIM_SIGNATURE_OUTSIDE_VALIDITY));
+                assert_eq!(
+                    log.logged_items()[0].description,
+                    "certificate outside validity period"
+                );
             }
         }
     }
