@@ -79,6 +79,10 @@ type C2paContext = Arc<Context>;
 
 /// Progress phase constants passed to C progress callbacks.
 /// These mirror [`c2pa::ProgressPhase`] variants.
+/// Values from `NamedPhaseFirstSlot` to `NamedPhaseLastSlot` are named phases
+/// (numbered by `c2pa_context_builder_register_progress_phase`).
+/// The SDK passes a phase as a 32-bit value, so build C code with 4-byte enums
+/// (without `-fshort-enums`).
 #[repr(C)]
 pub enum C2paProgressPhase {
     Reading = 0,
@@ -95,8 +99,16 @@ pub enum C2paProgressPhase {
     Writing = 11,
     FetchingOCSP = 12,
     FetchingTimestamp = 13,
+    BuildingPlaceholder = 14,
+    SerializingPlaceholder = 15,
+    /// A built-in phase that this version of the C API has no value for.
+    Unspecified = 127,
+    // FOllowing slots are reserved for custom dynamic phase registration.
+    NamedPhaseFirstSlot = 128,
+    NamedPhaseLastSlot = 159,
 }
 
+/// Maps a named phase, which has no variant, to `Unspecified` as default (non_exhaustive enum).
 impl From<ProgressPhase> for C2paProgressPhase {
     fn from(phase: ProgressPhase) -> Self {
         match phase {
@@ -114,8 +126,36 @@ impl From<ProgressPhase> for C2paProgressPhase {
             ProgressPhase::Writing => Self::Writing,
             ProgressPhase::FetchingOCSP => Self::FetchingOCSP,
             ProgressPhase::FetchingTimestamp => Self::FetchingTimestamp,
-            _ => Self::Reading, // fallback for #[non_exhaustive]
+            ProgressPhase::BuildingPlaceholder => Self::BuildingPlaceholder,
+            ProgressPhase::SerializingPlaceholder => Self::SerializingPlaceholder,
+            _ => Self::Unspecified, // fallback for #[non_exhaustive]
         }
+    }
+}
+
+/// A [`C2paProgressPhase`] value as a 32-bit integer, including named phase numbers
+/// from `NamedPhaseFirstSlot` to `NamedPhaseLastSlot`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct C2paProgressPhaseValue(pub u32);
+
+impl C2paProgressPhaseValue {
+    fn named(slot: u8) -> Self {
+        Self(C2paProgressPhase::NamedPhaseFirstSlot as u32 + u32::from(slot))
+    }
+
+    fn slot(self) -> Option<u8> {
+        let first = C2paProgressPhase::NamedPhaseFirstSlot as u32;
+        u8::try_from(self.0.checked_sub(first)?).ok()
+    }
+
+    /// Returns the value C receives for `phase`,
+    /// or `None` for a named phase that the reporting context did not register.
+    fn from_progress_phase(phase: ProgressPhase) -> Option<Self> {
+        Some(match phase {
+            ProgressPhase::Named(phase) => Self::named(phase.slot()?),
+            phase => Self(C2paProgressPhase::from(phase) as u32),
+        })
     }
 }
 
@@ -820,7 +860,10 @@ pub unsafe extern "C" fn c2pa_context_builder_set_signer(
 ///   `c2pa_context_builder_set_progress_callback`.
 /// * `phase`   – a [`C2paProgressPhase`] value identifying the current operation.
 ///   Callers should derive any user-visible text from this value in the appropriate language.
-/// * `step`    – monotonically increasing counter within the current phase, starting at
+///   For a named phase, `phase` is the number `c2pa_context_builder_register_progress_phase`
+///   returned for its key. The SDK skips the callback for an unregistered key, so only
+///   `c2pa_context_cancel` can cancel at that checkpoint.
+/// * `step`    – non-decreasing counter within the current phase, starting at
 ///   `1`.  Resets to `1` at the start of each new phase.  Use as a liveness heartbeat:
 ///   a rising `step` means the SDK is making forward progress.  The unit is
 ///   phase-specific and should otherwise be treated as opaque.
@@ -830,12 +873,14 @@ pub unsafe extern "C" fn c2pa_context_builder_set_signer(
 ///
 /// # Return value
 /// Return non-zero to continue the operation, zero to cancel.
-pub type ProgressCCallback = unsafe extern "C" fn(
-    context: *const c_void,
-    phase: C2paProgressPhase,
-    step: u32,
-    total: u32,
-) -> c_int;
+pub type ProgressCCallback = Option<
+    unsafe extern "C" fn(
+        context: *const c_void,
+        phase: C2paProgressPhaseValue,
+        step: u32,
+        total: u32,
+    ) -> c_int,
+>;
 
 /// Attaches a C progress callback to a context builder.
 ///
@@ -847,7 +892,7 @@ pub type ProgressCCallback = unsafe extern "C" fn(
 /// * `builder`  – a valid `C2paContextBuilder` pointer.
 /// * `user_data` – opaque `void*` captured by the closure and passed as the first argument
 ///   of every `callback` invocation.  Pass `NULL` if the callback does not need user data.
-/// * `callback` – C function pointer matching [`ProgressCCallback`].
+/// * `callback` – C function pointer matching [`ProgressCCallback`]. Must not be `NULL`.
 ///
 /// # Returns
 /// `0` on success, non-zero on error (check `c2pa_error()`).
@@ -855,6 +900,8 @@ pub type ProgressCCallback = unsafe extern "C" fn(
 /// # Safety
 /// * `builder` must be valid and not yet built.
 /// * `user_data` must remain valid for the entire lifetime of the built context.
+/// * `callback` and `user_data` must be thread-safe. `callback` can run on several threads
+///   at once, from SDK operations and from `c2pa_context_check_progress` calls.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_context_builder_set_progress_callback(
     builder: *mut C2paContextBuilder,
@@ -862,9 +909,17 @@ pub unsafe extern "C" fn c2pa_context_builder_set_progress_callback(
     callback: ProgressCCallback,
 ) -> c_int {
     let mut builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
+    let Some(callback) = callback else {
+        CimplError::null_parameter("callback").set_last();
+        return -1;
+    };
     let ud = user_data as usize;
-    let c_callback = move |phase: ProgressPhase, step: u32, total: u32| unsafe {
-        (callback)(ud as *const c_void, phase.into(), step, total) != 0
+    let c_callback = move |phase: ProgressPhase, step: u32, total: u32| {
+        C2paProgressPhaseValue::from_progress_phase(phase).is_none_or(|c_phase| {
+            // SAFETY: `callback` is not NULL, and the caller keeps `user_data` valid (see Safety).
+            let result = unsafe { (callback)(ud as *const c_void, c_phase, step, total) };
+            result != 0
+        })
     };
     builder.set_progress_callback(c_callback);
     0
@@ -985,6 +1040,79 @@ pub unsafe extern "C" fn c2pa_context_new() -> *mut C2paContext {
 pub unsafe extern "C" fn c2pa_context_cancel(ctx: *mut C2paContext) -> c_int {
     let ctx = deref_or_return_int!(ctx, C2paContext);
     ctx.cancel();
+    0
+}
+
+/// Registers `key` as a named phase on a context builder,
+/// so the progress callback of the built context receives that phase.
+///
+/// Numbers follow registration order, from `NamedPhaseFirstSlot`.
+/// Registering a key again returns its number.
+///
+/// # Parameters
+/// * `builder` – a valid `C2paContextBuilder` pointer.
+/// * `key` – the unique key of the phase. The builder stores a copy, with invalid UTF-8
+///   replaced by U+FFFD before the checks.
+///
+/// # Returns
+/// The phase number, or `-1` on error (see `c2pa_error`). Errors: `key` is NULL, empty or
+/// longer than 255 bytes, or `key` is new and the builder has 32 registered keys.
+/// A failed call leaves the builder unchanged.
+///
+/// # Safety
+/// * `builder` must be valid and not yet built.
+/// * `key` must be a valid NUL-terminated string.
+/// * This function is not thread-safe. Do not call it concurrently on the same builder.
+#[no_mangle]
+pub unsafe extern "C" fn c2pa_context_builder_register_progress_phase(
+    builder: *mut C2paContextBuilder,
+    key: *const c_char,
+) -> c_int {
+    let mut builder = deref_mut_or_return_int!(builder, C2paContextBuilder);
+    let key = cstr_or_return_int!(key);
+    let slot = ok_or_return_int!(builder.register_progress_phase(&key));
+    C2paProgressPhaseValue::named(slot).0 as c_int
+}
+
+/// Reports a progress checkpoint to the context's progress callback,
+/// then checks for cancellation.
+///
+/// # Parameters
+/// * `ctx` – a valid `C2paContext` pointer.
+/// * `phase` – a phase number `c2pa_context_builder_register_progress_phase` returned for the
+///   builder of `ctx`.
+/// * `step` – at least `1`, and at most `total` when `total` is not `0`.
+/// * `total` – `0` when the step count is not known, otherwise the number of steps.
+///
+/// # Returns
+/// `0` to continue, or `-1` on error (see `c2pa_error`). Errors include a cancelled operation,
+/// a `phase` not registered on the builder of `ctx`, and a bad `step`. A bad `step` is `0`,
+/// or greater than a non-zero `total`. For a bad `phase` or `step`, the progress callback
+/// does not run.
+///
+/// The progress callback runs on the calling thread. SDK operations on other threads
+/// can call it at the same time.
+///
+/// If the progress callback calls this function, the callback runs again inside itself.
+/// A callback that does this on every call recurses until the stack overflows.
+///
+/// # Safety
+/// `ctx` must be a valid pointer and must not be freed concurrently with this call.
+#[no_mangle]
+pub unsafe extern "C" fn c2pa_context_check_progress(
+    ctx: *mut C2paContext,
+    phase: u32,
+    step: u32,
+    total: u32,
+) -> c_int {
+    let ctx = deref_or_return_int!(ctx, C2paContext);
+    let phase = ok_or_return_int!(C2paProgressPhaseValue(phase)
+        .slot()
+        .and_then(|slot| ctx.progress_phase_by_slot(slot))
+        .ok_or_else(|| c2pa::Error::BadParam(
+            "progress phase is not registered on this context".into()
+        )));
+    ok_or_return_int!(ctx.report_progress(&phase, step, total));
     0
 }
 #[repr(C)]
@@ -2853,7 +2981,13 @@ mod tests {
         ffi::{CStr, CString},
         io::{Read, Seek},
         panic::catch_unwind,
+        sync::{
+            atomic::{AtomicPtr, Ordering},
+            Mutex,
+        },
     };
+
+    use c2pa::NamedPhase;
 
     use super::*;
     use crate::{
@@ -6141,7 +6275,7 @@ verify_after_sign = true
 
         unsafe extern "C" fn progress_cb(
             context: *const c_void,
-            _phase: C2paProgressPhase,
+            _phase: C2paProgressPhaseValue,
             _step: u32,
             _total: u32,
         ) -> c_int {
@@ -6153,8 +6287,9 @@ verify_after_sign = true
         let builder = unsafe { c2pa_context_builder_new() };
         assert!(!builder.is_null());
 
-        let result =
-            unsafe { c2pa_context_builder_set_progress_callback(builder, raw_ptr, progress_cb) };
+        let result = unsafe {
+            c2pa_context_builder_set_progress_callback(builder, raw_ptr, Some(progress_cb))
+        };
         assert_eq!(result, 0, "set_progress_callback should succeed");
 
         let context = unsafe { c2pa_context_builder_build(builder) };
@@ -6168,7 +6303,7 @@ verify_after_sign = true
     fn test_c2pa_context_builder_set_progress_callback_null_user_data() {
         unsafe extern "C" fn progress_cb(
             _context: *const c_void,
-            _phase: C2paProgressPhase,
+            _phase: C2paProgressPhaseValue,
             _step: u32,
             _total: u32,
         ) -> c_int {
@@ -6179,7 +6314,7 @@ verify_after_sign = true
         assert!(!builder.is_null());
 
         let result = unsafe {
-            c2pa_context_builder_set_progress_callback(builder, std::ptr::null(), progress_cb)
+            c2pa_context_builder_set_progress_callback(builder, std::ptr::null(), Some(progress_cb))
         };
         assert_eq!(result, 0, "NULL user_data should be accepted");
 
@@ -6193,7 +6328,7 @@ verify_after_sign = true
     fn test_c2pa_context_builder_set_progress_callback_null_builder() {
         unsafe extern "C" fn progress_cb(
             _context: *const c_void,
-            _phase: C2paProgressPhase,
+            _phase: C2paProgressPhaseValue,
             _step: u32,
             _total: u32,
         ) -> c_int {
@@ -6204,10 +6339,30 @@ verify_after_sign = true
             c2pa_context_builder_set_progress_callback(
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                progress_cb,
+                Some(progress_cb),
             )
         };
         assert_eq!(result, -1, "NULL builder should return error");
+    }
+
+    #[test]
+    fn test_c2pa_context_builder_set_progress_callback_null_callback() {
+        let builder = unsafe { c2pa_context_builder_new() };
+        assert!(!builder.is_null());
+
+        let result =
+            unsafe { c2pa_context_builder_set_progress_callback(builder, std::ptr::null(), None) };
+        assert_eq!(result, -1, "NULL callback should return error");
+        let error = unsafe { c2pa_error() };
+        assert_eq!(
+            unsafe { CStr::from_ptr(error) }.to_str().unwrap(),
+            "NullParameter: callback"
+        );
+        unsafe { c2pa_free(error as *const c_void) };
+
+        let context = unsafe { c2pa_context_builder_build(builder) };
+        assert!(!context.is_null());
+        unsafe { c2pa_free(context as *mut c_void) };
     }
 
     #[test]
@@ -6232,6 +6387,279 @@ verify_after_sign = true
             let c_phase = C2paProgressPhase::from(sdk_phase.clone());
             assert_eq!(c_phase as i32, *expected, "mismatch for {sdk_phase:?}");
         }
+    }
+
+    #[test]
+    fn test_new_progress_phases_to_c2pa_progress_phase() {
+        for (sdk_phase, expected) in [
+            (ProgressPhase::BuildingPlaceholder, 14),
+            (ProgressPhase::SerializingPlaceholder, 15),
+        ] {
+            assert_eq!(
+                C2paProgressPhaseValue::from_progress_phase(sdk_phase.clone()),
+                Some(C2paProgressPhaseValue(expected as u32))
+            );
+            assert_eq!(C2paProgressPhase::from(sdk_phase) as i32, expected);
+        }
+        let named = NamedPhase::new("org.example.ffi.mapping").unwrap();
+        assert_eq!(
+            C2paProgressPhaseValue::from_progress_phase(ProgressPhase::Named(named.clone())),
+            None
+        );
+        assert_eq!(
+            C2paProgressPhase::from(ProgressPhase::Named(named)) as i32,
+            127
+        );
+        assert_eq!(
+            C2paProgressPhaseValue::named(3),
+            C2paProgressPhaseValue(131)
+        );
+        assert_eq!(C2paProgressPhaseValue(131).slot(), Some(3));
+        assert_eq!(C2paProgressPhase::NamedPhaseLastSlot as i32, 159);
+    }
+
+    #[test]
+    fn test_c2pa_context_check_progress_reaches_the_callback_only_for_registered_phases() {
+        type Checkpoints = Mutex<Vec<(C2paProgressPhaseValue, u32, u32)>>;
+
+        unsafe extern "C" fn record(
+            user_data: *const c_void,
+            phase: C2paProgressPhaseValue,
+            step: u32,
+            total: u32,
+        ) -> c_int {
+            let checkpoints = unsafe { &*(user_data as *const Checkpoints) };
+            checkpoints.lock().unwrap().push((phase, step, total));
+            c_int::from(step < 2)
+        }
+
+        let checkpoints: Checkpoints = Mutex::new(Vec::new());
+        let builder = unsafe { c2pa_context_builder_new() };
+        let user_data = &checkpoints as *const Checkpoints as *const c_void;
+        assert_eq!(
+            unsafe { c2pa_context_builder_set_progress_callback(builder, user_data, Some(record)) },
+            0
+        );
+        let key = CString::new("org.example.ffi.exporting").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                unsafe { c2pa_context_builder_register_progress_phase(builder, key.as_ptr()) },
+                128
+            );
+        }
+        let registered = C2paProgressPhaseValue(128);
+        let context = unsafe { c2pa_context_builder_build(builder) };
+        assert!(!context.is_null());
+
+        assert_eq!(
+            unsafe { c2pa_context_check_progress(context, registered.0, 1, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { c2pa_context_check_progress(context, registered.0, 2, 0) },
+            -1
+        );
+        let unregistered_phase = NamedPhase::new("org.example.ffi.unregistered").unwrap();
+        let report_unregistered_phase = || -> c_int {
+            let sdk_context = deref_or_return_int!(context, C2paContext);
+            ok_or_return_int!(sdk_context.report_progress(&unregistered_phase, 1, 1));
+            0
+        };
+        assert_eq!(report_unregistered_phase(), 0);
+        assert_eq!(
+            *checkpoints.lock().unwrap(),
+            [(registered, 1u32, 0u32), (registered, 2u32, 0u32)]
+        );
+        for unregistered_number in [127, 129, 384] {
+            assert_eq!(
+                unsafe { c2pa_context_check_progress(context, unregistered_number, 1, 0) },
+                -1
+            );
+        }
+        assert_eq!(checkpoints.lock().unwrap().len(), 2);
+        assert_eq!(unsafe { c2pa_context_cancel(context) }, 0);
+        assert_eq!(report_unregistered_phase(), -1);
+        unsafe { c2pa_free(context as *mut c_void) };
+    }
+
+    #[test]
+    fn test_c2pa_context_builder_register_progress_phase_rejects_bad_input() {
+        let builder = unsafe { c2pa_context_builder_new() };
+        let empty = CString::new("").unwrap();
+        let longest = CString::new("k".repeat(255)).unwrap();
+        assert_eq!(
+            unsafe {
+                c2pa_context_builder_register_progress_phase(std::ptr::null_mut(), longest.as_ptr())
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe { c2pa_context_builder_register_progress_phase(builder, std::ptr::null()) },
+            -1
+        );
+        assert_eq!(
+            unsafe { c2pa_context_builder_register_progress_phase(builder, empty.as_ptr()) },
+            -1
+        );
+        assert_eq!(
+            unsafe { c2pa_context_builder_register_progress_phase(builder, longest.as_ptr()) },
+            128
+        );
+        unsafe { c2pa_free(builder as *mut c_void) };
+    }
+
+    #[test]
+    fn test_c2pa_context_check_progress_can_be_called_from_its_own_callback() {
+        struct Nested {
+            context: AtomicPtr<C2paContext>,
+            steps: Mutex<Vec<u32>>,
+            results: Mutex<Vec<c_int>>,
+        }
+
+        unsafe extern "C" fn nest(
+            user_data: *const c_void,
+            phase: C2paProgressPhaseValue,
+            step: u32,
+            _total: u32,
+        ) -> c_int {
+            let nested = unsafe { &*(user_data as *const Nested) };
+            nested.steps.lock().unwrap().push(step);
+            let context = nested.context.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if !context.is_null() {
+                let result = unsafe { c2pa_context_check_progress(context, phase.0, 2, 2) };
+                nested.results.lock().unwrap().push(result);
+            }
+            1
+        }
+
+        let nested = Nested {
+            context: AtomicPtr::new(std::ptr::null_mut()),
+            steps: Mutex::new(Vec::new()),
+            results: Mutex::new(Vec::new()),
+        };
+        let builder = unsafe { c2pa_context_builder_new() };
+        let user_data = &nested as *const Nested as *const c_void;
+        let key = CString::new("org.example.ffi.nested").unwrap();
+        assert_eq!(
+            unsafe { c2pa_context_builder_set_progress_callback(builder, user_data, Some(nest)) },
+            0
+        );
+        let phase = unsafe { c2pa_context_builder_register_progress_phase(builder, key.as_ptr()) };
+        let phase = phase as u32;
+        let context = unsafe { c2pa_context_builder_build(builder) };
+        nested.context.store(context, Ordering::Release);
+        assert_eq!(
+            unsafe { c2pa_context_check_progress(context, phase, 1, 2) },
+            0
+        );
+        assert_eq!(*nested.steps.lock().unwrap(), [1, 2]);
+        assert_eq!(*nested.results.lock().unwrap(), [0]);
+        unsafe { c2pa_free(context as *mut c_void) };
+    }
+
+    #[test]
+    fn test_progress_phase_numbers_belong_to_the_context_that_registered_them() {
+        type Received = Mutex<Vec<C2paProgressPhaseValue>>;
+
+        unsafe extern "C" fn record(
+            user_data: *const c_void,
+            phase: C2paProgressPhaseValue,
+            _step: u32,
+            _total: u32,
+        ) -> c_int {
+            let received = unsafe { &*(user_data as *const Received) };
+            received.lock().unwrap().push(phase);
+            1
+        }
+
+        let build = |received: &Received, keys: &[&str]| {
+            let builder = unsafe { c2pa_context_builder_new() };
+            let user_data = received as *const Received as *const c_void;
+            assert_eq!(
+                unsafe {
+                    c2pa_context_builder_set_progress_callback(builder, user_data, Some(record))
+                },
+                0
+            );
+            for (slot, key) in keys.iter().enumerate() {
+                let key = CString::new(*key).unwrap();
+                assert_eq!(
+                    unsafe { c2pa_context_builder_register_progress_phase(builder, key.as_ptr()) },
+                    128 + slot as c_int
+                );
+            }
+            unsafe { c2pa_context_builder_build(builder) }
+        };
+        let report = |context: *mut C2paContext, key: &str| -> c_int {
+            let sdk_context = deref_or_return_int!(context, C2paContext);
+            let phase = NamedPhase::new(key).unwrap();
+            ok_or_return_int!(sdk_context.report_progress(&phase, 1, 1));
+            0
+        };
+        let first_received = Received::new(Vec::new());
+        let second_received = Received::new(Vec::new());
+        let first = build(&first_received, &["org.example.ffi.shared"]);
+        let second = build(
+            &second_received,
+            &["org.example.ffi.only_second", "org.example.ffi.shared"],
+        );
+
+        for context in [first, second] {
+            assert_eq!(report(context, "org.example.ffi.shared"), 0);
+            assert_eq!(report(context, "org.example.ffi.only_second"), 0);
+        }
+        assert_eq!(unsafe { c2pa_context_check_progress(first, 129, 1, 1) }, -1);
+        assert_eq!(
+            *first_received.lock().unwrap(),
+            [C2paProgressPhaseValue(128)]
+        );
+        assert_eq!(
+            *second_received.lock().unwrap(),
+            [C2paProgressPhaseValue(129), C2paProgressPhaseValue(128)]
+        );
+        unsafe { c2pa_free(first as *mut c_void) };
+        unsafe { c2pa_free(second as *mut c_void) };
+    }
+
+    #[test]
+    fn test_c2pa_context_builder_set_progress_callback_receives_built_in_phases() {
+        type Received = Mutex<Vec<C2paProgressPhaseValue>>;
+
+        unsafe extern "C" fn record(
+            user_data: *const c_void,
+            phase: C2paProgressPhaseValue,
+            _step: u32,
+            _total: u32,
+        ) -> c_int {
+            let received = unsafe { &*(user_data as *const Received) };
+            received.lock().unwrap().push(phase);
+            1
+        }
+
+        let received = Received::new(Vec::new());
+        let builder = unsafe { c2pa_context_builder_new() };
+        let user_data = &received as *const Received as *const c_void;
+        assert_eq!(
+            unsafe { c2pa_context_builder_set_progress_callback(builder, user_data, Some(record)) },
+            0
+        );
+        let context = unsafe { c2pa_context_builder_build(builder) };
+        let mut stream = TestStream::new(include_bytes!(fixture_path!("C.jpg")).to_vec());
+        let format = CString::new("image/jpeg").unwrap();
+        let reader = unsafe { c2pa_reader_from_context(context) };
+        let reader = unsafe { c2pa_reader_with_stream(reader, format.as_ptr(), stream.as_ptr()) };
+        assert!(!reader.is_null());
+
+        let received = received.lock().unwrap();
+        assert_eq!(
+            received.first(),
+            Some(&C2paProgressPhaseValue(C2paProgressPhase::Reading as u32))
+        );
+        assert!(received
+            .iter()
+            .all(|phase| phase.0 < C2paProgressPhase::NamedPhaseFirstSlot as u32));
+        unsafe { c2pa_free(reader as *const c_void) };
+        unsafe { c2pa_free(context as *mut c_void) };
     }
 
     #[test]
