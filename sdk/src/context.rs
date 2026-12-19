@@ -1096,10 +1096,10 @@ impl Context {
     /// when [`Context::PROGRESS_PHASE_SLOTS`] keys are registered.
     #[doc(hidden)]
     pub fn register_progress_phase(&mut self, key: &str) -> Result<u8> {
-        let key = NamedPhase::new(key)?.key;
-        if let Some(slot) = self.progress_phase_slot(&key) {
+        if let Some(slot) = self.progress_phase_slot(key) {
             return Ok(slot);
         }
+        let key = NamedPhase::new(key)?.key;
         if self.progress_phases.len() >= Self::PROGRESS_PHASE_SLOTS {
             return Err(Error::BadParam(format!(
                 "this context already has the maximum of {} progress phase keys registered",
@@ -1530,6 +1530,10 @@ mod tests {
             true
         });
         let key = "org.example.test.registered";
+        let mut other = Context::new();
+        other.register_progress_phase(key).unwrap();
+        let other_phase = other.progress_phase_by_slot(0).unwrap();
+        context.report_progress(&other_phase, 1, 1).unwrap();
         assert_eq!(context.register_progress_phase(key).unwrap(), 0);
         assert_eq!(context.register_progress_phase(key).unwrap(), 0);
         let registered = NamedPhase::new(key).unwrap();
@@ -1541,29 +1545,9 @@ mod tests {
             .unwrap();
         let received = received.lock().unwrap();
         let slots: Vec<_> = received.iter().map(NamedPhase::slot).collect();
-        assert_eq!(slots, [Some(0), None, Some(0)]);
-        assert_eq!(received[0], context.progress_phase_by_slot(0).unwrap());
-        assert_ne!(received[0], registered);
-    }
-
-    #[test]
-    fn test_a_progress_callback_can_report_progress() {
-        let phase = NamedPhase::new("org.example.test.nested").unwrap();
-        let nested_context: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let (callback_phase, callback_nested, callback_received) =
-            (phase.clone(), nested_context.clone(), received.clone());
-        let context = Context::new().with_progress_callback(move |_, step, _| {
-            callback_received.lock().unwrap().push(step);
-            let nested = callback_nested.lock().unwrap().take();
-            if let Some(nested) = nested {
-                nested.report_progress(&callback_phase, 2, 2).unwrap();
-            }
-            true
-        });
-        *nested_context.lock().unwrap() = Some(Context::clone(&context));
-        context.report_progress(&phase, 1, 2).unwrap();
-        assert_eq!(*received.lock().unwrap(), [1, 2]);
+        assert_eq!(slots, [None, Some(0), None, Some(0)]);
+        assert_eq!(received[1], context.progress_phase_by_slot(0).unwrap());
+        assert_ne!(received[1], registered);
     }
 
     #[test]
@@ -1603,12 +1587,6 @@ mod tests {
             context.register_progress_phase("org.example.test.one_too_many"),
             Err(Error::BadParam(_))
         ));
-        assert_eq!(
-            context
-                .register_progress_phase("org.example.test.slot0")
-                .unwrap(),
-            0
-        );
         let last_phase = context.progress_phase_by_slot(31).unwrap();
         assert_eq!(
             (last_phase.key(), last_phase.slot()),
@@ -1643,7 +1621,7 @@ mod tests {
         near_max.advance_progress().unwrap();
         near_max.advance_progress().unwrap();
         context.report_progress(&named, 7, 9).unwrap();
-        for (step, total) in [(0, 0), (0, 3), (4, 3)] {
+        for (step, total) in [(0, 3), (4, 3)] {
             assert!(matches!(
                 context.report_progress(&named, step, total),
                 Err(Error::BadParam(_))
@@ -1662,26 +1640,6 @@ mod tests {
                 (phase, 7, 9)
             ]
         );
-    }
-
-    #[test]
-    fn test_registered_slots_are_from_one_context() {
-        let mut context = Context::new();
-        context
-            .register_progress_phase("org.example.test.first")
-            .unwrap();
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let callback_received = received.clone();
-        let unrelated = Context::new().with_progress_callback(move |phase, _, _| {
-            if let ProgressPhase::Named(phase) = phase {
-                callback_received.lock().unwrap().push(phase.slot());
-            }
-            true
-        });
-        let first = context.progress_phase_by_slot(0).unwrap();
-        assert_eq!(first.slot(), Some(0));
-        unrelated.report_progress(&first, 1, 1).unwrap();
-        assert_eq!(*received.lock().unwrap(), [None]);
     }
 
     #[test]

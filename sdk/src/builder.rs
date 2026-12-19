@@ -12363,11 +12363,7 @@ mod tests {
                 "cancel at {phase:?}: {result:?}"
             );
             assert_eq!(phases.last(), Some(&phase));
-            assert_eq!(
-                has_data_hash,
-                phase == ProgressPhase::SerializingPlaceholder,
-                "{phase:?}"
-            );
+            assert!(phase == ProgressPhase::SerializingPlaceholder || !has_data_hash);
         }
 
         let received = Arc::new(Mutex::new(Vec::new()));

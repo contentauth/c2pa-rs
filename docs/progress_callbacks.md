@@ -36,6 +36,7 @@ The SDK reports progress as a sequence of named phases, each represented by the 
 | 13 | `FetchingTimestamp` | Fetching a timestamp from a remote TSA over the network |
 | 14 | `BuildingPlaceholder` | Building the manifest store for the placeholder |
 | 15 | `SerializingPlaceholder` | Serializing the placeholder manifest store to JUMBF |
+| 127 | `Unspecified` (C only) | A built-in phase that the C API of this version has no value for |
 | 128 to 159 | `Named` | A phase reported by code outside the SDK, named by a unique key |
 
 > [!NOTE]
@@ -60,9 +61,9 @@ Only embedded mode reports `Embedding`.
 
 ### Named phases
 
-Code outside the SDK reports its own phases with `Context::report_progress` or a `ProgressReporter` from `Context::progress_reporter`. The callback receives them as `ProgressPhase::Named`, and `NamedPhase::key()` returns the key. Phases with the same key are the same phase, so each phase needs a unique key. A C callback receives a named phase only if its context builder registered the key with `c2pa_context_builder_register_progress_phase()`. The callback then receives the value that call returned, from 128 to 159.
+Code outside the SDK reports its own phases with `Context::report_progress` or a `ProgressReporter` from `Context::progress_reporter`. The callback receives them as `ProgressPhase::Named`, and `NamedPhase::key()` returns the key. Each phase needs a unique key, and callbacks compare received phases by key. A C callback receives a named phase only if its context builder registered the key with `c2pa_context_builder_register_progress_phase()`. The callback then receives the value that call returned, from 128 to 159.
 
-C code reports a registered phase with `c2pa_context_check_progress(ctx, phase, step, total)`. The call returns `0` to continue, or `-1` on error. Errors are a cancelled operation, a `phase` not registered on the builder of `ctx`, or a bad `step`. A context from `c2pa_context_new()` has no registered keys, so every call on it returns `-1`.
+C code reports a registered phase with `c2pa_context_check_progress(ctx, phase, step, total)`. The call returns `0` to continue, or `-1` on error. Errors include an invalid `ctx`, a cancelled operation, a `phase` not registered on the builder of `ctx`, or a bad `step`. A context from `c2pa_context_new()` has no registered keys, so every call on it returns `-1`.
 
 ## Callback signature
 
