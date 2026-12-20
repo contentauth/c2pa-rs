@@ -863,8 +863,8 @@ pub unsafe extern "C" fn c2pa_context_builder_set_signer(
 ///   For a named phase, `phase` is the number `c2pa_context_builder_register_progress_phase`
 ///   returned for its key. The SDK skips the callback for an unregistered key, so only
 ///   `c2pa_context_cancel` can cancel at that checkpoint.
-/// * `step`    – non-decreasing counter within the current phase, starting at
-///   `1`.  Resets to `1` at the start of each new phase.  A named phase can resume after
+/// * `step`    – non-decreasing counter within the current phase, starting at `1`.
+///   Resets to `1` at the start of each new phase.  A named phase can resume after
 ///   other phases report, and a new run of it restarts at `1`.  Use as a liveness heartbeat:
 ///   a rising `step` means the SDK is making forward progress.  The unit is
 ///   phase-specific and should otherwise be treated as opaque.
@@ -893,7 +893,7 @@ pub type ProgressCCallback = Option<
 /// * `builder`  – a valid `C2paContextBuilder` pointer.
 /// * `user_data` – opaque `void*` captured by the closure and passed as the first argument
 ///   of every `callback` invocation.  Pass `NULL` if the callback does not need user data.
-/// * `callback` – C function pointer matching [`ProgressCCallback`]. Must not be `NULL`.
+/// * `callback` – C function pointer matching [`ProgressCCallback`].
 ///
 /// # Returns
 /// `0` on success, non-zero on error (check `c2pa_error()`).
@@ -901,8 +901,7 @@ pub type ProgressCCallback = Option<
 /// # Safety
 /// * `builder` must be valid and not yet built.
 /// * `user_data` must remain valid for the entire lifetime of the built context.
-/// * `callback` and `user_data` must be thread-safe. `callback` can run on several threads
-///   at once, from SDK operations and from `c2pa_context_check_progress` calls.
+/// * `callback` and `user_data` must be thread-safe.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_context_builder_set_progress_callback(
     builder: *mut C2paContextBuilder,
@@ -1025,9 +1024,8 @@ pub unsafe extern "C" fn c2pa_context_new() -> *mut C2paContext {
 /// Requests cancellation of any in-progress operation on this context.
 ///
 /// Thread-safe — may be called from any thread that holds a valid `C2paContext`
-/// pointer.  The SDK will return an `OperationCancelled` error at the next safe
-/// checkpoint inside the running operation. The request stays set, so every later
-/// operation on this context also fails at its first checkpoint.
+/// pointer. The SDK will return an `OperationCancelled` error at the next safe
+/// checkpoint inside the running operation.
 ///
 /// # Parameters
 /// * `ctx` – a valid, non-null `C2paContext` pointer obtained from
@@ -1099,7 +1097,7 @@ pub unsafe extern "C" fn c2pa_context_builder_register_progress_phase(
 /// A callback that does this on every call recurses until the stack overflows.
 ///
 /// # Safety
-/// `ctx` must be a valid pointer and must not be freed concurrently with this call.
+/// `ctx` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_context_check_progress(
     ctx: *mut C2paContext,
@@ -6389,7 +6387,7 @@ verify_after_sign = true
     }
 
     #[test]
-    fn test_new_progress_phases_to_c2pa_progress_phase() {
+    fn test_map_slotted_progress_phases_to_c2pa_progress_phase() {
         for (sdk_phase, expected) in [
             (ProgressPhase::BuildingPlaceholder, 14),
             (ProgressPhase::SerializingPlaceholder, 15),
