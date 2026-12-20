@@ -1644,8 +1644,6 @@ impl Store {
             return Ok(false);
         }
 
-        let mut final_assertions = Vec::new();
-
         // Placeholders were added in this same order, so the n-th dynamic
         // assertion carrying a given label is instance n of that label.
         let mut instances: HashMap<String, usize> = HashMap::new();
@@ -1666,28 +1664,26 @@ impl Store {
                 da.content(&label, Some(da_size), preliminary_claim).await?
             };
 
-            match da_data {
+            let assertion = match da_data {
                 DynamicAssertionContent::Cbor(data) => {
-                    final_assertions
-                        .push((instance, UserCbor::new(&base_label, data).to_assertion()?));
+                    UserCbor::new(&base_label, data).to_assertion()?
                 }
                 DynamicAssertionContent::Json(data) => {
-                    final_assertions
-                        .push((instance, User::new(&base_label, &data).to_assertion()?));
+                    User::new(&base_label, &data).to_assertion()?
                 }
-                DynamicAssertionContent::Binary(format, data) => {
-                    //final_assertions.push(EmbeddedData::to_binary_assertion(&EmbeddedData::new(&label, format, data))?);
-                }
-            }
-        }
+                DynamicAssertionContent::Binary(_, _) => continue, // Not yet supported.
+            };
 
-        let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
-        for (instance, assertion) in final_assertions {
+            // Publish the actual salted reference before a later callback (e.g.
+            // a CAWG identity assertion) signs it. Keep the placeholder order.
+            let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
             pc.replace_assertion_instance(assertion, instance)?;
+            pc.clear_data();
+            let (reference, _) = pc
+                .assertion_hashed_uri_from_label(&label)
+                .ok_or(Error::NotFound)?;
+            preliminary_claim.replace_assertion(reference)?;
         }
-
-        // clear the provenance claim data since the contents are now different
-        pc.clear_data();
 
         Ok(true)
     }

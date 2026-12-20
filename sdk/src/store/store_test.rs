@@ -4579,6 +4579,85 @@ fn test_boxhash_embeddable_manifest() {
 }
 
 #[test]
+fn test_dynamic_assertion_references_finalized_instances() {
+    struct Evidence;
+    impl DynamicAssertion for Evidence {
+        fn label(&self) -> String {
+            "org.example.evidence".into()
+        }
+
+        fn reserve_size(&self) -> Result<usize> {
+            Ok(2)
+        }
+
+        fn content(
+            &self,
+            _: &str,
+            _: Option<usize>,
+            _: &PartialClaim,
+        ) -> Result<DynamicAssertionContent> {
+            Ok(DynamicAssertionContent::Json("{}".into()))
+        }
+    }
+
+    // Model a CAWG endorser signing both preceding references.
+    struct Endorsement;
+    impl DynamicAssertion for Endorsement {
+        fn label(&self) -> String {
+            "org.example.endorsement".into()
+        }
+
+        fn reserve_size(&self) -> Result<usize> {
+            Ok(66) // CBOR byte string containing two SHA-256 digests.
+        }
+
+        fn content(
+            &self,
+            _: &str,
+            _: Option<usize>,
+            claim: &PartialClaim,
+        ) -> Result<DynamicAssertionContent> {
+            let hashes: Vec<u8> = claim.assertions().take(2).flat_map(|r| r.hash()).collect();
+            Ok(DynamicAssertionContent::Cbor(c2pa_cbor::to_vec(
+                &serde_bytes::Bytes::new(&hashes),
+            )?))
+        }
+    }
+
+    for version in [1, 2] {
+        let mut store = Store::from_context(&Context::new());
+        let mut claim = Claim::new("test", None, version);
+        claim.add_claim_generator_info(ClaimGeneratorInfo::new("test"));
+        store.commit_claim(claim).unwrap();
+        let assertions: Vec<Box<dyn DynamicAssertion>> = vec![
+            Box::new(Evidence),
+            Box::new(Evidence),
+            Box::new(Endorsement),
+        ];
+        let mut partial = PartialClaim::default();
+        for uri in store
+            .add_dynamic_assertion_placeholders(&assertions)
+            .unwrap()
+        {
+            partial.add_assertion(&uri);
+        }
+        store
+            .write_dynamic_assertions(&assertions, &mut partial)
+            .unwrap();
+        let claim = store.provenance_claim().unwrap();
+        let expected: Vec<u8> = claim
+            .assertions()
+            .iter()
+            .take(2)
+            .flat_map(|r| r.hash())
+            .collect();
+        let recorded: serde_bytes::ByteBuf =
+            c2pa_cbor::from_slice(claim.claim_assertion_store()[2].assertion().data()).unwrap();
+        assert_eq!(&recorded[..], expected, "claim version {version}");
+    }
+}
+
+#[test]
 fn test_dynamic_assertion_placeholder_reserves_exact_size() {
     #[derive(Debug)]
     struct ReservedAssertion(usize);

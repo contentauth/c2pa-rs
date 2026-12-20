@@ -60,6 +60,8 @@ impl IdentityAssertionBuilder {
     /// If any of these labels match assertions that are present in the partial
     /// claim submitted during signing, they will be added to the
     /// `referenced_assertions` list for this identity assertion.
+    /// Register any referenced dynamic assertions before this identity assertion
+    /// so the signer sees their final hashes.
     pub fn add_referenced_assertions(&mut self, labels: &[&str]) {
         for label in labels {
             self.referenced_assertions.insert(label.to_string());
@@ -95,8 +97,6 @@ impl DynamicAssertion for IdentityAssertionBuilder {
         size: Option<usize>,
         claim: &PartialClaim,
     ) -> crate::Result<DynamicAssertionContent> {
-        // TO DO: Update to respond correctly when identity assertions refer to each
-        // other.
         let referenced_assertions = claim
             .assertions()
             .filter(|a| {
@@ -195,6 +195,8 @@ impl AsyncIdentityAssertionBuilder {
     /// If any of these labels match assertions that are present in the partial
     /// claim submitted during signing, they will be added to the
     /// `referenced_assertions` list for this identity assertion.
+    /// Register any referenced dynamic assertions before this identity assertion
+    /// so the signer sees their final hashes.
     pub fn add_referenced_assertions(&mut self, labels: &[&str]) {
         for label in labels {
             self.referenced_assertions.insert(label.to_string());
@@ -232,8 +234,6 @@ impl AsyncDynamicAssertion for AsyncIdentityAssertionBuilder {
         size: Option<usize>,
         claim: &PartialClaim,
     ) -> crate::Result<DynamicAssertionContent> {
-        // TO DO: Update to respond correctly when identity assertions refer to each
-        // other.
         let referenced_assertions = claim
             .assertions()
             .filter(|a| {
