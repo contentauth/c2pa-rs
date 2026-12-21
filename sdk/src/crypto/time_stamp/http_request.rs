@@ -133,19 +133,15 @@ fn time_stamp_request_http_with_retries(
             )),
 
             RetryRequest::Delay(delay) => {
-                #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
-                std::thread::sleep(delay);
-
-                #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-                {
-                    let _ = delay;
-
-                    return Err(TimeStampError::InternalError(
-                        "timestamp retry delay is unsupported in browser WASM".into(),
-                    ));
+                if cfg!(all(target_arch = "wasm32", not(target_os = "wasi"))) {
+                    return Err(TimeStampError::InternalError(format!(
+                        "timestamp retry delay {delay:?} is unsupported in browser WASM"
+                    )));
                 }
 
                 #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+                std::thread::sleep(delay);
+
                 RetryReply::Delayed
             }
         };
