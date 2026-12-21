@@ -24,7 +24,7 @@ use std::sync::{
 use async_trait::async_trait;
 use c2pa::{
     crypto::{
-        cose::{cert_chain_from_sign1, AsyncCoseSigner, Verifier},
+        cose::{AsyncCoseSigner, Verifier},
         time_stamp::{AsyncTimeStampProvider, TimeStampError},
     },
     identity::{
@@ -35,6 +35,7 @@ use c2pa::{
     status_tracker::StatusTracker,
     Context, RawSigner, RawSignerError, SigningAlg,
 };
+use contentauth_pki::cose::{CertificateHeaderPolicy, ParsedSign1};
 use coset::{cbor::value::Value, CoseSign1, Label, TaggedCborSerializable};
 use tokio::sync::Barrier;
 
@@ -188,7 +189,13 @@ async fn verify(holder: &AsyncX509CredentialHolder, expected: &[Vec<u8>]) -> Cos
 
     let sign1 = CoseSign1::from_tagged_slice(&signature).unwrap();
     assert!(sign1.payload.is_none());
-    assert_eq!(cert_chain_from_sign1(&sign1).unwrap(), expected);
+    assert_eq!(
+        ParsedSign1::from_tagged_slice(&signature)
+            .unwrap()
+            .certificate_chain(CertificateHeaderPolicy::C2pa)
+            .unwrap(),
+        expected.iter().map(Vec::as_slice).collect::<Vec<_>>()
+    );
     assert!(!sign1
         .unprotected
         .rest
