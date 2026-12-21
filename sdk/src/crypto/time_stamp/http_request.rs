@@ -811,6 +811,16 @@ mod tests {
                 let id = operation.id;
                 assert!(!trace.contains(&id));
                 trace.push(id);
+
+                assert!(matches!(
+                    workflow
+                        .fulfill(id, RetryReply::Acquired(Ok(Vec::new())))
+                        .map_err(retry_protocol_error),
+                    Err(TimeStampError::InternalError(message))
+                        if message.contains(&id.to_string())
+                            && message.contains("elapsed timestamp retry delay")
+                ));
+
                 assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
                 assert_eq!(workflow.outstanding_requests()[0].id, id);
 
@@ -983,6 +993,31 @@ mod tests {
             .unwrap()
             .iter()
             .all(|timeout| *timeout == Some(RequestTimeout(Duration::from_millis(2000)))));
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    #[test]
+    fn blocking_host_completes_nonzero_delays_between_acquisition_attempts() {
+        let resolver = SequenceResolver::new(vec![Outcome::Unreachable, Outcome::Status(503)]);
+        let context = Context::new()
+            .with_settings_value("core.time_stamp_request_attempts", 3u32)
+            .unwrap()
+            .with_settings_value("core.time_stamp_retry_delay_in_ms", 1u64)
+            .unwrap()
+            .with_resolver(resolver.clone());
+
+        assert_eq!(
+            time_stamp_request_http_with_retries(
+                "https://tsa.example/",
+                None,
+                &request(),
+                &context,
+            )
+            .unwrap(),
+            response_der(2, None)
+        );
+
+        assert_eq!(resolver.calls(), 3);
     }
 
     #[test]
