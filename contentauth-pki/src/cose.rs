@@ -353,6 +353,17 @@ pub(crate) fn verify_signature<'verified>(
     let certificates = certificate_chain(sign1, policy)?;
     let certificate = ParsedCertificate::parse(certificates[0], legacy_certificate)
         .map_err(|_| VerificationError::InvalidCertificate)?;
+
+    verify_signature_with_certificate(sign1, payload, external_aad, algorithm, certificate)
+}
+
+pub(crate) fn verify_signature_with_certificate<'verified>(
+    sign1: &CoseSign1,
+    payload: &'verified [u8],
+    external_aad: &[u8],
+    algorithm: SigningAlg,
+    certificate: ParsedCertificate<'verified>,
+) -> Result<SignatureVerifiedPayload<'verified>, VerificationError> {
     let tbs = coset::sig_structure_data(
         coset::SignatureContext::CoseSign1,
         sign1.protected.clone(),
@@ -508,6 +519,16 @@ mod tests {
             )?;
 
             assert_eq!(verified.payload(), b"payload");
+
+            let mut input = crate::sdk_compat::cose::VerificationInput::new(&sign1, POLICY);
+            assert_eq!(input.certificate_chain()?, &[certificate_der.as_slice()]);
+
+            let prepared = input.prepare()?;
+            let verified = prepared.verify_signature(b"payload", b"aad")?;
+            assert_eq!(
+                verified.signer_certificate().certificate_der(),
+                certificate_der
+            );
         }
 
         assert!(matches!(
@@ -515,6 +536,57 @@ mod tests {
             Err(VerificationError::RawSignatureValidationError(
                 RawSignatureValidationError::SignatureMismatch
             ))
+        ));
+
+        Ok(())
+    }
+
+    #[cfg(feature = "sdk-compat")]
+    #[test]
+    fn prepared_sdk_verification_defers_certificate_parsing() -> TestResult {
+        use crate::sdk_compat::cose::VerificationInput;
+
+        let mut sign1 = signed(SigningAlg::Es256, Algorithm::ES256, ES256, ES256_KEY)?;
+        sign1.unprotected.rest = vec![(Label::Int(33), Value::Bytes(vec![]))];
+
+        for read_chain_first in [false, true] {
+            let mut input = VerificationInput::new(&sign1, POLICY);
+
+            if read_chain_first {
+                assert_eq!(input.certificate_chain()?, &[b"".as_slice()]);
+            }
+
+            let prepared = input.prepare()?;
+
+            assert!(matches!(
+                prepared.verify_signature(b"payload", b"aad"),
+                Err(VerificationError::InvalidCertificate)
+            ));
+        }
+
+        sign1.signature = vec![0x30, 6, 2, 1, 1, 2, 1, 2];
+
+        assert!(matches!(
+            VerificationInput::new(&sign1, POLICY).prepare(),
+            Err(VerificationError::InvalidEcdsaSignature)
+        ));
+
+        sign1.unprotected.rest.clear();
+
+        assert!(matches!(
+            VerificationInput::new(&sign1, POLICY).certificate_chain(),
+            Err(VerificationError::MissingSigningCertificateChain)
+        ));
+        assert!(matches!(
+            VerificationInput::new(&sign1, POLICY).prepare(),
+            Err(VerificationError::InvalidEcdsaSignature)
+        ));
+
+        sign1.protected.header.alg = None;
+
+        assert!(matches!(
+            VerificationInput::new(&sign1, POLICY).prepare(),
+            Err(VerificationError::UnsupportedSigningAlgorithm)
         ));
 
         Ok(())
@@ -629,6 +701,35 @@ mod tests {
                 ))
             ));
 
+            #[cfg(feature = "sdk-compat")]
+            for read_chain_first in [false, true] {
+                let mut input = crate::sdk_compat::cose::VerificationInput::new(&sign1, POLICY);
+
+                if read_chain_first {
+                    input.certificate_chain()?;
+                }
+
+                let prepared = input.prepare()?;
+                let verified = prepared.verify_signature(b"payload", b"aad")?;
+                assert_eq!(verified.signing_algorithm(), alg);
+                assert_eq!(
+                    verified.signer_certificate().certificate_der(),
+                    certificate(cert)?
+                );
+
+                for (payload, aad) in [
+                    (b"changed".as_slice(), b"aad".as_slice()),
+                    (b"payload", b"changed"),
+                ] {
+                    assert!(matches!(
+                        prepared.verify_signature(payload, aad),
+                        Err(VerificationError::RawSignatureValidationError(
+                            RawSignatureValidationError::SignatureMismatch
+                        ))
+                    ));
+                }
+            }
+
             let mut tampered = sign1;
             tampered.signature[0] ^= 1;
             let parsed = ParsedSign1::from_tagged_slice(&tampered.to_tagged_vec()?)?;
@@ -671,6 +772,18 @@ mod tests {
                     .payload(),
                 b"payload"
             );
+
+            #[cfg(feature = "sdk-compat")]
+            {
+                let prepared =
+                    crate::sdk_compat::cose::VerificationInput::new(&parsed.sign1, POLICY)
+                        .prepare()?;
+
+                assert_eq!(
+                    prepared.verify_signature(b"payload", b"aad")?.payload(),
+                    b"payload"
+                );
+            }
         }
 
         sign1.protected.original_data = None;
