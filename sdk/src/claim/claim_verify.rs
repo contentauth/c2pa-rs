@@ -2284,7 +2284,7 @@ impl Claim {
     fn verify_metadata(claim: &Claim, validation_log: &mut StatusTracker) -> Result<()> {
         for metadata_assertion in claim.metadata_assertions() {
             let assertion = metadata_assertion.assertion();
-            if metadata_assertion.label() == labels::METADATA {
+            if assertion.label() == labels::METADATA {
                 Metadata::from_assertion(assertion)?;
             } else if !assertion.as_json_object().is_ok_and(|v| v.is_object()) {
                 let label = to_assertion_uri(claim.label(), &metadata_assertion.label());
@@ -2301,5 +2301,54 @@ impl Claim {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assertions::User;
+
+    #[test]
+    fn test_metadata_assertion_second_standard_instance_is_strict() {
+        let mut claim = Claim::new("metadata test", None, 2);
+        claim
+            .add_assertion(&User::new(
+                labels::METADATA,
+                r#"{"@context":{"dc":"http://purl.org/dc/elements/1.1/"},"dc:title":"First"}"#,
+            ))
+            .expect("add first metadata assertion");
+        claim
+            .add_assertion(&User::new(labels::METADATA, r#"{"dc:title":"Second"}"#))
+            .expect("add second metadata assertion");
+
+        assert_eq!(claim.metadata_assertions()[1].label(), "c2pa.metadata__1");
+
+        let mut validation_log = StatusTracker::default();
+        assert!(matches!(
+            Claim::verify_metadata(&claim, &mut validation_log),
+            Err(Error::AssertionDecoding(_))
+        ));
+    }
+
+    #[test]
+    fn test_metadata_assertion_second_cawg_instance_is_tolerant() {
+        let mut claim = Claim::new("metadata test", None, 2);
+        claim
+            .add_assertion(&User::new(
+                labels::CAWG_METADATA,
+                r#"{"@context":["https://schema.org/"],"name":"First"}"#,
+            ))
+            .expect("add first CAWG metadata assertion");
+        claim
+            .add_assertion(&User::new(labels::CAWG_METADATA, r#"{"name":"Second"}"#))
+            .expect("add second CAWG metadata assertion");
+
+        assert_eq!(claim.metadata_assertions()[1].label(), "cawg.metadata__1");
+
+        let mut validation_log = StatusTracker::default();
+        Claim::verify_metadata(&claim, &mut validation_log)
+            .expect("CAWG metadata should not require the standard metadata model");
+        assert!(validation_log.logged_items().is_empty());
     }
 }
