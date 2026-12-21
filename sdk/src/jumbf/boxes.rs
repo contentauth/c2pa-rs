@@ -449,10 +449,7 @@ impl JUMBFDescriptionBox {
         sig: Option<[u8; 32]>,
         private: Option<CAISaltContentBox>,
     ) -> Self {
-        let c_string: CString;
-        unsafe {
-            c_string = CString::from_vec_unchecked(box_label);
-        }
+        let c_string = cstring_until_nul(box_label);
         JUMBFDescriptionBox {
             box_uuid: *uuid,
             toggles: togs, // will always be 0x11 (Requestable + Label Present)
@@ -1908,8 +1905,8 @@ impl JUMBFEmbeddedFileDescriptionBox {
 
     /// Makes a new `JUMBFDescriptionBox` instance from read in data
     pub fn from(togs: u8, mt_bytes: Vec<u8>, fn_bytes: Option<Vec<u8>>) -> Self {
-        let mt_cstring: CString = unsafe { CString::from_vec_unchecked(mt_bytes) };
-        let fn_cstring = fn_bytes.map(|b| unsafe { CString::from_vec_unchecked(b) });
+        let mt_cstring = cstring_until_nul(mt_bytes);
+        let fn_cstring = fn_bytes.map(cstring_until_nul);
 
         JUMBFEmbeddedFileDescriptionBox {
             toggles: togs,          // media togles
@@ -3413,3 +3410,28 @@ pub mod tests {
 }
 
 // !SECTION
+
+/// Builds a `CString` from bytes read out of a file without
+/// `unsafe`. The bytes are cut at their first NUL, which is exactly where
+/// `to_rust_str` stops reading them, so a box whose string carries an
+/// interior NUL can no longer break `CString`'s no-interior-NUL invariant.
+fn cstring_until_nul(mut bytes: Vec<u8>) -> CString {
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(nul);
+    }
+    CString::new(bytes).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod cstring_tests {
+    use super::*;
+
+    #[test]
+    fn interior_nul_is_cut_where_readers_stop() {
+        let b =
+            JUMBFEmbeddedFileDescriptionBox::from(1, b"image/jpeg\0junk".to_vec(), Some(vec![0]));
+        assert_eq!(b.media_type(), "image/jpeg");
+        assert_eq!(b.file_name().as_deref(), Some(""));
+        assert_eq!(cstring_until_nul(b"c2pa".to_vec()).as_bytes(), b"c2pa");
+    }
+}
