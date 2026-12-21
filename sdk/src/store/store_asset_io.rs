@@ -23,7 +23,7 @@ use ::asset_io::{
     },
     containers::bmff::BmffUpdates,
     labels::MERKLE,
-    ItemKind, NullSink, SegmentId, Sink, Structure, Updates,
+    ItemKind, NullSink, SegmentId, Sink, Structure, TransferEncoding, Updates,
 };
 use async_generic::async_generic;
 
@@ -99,6 +99,58 @@ pub(crate) fn open_structure(
     handler.parse(&mut &mut *input).map_err(asset_io_error)
 }
 
+/// Parse `input` to read its manifest. Most assets have none, and a metadata-only
+/// parse can find that out without reading their media data (as JPEG does).
+/// An asset with a manifest, or XMP that might point to one, is parsed whole: its
+/// hard binding is validated against the complete structure.
+pub(crate) fn open_structure_for_read(
+    handler: Arc<dyn ContainerHandler>,
+    input: &mut dyn ReadSeek,
+) -> Result<Structure> {
+    input.rewind()?;
+    let metadata = Arc::clone(&handler)
+        .parse_metadata(&mut &mut *input)
+        .map_err(asset_io_error)?;
+    if !metadata.is_metadata_only() {
+        return Ok(metadata);
+    }
+    // A metadata-only structure is returned only when nothing was found in it, so
+    // loading the manifest from it reports the same absence a full parse would.
+    let found = !matches!(
+        read_c2pa_from_structure(&metadata, &mut *input),
+        Err(Error::JumbfNotFound)
+    ) || metadata
+        .xmp(&mut &mut *input)
+        .map_or(true, |xmp| xmp.is_some());
+    if found {
+        open_structure(handler, input)
+    } else {
+        Ok(metadata)
+    }
+}
+
+/// Holds a manifest the container stored compressed (a PDF Flate stream) to the
+/// same decompressed-size limit as a compressed JUMBF box.
+fn check_decoded_size(structure: &Structure, manifest: &[u8], context: &Context) -> Result<()> {
+    let compressed = structure.c2pa_item().ok().flatten().is_some_and(|item| {
+        !matches!(
+            item.transfer(),
+            TransferEncoding::Identity | TransferEncoding::Base64
+        )
+    });
+    let limit = context
+        .settings()
+        .core
+        .max_decompressed_manifest_size_in_mb
+        .saturating_mul(1024 * 1024);
+    if compressed && manifest.len() > limit {
+        return Err(Error::InvalidAsset(
+            "decompressed manifest exceeds core.max_decompressed_manifest_size_in_mb".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     /// [`load_jumbf_from_stream`](Self::load_jumbf_from_stream) for an asset
     /// already parsed: its embedded store, or else the remote manifest its XMP
@@ -114,7 +166,10 @@ impl Store {
         context: &Context,
     ) -> Result<(Vec<u8>, Option<String>)> {
         match read_c2pa_from_structure(structure, stream) {
-            Ok(manifest) => Ok((manifest, None)),
+            Ok(manifest) => {
+                check_decoded_size(structure, &manifest, context)?;
+                Ok((manifest, None))
+            }
             Err(Error::JumbfNotFound) => {
                 let mut input = &mut *stream;
                 let remote = structure
@@ -820,6 +875,59 @@ mod tests {
         fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
             self.stream.seek(position)
         }
+    }
+
+    fn read_unsigned(format: &str, bytes: &[u8]) -> Error {
+        let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+        Store::from_stream(format, Cursor::new(bytes), &mut report, &test_context())
+            .expect_err("an unsigned asset has no store")
+    }
+
+    #[test]
+    fn an_asset_with_no_metadata_is_read_without_parsing_its_media_data() {
+        let mut input = Cursor::new(include_bytes!("../../tests/fixtures/thumbnail.jpg"));
+        let handler = test_context()
+            .io()
+            .container_handler_for_read("image/jpeg")
+            .unwrap();
+        let structure = open_structure(Arc::clone(&handler), &mut input).unwrap();
+        let mut output = Cursor::new(Vec::new());
+        structure
+            .write(
+                &mut input,
+                &mut output,
+                &::asset_io::Updates::new().remove_xmp().remove_c2pa(),
+                &mut ::asset_io::NullSink,
+            )
+            .unwrap();
+        let jpeg = output.into_inner();
+        assert!(matches!(
+            read_unsigned("image/jpeg", &jpeg),
+            Error::JumbfNotFound
+        ));
+        // Remove EOI, which only a full parse looks for after the image data.
+        let cut = &jpeg[..jpeg.len() - 2];
+        assert!(open_structure(handler, &mut Cursor::new(cut)).is_err());
+        assert!(matches!(
+            read_unsigned("image/jpeg", cut),
+            Error::JumbfNotFound
+        ));
+    }
+
+    #[test]
+    fn an_asset_with_xmp_is_parsed_whole_in_case_the_xmp_points_to_a_manifest() {
+        let jpeg = include_bytes!("../../tests/fixtures/earth_apollo17.jpg");
+        let mut cut = jpeg[..jpeg.len() - 2].to_vec();
+        cut.extend([0x55; 64]);
+        let handler = test_context()
+            .io()
+            .container_handler_for_read("image/jpeg")
+            .unwrap();
+        assert!(open_structure(handler, &mut Cursor::new(&cut)).is_err());
+        assert!(!matches!(
+            read_unsigned("image/jpeg", &cut),
+            Error::JumbfNotFound
+        ));
     }
 
     fn unsigned_store(context: &Context) -> Store {
