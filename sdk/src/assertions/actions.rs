@@ -963,22 +963,42 @@ impl AssertionBase for Actions {
     }
 
     fn to_assertion(&self) -> Result<Assertion> {
-        // This is always written as `c2pa.actions.v2`, where `softwareAgent` is a
-        // `generator-info-map`. The string form is only valid in a v1 `c2pa.actions`
-        // assertion, so write it as a generator-info-map with that name.
-        if !self
-            .actions
-            .iter()
-            .any(|a| matches!(a.software_agent, Some(SoftwareAgent::String(_))))
-        {
-            return Self::to_cbor_assertion(self);
+        fn has_string_software_agent(action: &Action) -> bool {
+            matches!(action.software_agent, Some(SoftwareAgent::String(_)))
+                || action
+                    .related
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(has_string_software_agent)
         }
-        let mut actions = self.clone();
-        for action in &mut actions.actions {
+
+        fn normalize_software_agents(action: &mut Action) {
             if let Some(SoftwareAgent::String(name)) = &action.software_agent {
                 action.software_agent = Some(ClaimGeneratorInfo::new(name.as_str()).into());
             }
+
+            if let Some(related) = &mut action.related {
+                for action in related {
+                    normalize_software_agents(action);
+                }
+            }
         }
+
+        // This is always written as `c2pa.actions.v2`, where `softwareAgent` is a
+        // `generator-info-map`. The string form is only valid in a v1 `c2pa.actions`
+        // assertion, so write it as a generator-info-map with that name, including
+        // in related actions.
+        if !self.actions.iter().any(has_string_software_agent) {
+            return Self::to_cbor_assertion(self);
+        }
+
+        let mut actions = self.clone();
+
+        for action in &mut actions.actions {
+            normalize_software_agents(action);
+        }
+
         Self::to_cbor_assertion(&actions)
     }
 
@@ -1292,6 +1312,54 @@ pub mod tests {
             original.actions[0].software_agent(),
             Some(&SoftwareAgent::String("Fabrikam Camera 2.0".to_owned()))
         );
+    }
+
+    #[test]
+    fn related_string_software_agents_are_written_as_generator_info_maps() {
+        for software_agent in [
+            None,
+            Some(serde_json::json!("Editor 1.0")),
+            Some(serde_json::json!({ "name": "Editor", "version": "1.0" })),
+        ] {
+            let mut json = serde_json::json!({
+                "actions": [{
+                    "action": "c2pa.edited",
+                    "related": [{
+                        "action": "c2pa.filtered",
+                        "softwareAgent": "Filter 1.0",
+                        "related": [{
+                            "action": "c2pa.cropped",
+                            "softwareAgent": "Crop 2.0"
+                        }]
+                    }, {
+                        "action": "c2pa.resized",
+                        "softwareAgent": { "name": "Resizer", "version": "3.0" }
+                    }]
+                }]
+            });
+
+            if let Some(agent) = software_agent {
+                json["actions"][0]["softwareAgent"] = agent;
+            }
+
+            let original = Actions::from_json_value(&json).expect("from json");
+            let assertion = original.to_assertion().expect("build_assertion");
+            let raw: serde_json::Value = c2pa_cbor::from_slice(assertion.data()).expect("decode");
+            let mut expected = json.clone();
+
+            if expected["actions"][0]["softwareAgent"].is_string() {
+                expected["actions"][0]["softwareAgent"] =
+                    serde_json::json!({ "name": "Editor 1.0" });
+            }
+
+            expected["actions"][0]["related"][0]["softwareAgent"] =
+                serde_json::json!({ "name": "Filter 1.0" });
+            expected["actions"][0]["related"][0]["related"][0]["softwareAgent"] =
+                serde_json::json!({ "name": "Crop 2.0" });
+
+            assert_eq!(raw, expected);
+            assert_eq!(serde_json::to_value(&original).expect("to json"), json);
+        }
     }
 
     #[test]
