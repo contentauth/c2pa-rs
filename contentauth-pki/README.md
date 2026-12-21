@@ -7,7 +7,7 @@ cryptographic verification, X.509 certificate/profile/chain mechanics,
 deterministic OCSP responder discovery, request encoding, and signature/CertID
 verification, and certificate-backed COSE Sign1 signing mechanics and verification. Application roles,
 profile policy selection, trust, OCSP acquisition and acceptance, and COSE
-orchestration remain in the C2PA SDK.
+host policy remain in the C2PA SDK.
 
 `ParsedCertificate::issuer_candidate` performs ordered, lazy, name-only issuer
 discovery with the parsed certificate's strict or explicit SDK-compatible DER
@@ -61,12 +61,32 @@ trust enforcement. Non-DER and non-ECDSA signatures pass through unchanged.
 Preparation does not prove that the host signed the supplied input or that its
 signature is valid. Those guarantees require separate cryptographic verification.
 
-`UnprotectedHeader::from_cbor` structurally decodes the host's metadata once;
+`cose::signing::workflow::sign` uses `contentauth-sans-io-core::Workflow` to
+request certificates, a raw signature, optional timestamp metadata, and optional
+OCSP responses. `SigningEnvelope` owns the related payload, external AAD, and
+signing order, retaining the exact bytes through suspension and completion.
+The host can suspend at every operation without an executor.
+V1 requests timestamp and OCSP evidence before signing; V2 signs and normalizes
+before requesting a timestamp over the CBOR-encoded signature and collecting
+OCSP responses. Timestamp operations contain the exact CounterSignature input,
+not an RFC 3161 request body, preserving custom timestamp providers.
+`SignatureInput` and `TimestampInput` are distinct opaque types whose `as_bytes`
+methods expose the workflow-generated Sign1 and CounterSignature encodings.
+`SigningReply::Timestamp` accepts only optional `TimestampMetadata`, containing
+a `TimestampContainer` and an explicit `sigTst` or `sigTst2` choice. It cannot
+carry arbitrary headers or `rVals`; OCSP collection alone adds the one optional
+`rVals` entry. Container bytes remain unverified, and hosts retain response/token
+selection and timestamp acceptance policy.
+Provider failure stops the workflow; `None` timestamp metadata or an empty OCSP
+list represents absence, not failure. `SigningOutput` retains the prepared signature and
+unverified metadata, without asserting signature validity or evidence trust.
+
+`UnprotectedHeader::from_cbor` structurally decodes the host's metadata;
 `UnprotectedHeader::new` creates an empty map. `PreparedSignature::to_tagged_vec`
 accepts this typed header, not interchangeable CBOR/signature byte arrays.
 Structural decoding does not interpret timestamps, OCSP, or padding policy.
-The SDK retains signer/custom-provider invocation, sync/async v1/v2
-sequencing, timestamp acquisition, `Context`, JUMBF reservation estimates, and
+The SDK drives the same workflow through sync/async signer/custom-provider
+invocation, retaining timestamp acquisition and acceptance, `Context`, JUMBF reservation estimates, and
 `pad`/`pad2` policy. `cose::headers::TimestampContainer` encodes and decodes
 opaque timestamp tokens without enforcing token counts or interpreting DER.
 `cose::headers::ProtectedHeaderBytes::countersignature_input` preserves exact

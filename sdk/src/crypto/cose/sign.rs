@@ -12,20 +12,22 @@
 // each license.
 
 use async_generic::async_generic;
-use c2pa_raw_crypto::SigningAlg;
 use contentauth_pki::cose::{
-    ContentType as SigningContentType, PayloadStorage, PreparedSignature, SigningHeader,
-    UnprotectedHeader,
+    signing::workflow::{
+        self, SigningEnvelope, SigningOperation, SigningOrder, SigningReply, SigningWorkflowError,
+        TimestampMetadata,
+    },
+    ContentType as SigningContentType, PayloadStorage, PreparedSignature, UnprotectedHeader,
 };
+use contentauth_sans_io_core::{Step, Workflow};
 use coset::{
-    cbor::value::Value, iana::EnumI64, CborSerializable, ContentType, Header, HeaderBuilder, Label,
-    ProtectedHeader, RegisteredLabel,
+    cbor::value::Value, iana::EnumI64, CborSerializable, ContentType, Header, Label,
+    RegisteredLabel,
 };
-use serde_bytes::ByteBuf;
 
 use crate::crypto::cose::{
-    add_sigtst_header, add_sigtst_header_async, AsyncCoseSigner, CoseError, CoseSigner,
-    TimeStampStorage,
+    sigtst::{request_signing_timestamp, request_signing_timestamp_async},
+    AsyncCoseSigner, CoseError, CoseSigner, TimeStampStorage,
 };
 
 /// Given an arbitrary block of data and a [`CoseSigner`] or [`AsyncCoseSigner`]
@@ -120,42 +122,30 @@ pub(crate) fn sign_v1(
     tss: TimeStampStorage,
     context: &crate::Context,
 ) -> Result<Vec<u8>, CoseError> {
-    let alg = signer.alg();
-
-    let protected_header = if _sync {
-        build_protected_header(signer, alg, None)?
+    if _sync {
+        drive_signing(
+            signer,
+            data,
+            box_size,
+            CosePayload::Detached,
+            None,
+            tss,
+            SigningOrder::TimestampBeforeSignature,
+            context,
+        )
     } else {
-        build_protected_header_async(signer, alg, None).await?
-    };
-
-    // We don't use the additional data header.
-    let aad: &[u8; 0] = b"";
-
-    // V1: Generate time stamp then sign.
-    let mut unprotected_header = if _sync {
-        build_unprotected_header(signer, data, &protected_header, tss, context)?
-    } else {
-        build_unprotected_header_async(signer, data, &protected_header, tss, context).await?
-    };
-
-    let request = protected_header.prepare(data, aad);
-
-    let signature = if _sync {
-        signer.sign(request.as_bytes())?
-    } else {
-        signer.sign(request.as_bytes().to_vec()).await?
-    };
-
-    let signature = request.with_signature(signature)?;
-
-    // The payload is provided elsewhere, so we don't need to repeat it in the
-    // `Cose_Sign1` structure.
-    pad_cose_sig(
-        &signature,
-        PayloadStorage::Detached,
-        &mut unprotected_header,
-        box_size,
-    )
+        drive_signing_async(
+            signer,
+            data,
+            box_size,
+            CosePayload::Detached,
+            None,
+            tss,
+            SigningOrder::TimestampBeforeSignature,
+            context,
+        )
+        .await
+    }
 }
 
 #[async_generic(async_signature(
@@ -283,73 +273,53 @@ pub(crate) fn sign_v2_embedded(
     tss: TimeStampStorage,
     context: &crate::Context,
 ) -> Result<Vec<u8>, CoseError> {
-    let alg = signer.alg();
-
-    let protected_header = if _sync {
-        build_protected_header(signer, alg, content_type)?
+    if _sync {
+        drive_signing(
+            signer,
+            data,
+            box_size,
+            payload,
+            content_type,
+            tss,
+            SigningOrder::SignatureBeforeTimestamp,
+            context,
+        )
     } else {
-        build_protected_header_async(signer, alg, content_type).await?
-    };
-
-    // We don't use the additional data header.
-    let aad: &[u8; 0] = b"";
-
-    // V2: Sign then generate time stamp.
-    let request = protected_header.prepare(data, aad);
-
-    let signature = if _sync {
-        signer.sign(request.as_bytes())?
-    } else {
-        signer.sign(request.as_bytes().to_vec()).await?
-    };
-
-    let signature = request.with_signature(signature)?;
-
-    // If the payload is provided elsewhere, we don't need to repeat it in the
-    // `Cose_Sign1` structure.
-    let payload = match payload {
-        CosePayload::Detached => PayloadStorage::Detached,
-        CosePayload::Embedded => PayloadStorage::Embedded,
-    };
-
-    let sig_data = ByteBuf::from(signature.signature_bytes().to_vec());
-    let mut sig_data_cbor: Vec<u8> = vec![];
-    coset::cbor::into_writer(&sig_data, &mut sig_data_cbor)
-        .map_err(|e| CoseError::CborGenerationError(e.to_string()))?;
-
-    // Fill in the unprotected header with time stamp data.
-    let mut unprotected_header = if _sync {
-        build_unprotected_header(signer, &sig_data_cbor, &protected_header, tss, context)?
-    } else {
-        build_unprotected_header_async(signer, &sig_data_cbor, &protected_header, tss, context)
-            .await?
-    };
-
-    pad_cose_sig(&signature, payload, &mut unprotected_header, box_size)
+        drive_signing_async(
+            signer,
+            data,
+            box_size,
+            payload,
+            content_type,
+            tss,
+            SigningOrder::SignatureBeforeTimestamp,
+            context,
+        )
+        .await
+    }
 }
 
-#[async_generic(async_signature(signer: &dyn AsyncCoseSigner, alg: SigningAlg, content_type: Option<ContentType>))]
-fn build_protected_header(
-    signer: &dyn CoseSigner,
-    alg: SigningAlg,
+#[allow(clippy::too_many_arguments)]
+#[async_generic(async_signature(
+    signer: &dyn AsyncCoseSigner,
+    data: &[u8],
+    box_size: Option<usize>,
+    payload: CosePayload,
     content_type: Option<ContentType>,
-) -> Result<SigningHeader, CoseError> {
-    // Reject unsupported algorithms before invoking the certificate provider.
-    if !matches!(
-        alg,
-        SigningAlg::Ps256
-            | SigningAlg::Ps384
-            | SigningAlg::Ps512
-            | SigningAlg::Es256
-            | SigningAlg::Es384
-            | SigningAlg::Es512
-            | SigningAlg::Ed25519
-    ) {
-        return Err(CoseError::UnsupportedSigningAlgorithm);
-    }
-
-    let certs = signer.cert_chain()?;
-
+    tss: TimeStampStorage,
+    order: SigningOrder,
+    context: &crate::Context,
+))]
+fn drive_signing(
+    signer: &dyn CoseSigner,
+    data: &[u8],
+    box_size: Option<usize>,
+    payload: CosePayload,
+    content_type: Option<ContentType>,
+    tss: TimeStampStorage,
+    order: SigningOrder,
+    context: &crate::Context,
+) -> Result<Vec<u8>, CoseError> {
     let content_type = match content_type {
         Some(RegisteredLabel::Assigned(number)) => Some(SigningContentType::Coap(
             number
@@ -364,47 +334,88 @@ fn build_protected_header(
         None => None,
     };
 
-    Ok(SigningHeader::new(alg, certs, content_type)?)
-}
+    let envelope = SigningEnvelope::new(data.to_vec(), vec![], order);
+    let mut workflow = workflow::sign(signer.alg(), content_type, envelope);
 
-#[async_generic(async_signature(signer: &dyn AsyncCoseSigner, data: &[u8], p_header: &SigningHeader, tss: TimeStampStorage, context: &crate::Context,))]
-fn build_unprotected_header(
-    signer: &dyn CoseSigner,
-    data: &[u8],
-    p_header: &SigningHeader,
-    tss: TimeStampStorage,
-    context: &crate::Context,
-) -> Result<Header, CoseError> {
-    let p_header = ProtectedHeader {
-        original_data: None,
-        header: Header::from_slice(&p_header.protected_header_bytes()?)
-            .map_err(|error| CoseError::CborGenerationError(error.to_string()))?,
-    };
+    loop {
+        match workflow.advance().map_err(signing_workflow_error)? {
+            Step::Complete => break,
+            Step::AwaitHost => {}
+            _ => {
+                return Err(CoseError::InternalError(
+                    "unexpected signing workflow step".into(),
+                ))
+            }
+        }
 
-    let unprotected_h = HeaderBuilder::new();
+        let operation = workflow.outstanding_requests().first().ok_or_else(|| {
+            CoseError::InternalError("signing workflow has no provider operation".into())
+        })?;
 
-    let mut unprotected_h = if _sync {
-        add_sigtst_header(signer, data, &p_header, unprotected_h, tss, context)?
-    } else {
-        add_sigtst_header_async(signer, data, &p_header, unprotected_h, tss, context).await?
-    };
+        let id = operation.id;
+        let reply = match &operation.kind {
+            SigningOperation::Certificates => SigningReply::Certificates(signer.cert_chain()?),
+            SigningOperation::Sign(input) => {
+                let signature = if _sync {
+                    signer.sign(input.as_bytes())?
+                } else {
+                    signer.sign(input.as_bytes().to_vec()).await?
+                };
 
-    // Set the OCSP responder responses if available.
-    let ocsp_vals = if _sync {
-        signer.ocsp_responses()
-    } else {
-        signer.ocsp_responses().await
-    };
+                SigningReply::Signature(signature)
+            }
 
-    if !ocsp_vals.is_empty() {
-        unprotected_h = unprotected_h.text_value(
-            "rVals".to_string(),
-            contentauth_pki::sdk_compat::cose::ocsp_header(ocsp_vals),
-        );
+            SigningOperation::Timestamp(message) => {
+                let timestamp = if _sync {
+                    request_signing_timestamp(signer, message.as_bytes(), tss, context)?
+                } else {
+                    request_signing_timestamp_async(signer, message.as_bytes(), tss, context)
+                        .await?
+                };
+
+                SigningReply::Timestamp(timestamp.map(|container| match tss {
+                    TimeStampStorage::V1_sigTst => TimestampMetadata::SigTst(container),
+                    TimeStampStorage::V2_sigTst2_CTT => TimestampMetadata::SigTst2(container),
+                }))
+            }
+
+            SigningOperation::Ocsp => {
+                let responses = if _sync {
+                    signer.ocsp_responses()
+                } else {
+                    signer.ocsp_responses().await
+                };
+
+                SigningReply::Ocsp(responses)
+            }
+        };
+
+        workflow
+            .fulfill(id, reply)
+            .map_err(signing_workflow_error)?;
     }
 
-    // Build complete header.
-    Ok(unprotected_h.build())
+    let output = workflow.finish().map_err(signing_workflow_error)?;
+    let signature = output.signature();
+    let mut unprotected = Header::from_slice(&output.unprotected_header().to_cbor()?)
+        .map_err(|error| CoseError::CborGenerationError(error.to_string()))?;
+
+    let payload = match payload {
+        CosePayload::Detached => PayloadStorage::Detached,
+        CosePayload::Embedded => PayloadStorage::Embedded,
+    };
+
+    pad_cose_sig(&signature, payload, &mut unprotected, box_size)
+}
+
+fn signing_workflow_error(error: SigningWorkflowError) -> CoseError {
+    match error {
+        SigningWorkflowError::Signing(error) => error.into(),
+        SigningWorkflowError::HeaderCodec(error) => {
+            CoseError::CborGenerationError(error.to_string())
+        }
+        other => CoseError::InternalError(other.to_string()),
+    }
 }
 
 const PAD: &str = "pad";
@@ -533,7 +544,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     #![allow(clippy::panic)]
 
-    use coset::{iana, CoseSign1, TaggedCborSerializable};
+    use c2pa_raw_crypto::SigningAlg;
+    use contentauth_pki::cose::SigningHeader;
+    use coset::{iana, CoseSign1, ProtectedHeader, TaggedCborSerializable};
+    use serde_bytes::ByteBuf;
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -554,6 +568,7 @@ mod tests {
     struct RecordingSigner {
         inner: TestSigner,
         calls: std::sync::Mutex<Vec<(&'static str, Vec<u8>)>>,
+        fail_timestamp: bool,
     }
 
     impl CoseSigner for RecordingSigner {
@@ -587,7 +602,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(("timestamp", message.to_vec()));
-            None
+
+            self.fail_timestamp
+                .then(|| Err(TimeStampError::InternalError("timestamp failed".into())))
         }
     }
 
@@ -641,6 +658,7 @@ mod tests {
                     let signer = RecordingSigner {
                         inner,
                         calls: Default::default(),
+                        fail_timestamp: false,
                     };
 
                     let context = crate::Context::new();
@@ -705,6 +723,46 @@ mod tests {
                         )
                     );
                 }
+            }
+        }
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn timestamp_failure_keeps_original_error_and_stops_provider_effects() {
+        for storage in [
+            TimeStampStorage::V1_sigTst,
+            TimeStampStorage::V2_sigTst2_CTT,
+        ] {
+            for asynchronous in [false, true] {
+                let signer = RecordingSigner {
+                    inner: TestSigner::new(SigningAlg::Ed25519),
+                    calls: Default::default(),
+                    fail_timestamp: true,
+                };
+
+                let context = crate::Context::new();
+                let result = if asynchronous {
+                    sign_async(&signer, DATA, None, storage, &context).await
+                } else {
+                    sign(&signer, DATA, None, storage, &context)
+                };
+
+                assert!(matches!(
+                    result,
+                    Err(CoseError::TimeStampError(TimeStampError::InternalError(message)))
+                        if message == "timestamp failed"
+                ));
+
+                let calls = signer.calls.lock().unwrap();
+                let names: Vec<_> = calls.iter().map(|(name, _)| *name).collect();
+
+                assert_eq!(
+                    names,
+                    match storage {
+                        TimeStampStorage::V1_sigTst => vec!["certs", "timestamp"],
+                        TimeStampStorage::V2_sigTst2_CTT => vec!["certs", "sign", "timestamp"],
+                    }
+                );
             }
         }
     }

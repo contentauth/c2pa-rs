@@ -15,7 +15,9 @@ use async_generic::async_generic;
 use contentauth_pki::{
     cose::headers::TimestampContainer, sdk_compat::cose::countersignature_input,
 };
-use coset::{cbor::value::Value, HeaderBuilder, Label, ProtectedHeader};
+#[cfg(test)]
+use coset::HeaderBuilder;
+use coset::{cbor::value::Value, Label, ProtectedHeader};
 use serde_bytes::ByteBuf;
 
 use crate::{
@@ -177,12 +179,13 @@ pub(crate) fn parse_and_validate_sigtst(
 ///
 /// [`TimeStampProvider`]: crate::crypto::time_stamp::TimeStampProvider
 /// [`AsyncTimeStampProvider`]: crate::crypto::time_stamp::AsyncTimeStampProvider
+#[cfg(test)]
 #[async_generic(
     async_signature(
         ts_provider: &dyn AsyncCoseSigner,
         data: &[u8],
         p_header: &ProtectedHeader,
-        mut header_builder: HeaderBuilder,
+        header_builder: HeaderBuilder,
         tss: TimeStampStorage,
         context: &crate::Context,
     ))]
@@ -190,16 +193,54 @@ pub(crate) fn add_sigtst_header(
     ts_provider: &dyn CoseSigner,
     data: &[u8],
     p_header: &ProtectedHeader,
-    mut header_builder: HeaderBuilder,
+    header_builder: HeaderBuilder,
     tss: TimeStampStorage,
     context: &crate::Context,
 ) -> Result<HeaderBuilder, CoseError> {
     let sd = countersignature_input(p_header, data);
 
-    let maybe_cts = if _sync {
-        ts_provider.send_time_stamp_request(&sd, context)
+    let timestamp = if _sync {
+        request_signing_timestamp(ts_provider, &sd, tss, context)?
     } else {
-        ts_provider.send_time_stamp_request(&sd, context).await
+        request_signing_timestamp_async(ts_provider, &sd, tss, context).await?
+    };
+
+    let Some(container) = timestamp else {
+        return Ok(header_builder);
+    };
+
+    let bytes = container
+        .to_cbor()
+        .map_err(|error| CoseError::CborGenerationError(error.to_string()))?;
+
+    let value = coset::cbor::from_reader(bytes.as_slice())
+        .map_err(|error| CoseError::CborGenerationError(error.to_string()))?;
+
+    let label = match tss {
+        TimeStampStorage::V1_sigTst => "sigTst",
+        TimeStampStorage::V2_sigTst2_CTT => "sigTst2",
+    };
+
+    Ok(header_builder.text_value(label.into(), value))
+}
+
+/// Invoke the timestamp provider with an already encoded CounterSignature input.
+#[async_generic(async_signature(
+    ts_provider: &dyn AsyncCoseSigner,
+    message: &[u8],
+    tss: TimeStampStorage,
+    context: &crate::Context,
+))]
+pub(crate) fn request_signing_timestamp(
+    ts_provider: &dyn CoseSigner,
+    message: &[u8],
+    tss: TimeStampStorage,
+    context: &crate::Context,
+) -> Result<Option<TimestampContainer>, CoseError> {
+    let maybe_cts = if _sync {
+        ts_provider.send_time_stamp_request(message, context)
+    } else {
+        ts_provider.send_time_stamp_request(message, context).await
     };
 
     if let Some(cts) = maybe_cts {
@@ -214,24 +255,10 @@ pub(crate) fn add_sigtst_header(
             })?;
         }
 
-        let sigtst_vec = TimestampContainer::new(&cts)
-            .to_cbor()
-            .map_err(|e| CoseError::CborGenerationError(e.to_string()))?;
-
-        let sigtst_cbor: Value = coset::cbor::from_reader(sigtst_vec.as_slice())
-            .map_err(|e| CoseError::CborGenerationError(e.to_string()))?;
-
-        match tss {
-            TimeStampStorage::V1_sigTst => {
-                header_builder = header_builder.text_value("sigTst".to_string(), sigtst_cbor);
-            }
-            TimeStampStorage::V2_sigTst2_CTT => {
-                header_builder = header_builder.text_value("sigTst2".to_string(), sigtst_cbor);
-            }
-        }
+        return Ok(Some(TimestampContainer::new(&cts)));
     }
 
-    Ok(header_builder)
+    Ok(None)
 }
 
 pub(crate) fn timestamp_token_from_response(ts: &[u8]) -> Result<Vec<u8>> {
