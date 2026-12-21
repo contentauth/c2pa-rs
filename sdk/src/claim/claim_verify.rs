@@ -2376,9 +2376,29 @@ impl Claim {
 
     // Perform metadata validation check.
     // Check the structure only.  C2PA 2.4 no longer requires checking against allowed fields.
-    fn verify_metadata(claim: &Claim, _validation_log: &mut StatusTracker) -> Result<()> {
+    //
+    // `Metadata` models `c2pa.metadata`, whose `@context` maps prefixes to IRIs. Other
+    // metadata assertions (such as `cawg.metadata`) aren't subject to its rules and may use
+    // any JSON-LD, such as an `@context` array; one that isn't a JSON object at all is
+    // reported against that assertion rather than failing the whole claim.
+    fn verify_metadata(claim: &Claim, validation_log: &mut StatusTracker) -> Result<()> {
         for metadata_assertion in claim.metadata_assertions() {
-            Metadata::from_assertion(metadata_assertion.assertion())?;
+            let assertion = metadata_assertion.assertion();
+            if assertion.label() == labels::METADATA {
+                Metadata::from_assertion(assertion)?;
+            } else if !assertion.as_json_object().is_ok_and(|v| v.is_object()) {
+                let label = to_assertion_uri(claim.label(), &metadata_assertion.label());
+                log_item!(
+                    label,
+                    "metadata assertion is not a JSON object",
+                    "verify_metadata"
+                )
+                .validation_status(validation_status::ASSERTION_JSON_INVALID)
+                .failure_no_throw(
+                    validation_log,
+                    Error::ClaimDecoding(metadata_assertion.label()),
+                );
+            }
         }
         Ok(())
     }
@@ -2386,8 +2406,46 @@ impl Claim {
 
 #[cfg(test)]
 mod tests {
-    use super::data_hash_exclusions_match_manifest;
-    use crate::utils::hash_utils::HashRange;
+    use super::*;
+    use crate::{assertions::User, utils::hash_utils::HashRange};
+
+    #[test]
+    fn test_metadata_assertion_second_standard_instance_is_strict() -> Result<()> {
+        let mut claim = Claim::new("metadata test", None, 2);
+        claim.add_assertion(&User::new(
+            labels::METADATA,
+            r#"{"@context":{"dc":"http://purl.org/dc/elements/1.1/"},"dc:title":"First"}"#,
+        ))?;
+        claim.add_assertion(&User::new(labels::METADATA, r#"{"dc:title":"Second"}"#))?;
+
+        assert_eq!(claim.metadata_assertions()[1].label(), "c2pa.metadata__1");
+
+        let mut validation_log = StatusTracker::default();
+        assert!(matches!(
+            Claim::verify_metadata(&claim, &mut validation_log),
+            Err(Error::AssertionDecoding(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_metadata_assertion_second_cawg_instance_is_tolerant() -> Result<()> {
+        let mut claim = Claim::new("metadata test", None, 2);
+        claim.add_assertion(&User::new(
+            labels::CAWG_METADATA,
+            r#"{"@context":["https://schema.org/"],"name":"First"}"#,
+        ))?;
+        claim.add_assertion(&User::new(labels::CAWG_METADATA, r#"{"name":"Second"}"#))?;
+
+        assert_eq!(claim.metadata_assertions()[1].label(), "cawg.metadata__1");
+
+        let mut validation_log = StatusTracker::default();
+        Claim::verify_metadata(&claim, &mut validation_log)?;
+        assert!(validation_log.logged_items().is_empty());
+
+        Ok(())
+    }
 
     #[test]
     fn data_hash_exclusions_must_match_a_located_manifest() {
