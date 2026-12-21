@@ -1102,7 +1102,8 @@ impl Reader {
     /// Convert the Reader back into a Builder.
     /// This can be used to modify an existing manifest store.
     /// # Errors
-    /// Returns an [`Error`] if there is no active manifest.
+    /// Returns an [`Error`] if there is no active manifest, or [`Error::BadParam`] if the active
+    /// manifest is a C2PA v1 claim, which can no longer be signed.
     pub fn into_builder(mut self) -> Result<crate::Builder> {
         // Preserve the Reader's context in the new Builder
         let context = self.context;
@@ -1110,12 +1111,15 @@ impl Reader {
         if let Some(label) = &self.active_manifest {
             if let Some(parts) = crate::jumbf::labels::manifest_label_to_parts(label) {
                 builder.definition.vendor = parts.cgi.clone();
-                if parts.is_v1 {
-                    builder.definition.claim_version = Some(1);
-                }
             }
             builder.definition.label = Some(label.to_string());
             if let Some(mut manifest) = self.manifests.remove(label) {
+                if manifest.claim_version() == Some(1) {
+                    return Err(Error::BadParam(
+                        "cannot convert a C2PA v1 manifest to a Builder: signing v1 claims was removed in 0.93.0"
+                            .to_string(),
+                    ));
+                }
                 builder.definition.claim_generator_info =
                     manifest.claim_generator_info.take().unwrap_or_default();
                 builder.definition.format = manifest.format().unwrap_or_default().to_string();
@@ -1126,6 +1130,12 @@ impl Reader {
                 let ingredients = std::mem::take(&mut manifest.ingredients);
                 for mut ingredient in ingredients {
                     ingredient.set_store_resolver(Arc::clone(&self.store));
+                    add_reader_validation(
+                        &mut ingredient,
+                        self.validation_results.as_ref(),
+                        Some(label),
+                        &self.store,
+                    );
                     builder.add_ingredient(ingredient);
                 }
                 for assertion in manifest.assertions.iter() {
@@ -1164,6 +1174,9 @@ impl Reader {
     }
 
     /// Convert a Reader into an [`Ingredient`] using the parent ingredient from the active manifest.
+    ///
+    /// Findings from the Reader's validation about the ingredient that its stored validation
+    /// results lack, as when a newer validator adds a check, are added to its validation results.
     /// # Errors
     /// Returns an [`Error`] if there is no parent ingredient.
     pub(crate) fn to_ingredient(&self) -> Result<Ingredient> {
@@ -1176,7 +1189,32 @@ impl Reader {
         // populate manifest_data on demand for ingredients with an active manifest
         ingredient.set_store_resolver(Arc::clone(&self.store));
 
+        add_reader_validation(
+            &mut ingredient,
+            self.validation_results.as_ref(),
+            self.active_manifest.as_deref(),
+            &self.store,
+        );
+
         Ok(ingredient)
+    }
+}
+
+/// Adds findings from the Reader's validation about `ingredient` that its stored validation
+/// results lack. `manifest_label` is the label of the manifest holding the ingredient assertion.
+fn add_reader_validation(
+    ingredient: &mut Ingredient,
+    current: Option<&ValidationResults>,
+    manifest_label: Option<&str>,
+    store: &Store,
+) {
+    if let (Some(current), Some(manifest_label)) = (current, manifest_label) {
+        let assertion_uri = ingredient
+            .label()
+            .map(|label| crate::jumbf::labels::to_assertion_uri(manifest_label, label));
+        if let Some(uri) = assertion_uri {
+            ingredient.add_current_validation(current, store, &uri);
+        }
     }
 }
 
@@ -1336,6 +1374,53 @@ pub mod tests {
         );
     }
 
+    /// A read-only format (camera raw) has no writer, but validation must still
+    /// locate its embedded manifest: the data hash exclusion check fails closed.
+    #[test]
+    #[allow(deprecated)]
+    fn test_read_only_format_locates_manifest_for_data_hash() {
+        use crate::{validation_status::ASSERTION_DATAHASH_MATCH, Builder};
+
+        let context = test_context();
+        let signer = test_signer(SigningAlg::Ps256);
+        let mut builder = Builder::from_context(test_context())
+            .with_definition(r#"{"title": "raw"}"#)
+            .unwrap();
+        let mut source = Cursor::new(include_bytes!("../tests/fixtures/TUSCANY.TIF").to_vec());
+        let mut signed = Cursor::new(Vec::new());
+        builder
+            .sign(signer.as_ref(), "image/tiff", &mut source, &mut signed)
+            .unwrap();
+        let signed = signed.into_inner();
+
+        // ARW shares TIFF's structure but cannot be written.
+        assert!(context.io().writer("image/x-sony-arw").is_none());
+        let located = context
+            .io()
+            .object_locations("image/x-sony-arw", &mut Cursor::new(&signed))
+            .unwrap();
+        assert!(located
+            .iter()
+            .any(|o| o.htype == crate::asset_io::ObjectType::C2pa));
+
+        let reader = Reader::from_context(context)
+            .with_stream("image/x-sony-arw", Cursor::new(signed))
+            .unwrap();
+        assert_ne!(
+            reader.validation_state(),
+            ValidationState::Invalid,
+            "{:?}",
+            reader.validation_results()
+        );
+        let results = reader.validation_results().unwrap();
+        assert!(results
+            .active_manifest()
+            .unwrap()
+            .success()
+            .iter()
+            .any(|s| s.code() == ASSERTION_DATAHASH_MATCH));
+    }
+
     #[test]
     fn test_reader_embedded() -> Result<()> {
         let reader =
@@ -1446,6 +1531,44 @@ pub mod tests {
                 (i + 1) as u32,
                 "expected step {} but got {step} at index {i}",
                 i + 1
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Cancelling during asset hash verification is an error for every hash binding, and is not
+    /// reported as a hash mismatch.
+    #[test]
+    fn test_cancel_during_asset_hash_verification() -> Result<()> {
+        use crate::Builder;
+
+        for (format, source, box_hash) in [
+            ("image/jpeg", IMAGE_WITH_MANIFEST, false),
+            ("image/jpeg", IMAGE_WITH_MANIFEST, true),
+            ("image/heic", SAMPLE1_HEIC, false),
+        ] {
+            // Without `unstable_asset_io`, only compressed manifests use a box hash.
+            let signing_context = test_context()
+                .with_settings_value("builder.prefer_box_hash", box_hash)?
+                .with_settings_value("core.prefer_compress_manifests", box_hash)?;
+            let mut builder = Builder::from_context(signing_context);
+            let context = builder.context().clone();
+            let mut signed = Cursor::new(Vec::new());
+            builder.sign(
+                context.signer()?,
+                format,
+                &mut Cursor::new(source),
+                &mut signed,
+            )?;
+
+            signed.set_position(0);
+            let cancelling = test_context()
+                .with_progress_callback(|phase, _, _| phase != ProgressPhase::VerifyingAssetHash);
+            let result = Reader::from_context(cancelling).with_stream(format, &mut signed);
+            assert!(
+                matches!(result, Err(Error::OperationCancelled)),
+                "{format}, box_hash {box_hash}: {result:?}"
             );
         }
 

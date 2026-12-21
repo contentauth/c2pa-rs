@@ -201,6 +201,12 @@ impl CollectionHash {
             )));
         }
 
+        if self.uris.is_empty() {
+            return Err(Error::C2PAValidation(
+                ASSERTION_COLLECTIONHASH_MALFORMED.to_string(),
+            ));
+        }
+
         for uri_map in &self.uris {
             let hash = uri_map.hash.as_ref().ok_or_else(|| {
                 Error::C2PAValidation(ASSERTION_COLLECTIONHASH_MALFORMED.to_string())
@@ -257,13 +263,11 @@ impl CollectionHash {
         for (path, hash_range) in zip_uri_ranges(stream)? {
             let hash =
                 hash_stream_by_alg(&self.alg, stream, Some(vec![hash_range.clone()]), false)?;
-
-            let format = mime::mime_from_path(&path);
             self.uris.push(UriHashedDataMap {
                 uri: Self::path_to_uri(&path)?,
                 hash: Some(hash),
                 size: Some(hash_range.length()),
-                dc_format: format,
+                dc_format: mime::mime_from_path(&path),
                 data_types: None,
             });
         }
@@ -308,6 +312,12 @@ impl CollectionHash {
         R: Read + Seek + ?Sized,
     {
         let alg = alg.unwrap_or(self.alg.as_str());
+
+        if self.uris.is_empty() {
+            return Err(Error::C2PAValidation(
+                ASSERTION_COLLECTIONHASH_MALFORMED.to_string(),
+            ));
+        }
 
         let zip_central_directory_hash = self
             .zip_central_directory_hash
@@ -660,6 +670,19 @@ mod tests {
     }
 
     #[test]
+    fn test_verify_zip_empty_uris_is_malformed() -> Result<()> {
+        let collection = CollectionHash::new("sha256".to_owned());
+
+        let mut stream = Cursor::new(ZIP_SAMPLE1);
+        assert!(matches!(
+            collection.verify_zip_stream_hash(&mut stream, None),
+            Err(Error::C2PAValidation(code)) if code == ASSERTION_COLLECTIONHASH_MALFORMED
+        ));
+
+        Ok(())
+    }
+
+    #[test]
     fn test_verify_zip_missing_central_directory_hash_is_malformed() -> Result<()> {
         let mut collection = gen_zip_collection_hash()?;
         collection.zip_central_directory_hash = None;
@@ -767,6 +790,18 @@ mod tests {
         assert!(matches!(
             collection.verify_hash(dir.path()),
             Err(Error::C2PAValidation(code)) if code == ASSERTION_COLLECTIONHASH_INCORRECT_FILE_COUNT
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_directory_verify_empty_uris_is_malformed() -> Result<()> {
+        let collection = CollectionHash::new("sha256".to_owned());
+
+        assert!(matches!(
+            collection.verify_hash(Path::new(".")),
+            Err(Error::C2PAValidation(code)) if code == ASSERTION_COLLECTIONHASH_MALFORMED
         ));
 
         Ok(())
