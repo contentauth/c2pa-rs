@@ -63,13 +63,22 @@ signature is valid. Those guarantees require separate cryptographic verification
 
 `cose::signing::workflow::sign` uses `contentauth-sans-io-core::Workflow` to
 request certificates, a raw signature, optional timestamp metadata, and optional
-OCSP responses. The host can suspend at every operation without an executor.
+OCSP responses. `SigningEnvelope` owns the related payload, external AAD, and
+signing order, retaining the exact bytes through suspension and completion.
+The host can suspend at every operation without an executor.
 V1 requests timestamp and OCSP evidence before signing; V2 signs and normalizes
 before requesting a timestamp over the CBOR-encoded signature and collecting
 OCSP responses. Timestamp operations contain the exact CounterSignature input,
-not an RFC 3161 request body, preserving custom timestamp providers. Provider
-failure stops the workflow; an empty timestamp header or OCSP list represents
-absence, not failure. `SigningOutput` retains the prepared signature and
+not an RFC 3161 request body, preserving custom timestamp providers.
+`SignatureInput` and `TimestampInput` are distinct opaque types whose `as_bytes`
+methods expose the workflow-generated Sign1 and CounterSignature encodings.
+`SigningReply::Timestamp` accepts only optional `TimestampMetadata`, containing
+a `TimestampContainer` and an explicit `sigTst` or `sigTst2` choice. It cannot
+carry arbitrary headers or `rVals`; OCSP collection alone adds the one optional
+`rVals` entry. Container bytes remain unverified, and hosts retain response/token
+selection and timestamp acceptance policy.
+Provider failure stops the workflow; `None` timestamp metadata or an empty OCSP
+list represents absence, not failure. `SigningOutput` retains the prepared signature and
 unverified metadata, without asserting signature validity or evidence trust.
 
 `UnprotectedHeader::from_cbor` structurally decodes the host's metadata;

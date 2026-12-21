@@ -13,17 +13,20 @@
 
 use async_generic::async_generic;
 use contentauth_pki::cose::{
-    signing::workflow::{self, SigningOperation, SigningOrder, SigningReply, SigningWorkflowError},
+    signing::workflow::{
+        self, SigningEnvelope, SigningOperation, SigningOrder, SigningReply, SigningWorkflowError,
+        TimestampMetadata,
+    },
     ContentType as SigningContentType, PayloadStorage, PreparedSignature, UnprotectedHeader,
 };
 use contentauth_sans_io_core::{Step, Workflow};
 use coset::{
-    cbor::value::Value, iana::EnumI64, CborSerializable, ContentType, Header, HeaderBuilder, Label,
+    cbor::value::Value, iana::EnumI64, CborSerializable, ContentType, Header, Label,
     RegisteredLabel,
 };
 
 use crate::crypto::cose::{
-    sigtst::{request_sigtst_header, request_sigtst_header_async},
+    sigtst::{request_signing_timestamp, request_signing_timestamp_async},
     AsyncCoseSigner, CoseError, CoseSigner, TimeStampStorage,
 };
 
@@ -331,7 +334,8 @@ fn drive_signing(
         None => None,
     };
 
-    let mut workflow = workflow::sign(signer.alg(), content_type, data.to_vec(), vec![], order);
+    let envelope = SigningEnvelope::new(data.to_vec(), vec![], order);
+    let mut workflow = workflow::sign(signer.alg(), content_type, envelope);
 
     loop {
         match workflow.advance().map_err(signing_workflow_error)? {
@@ -353,28 +357,26 @@ fn drive_signing(
             SigningOperation::Certificates => SigningReply::Certificates(signer.cert_chain()?),
             SigningOperation::Sign(input) => {
                 let signature = if _sync {
-                    signer.sign(input)?
+                    signer.sign(input.as_bytes())?
                 } else {
-                    signer.sign(input.clone()).await?
+                    signer.sign(input.as_bytes().to_vec()).await?
                 };
 
                 SigningReply::Signature(signature)
             }
 
             SigningOperation::Timestamp(message) => {
-                let header = if _sync {
-                    request_sigtst_header(signer, message, HeaderBuilder::new(), tss, context)?
+                let timestamp = if _sync {
+                    request_signing_timestamp(signer, message.as_bytes(), tss, context)?
                 } else {
-                    request_sigtst_header_async(signer, message, HeaderBuilder::new(), tss, context)
+                    request_signing_timestamp_async(signer, message.as_bytes(), tss, context)
                         .await?
                 };
 
-                let bytes = header
-                    .build()
-                    .to_vec()
-                    .map_err(|error| CoseError::CborGenerationError(error.to_string()))?;
-
-                SigningReply::Timestamp(UnprotectedHeader::from_cbor(&bytes)?)
+                SigningReply::Timestamp(timestamp.map(|container| match tss {
+                    TimeStampStorage::V1_sigTst => TimestampMetadata::SigTst(container),
+                    TimeStampStorage::V2_sigTst2_CTT => TimestampMetadata::SigTst2(container),
+                }))
             }
 
             SigningOperation::Ocsp => {
@@ -409,6 +411,9 @@ fn drive_signing(
 fn signing_workflow_error(error: SigningWorkflowError) -> CoseError {
     match error {
         SigningWorkflowError::Signing(error) => error.into(),
+        SigningWorkflowError::HeaderCodec(error) => {
+            CoseError::CborGenerationError(error.to_string())
+        }
         other => CoseError::InternalError(other.to_string()),
     }
 }

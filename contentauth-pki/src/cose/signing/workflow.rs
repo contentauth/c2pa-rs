@@ -28,7 +28,7 @@ use coset::{cbor::value::Value, Label};
 use thiserror::Error;
 
 use crate::cose::{
-    headers::{ocsp_header, ProtectedHeaderBytes},
+    headers::{ocsp_header, HeaderCodecError, ProtectedHeaderBytes, TimestampContainer},
     signing::algorithm_label,
     ContentType, PreparedSignature, SigningError, SigningHeader, UnprotectedHeader,
 };
@@ -44,20 +44,88 @@ pub enum SigningOrder {
     SignatureBeforeTimestamp,
 }
 
+/// Owned payload, external AAD, and evidence ordering for one signing workflow.
+///
+/// Payload embedding remains a separate choice when serializing the result.
+pub struct SigningEnvelope {
+    payload: Vec<u8>,
+    external_aad: Vec<u8>,
+    order: SigningOrder,
+}
+
+impl SigningEnvelope {
+    /// Retain the exact payload and AAD together with the host's ordering choice.
+    pub fn new(payload: Vec<u8>, external_aad: Vec<u8>, order: SigningOrder) -> Self {
+        Self {
+            payload,
+            external_aad,
+            order,
+        }
+    }
+}
+
+/// Workflow-generated Sign1 Sig_structure bytes for a signature provider.
+///
+/// Construction is private; timestamp inputs cannot be substituted:
+/// ```compile_fail
+/// use contentauth_pki::cose::signing::workflow::{SignatureInput, TimestampInput};
+/// fn sign(_: &SignatureInput) {}
+/// fn timestamp_cannot_be_signed(input: &TimestampInput) {
+///     sign(input);
+/// }
+/// ```
+pub struct SignatureInput(Vec<u8>);
+
+impl SignatureInput {
+    /// Borrow the exact Sign1 signing input without re-encoding it.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Workflow-generated CounterSignature bytes for a timestamp provider.
+///
+/// These are not an RFC 3161 request body; the host retains request customization.
+pub struct TimestampInput(Vec<u8>);
+
+impl TimestampInput {
+    /// Borrow the exact CounterSignature input without re-encoding it.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Structurally typed timestamp metadata, without validity or trust guarantees.
+///
+/// The host chooses response versus token storage after applying its acceptance
+/// policy. Only timestamp containers can be supplied, never arbitrary COSE
+/// headers or revocation values:
+/// ```compile_fail
+/// use contentauth_pki::cose::{UnprotectedHeader, signing::workflow::SigningReply};
+/// let reply = SigningReply::Timestamp(Some(UnprotectedHeader::new()));
+/// ```
+pub enum TimestampMetadata {
+    /// Store a host-selected response container under `sigTst`.
+    SigTst(TimestampContainer),
+
+    /// Store a host-selected token container under `sigTst2`.
+    SigTst2(TimestampContainer),
+}
+
 /// A provider operation. Debug output deliberately omits input bytes.
 pub enum SigningOperation {
     /// Obtain the certificate chain, retaining its original order and encoding.
     Certificates,
 
     /// Sign these exact Sign1 Sig_structure bytes.
-    Sign(Vec<u8>),
+    Sign(SignatureInput),
 
     /// Obtain optional timestamp metadata for these exact CounterSignature bytes.
     ///
     /// The host applies its chosen timestamp format and acceptance policy before
-    /// returning a structurally decoded header. Returning an empty header means
+    /// returning a structurally typed container. Returning `None` means
     /// that timestamping is unavailable, not that it failed.
-    Timestamp(Vec<u8>),
+    Timestamp(TimestampInput),
 
     /// Collect optional opaque OCSP responses from the signing provider.
     Ocsp,
@@ -77,8 +145,8 @@ pub enum SigningReply {
     /// Raw signature bytes, normalized by the workflow before further operations.
     Signature(Vec<u8>),
 
-    /// Host-selected timestamp metadata, which may be empty.
-    Timestamp(UnprotectedHeader),
+    /// Host-selected timestamp metadata, or `None` when unavailable.
+    Timestamp(Option<TimestampMetadata>),
 
     /// Opaque OCSP responses, which may be empty.
     Ocsp(Vec<Vec<u8>>),
@@ -131,6 +199,10 @@ pub enum SigningWorkflowError {
     #[error(transparent)]
     Signing(#[from] SigningError),
 
+    /// Timestamp metadata could not be encoded.
+    #[error(transparent)]
+    HeaderCodec(#[from] HeaderCodecError),
+
     /// The host did not follow the workflow protocol.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
@@ -149,8 +221,7 @@ pub enum SigningWorkflowError {
 /// The host controls payload embedding, padding, and reservation after completion.
 pub struct SigningOutput {
     header: SigningHeader,
-    payload: Vec<u8>,
-    external_aad: Vec<u8>,
+    envelope: SigningEnvelope,
     signature: Vec<u8>,
     unprotected: UnprotectedHeader,
 }
@@ -159,7 +230,9 @@ impl SigningOutput {
     /// Build a context-bound envelope encoder without normalizing bytes again.
     pub fn signature(&self) -> PreparedSignature<'_> {
         PreparedSignature {
-            request: self.header.prepare(&self.payload, &self.external_aad),
+            request: self
+                .header
+                .prepare(&self.envelope.payload, &self.envelope.external_aad),
             signature: self.signature.clone(),
         }
     }
@@ -178,12 +251,31 @@ pub type SigningWorkflow = CoroutineWorkflow<SigningOperation, SigningOutput, Si
 /// Inputs are owned so the host may suspend without retaining caller borrows.
 /// Unsupported algorithms fail before requesting certificates. Certificates are
 /// otherwise interpreted lazily, preserving signature-normalization ordering.
+///
+/// ```
+/// use c2pa_raw_crypto::SigningAlg;
+/// use contentauth_pki::cose::signing::workflow::{
+///     sign, SigningEnvelope, SigningOperation, SigningOrder,
+/// };
+/// use contentauth_sans_io_core::{Step, Workflow};
+///
+/// let envelope = SigningEnvelope::new(
+///     b"payload".to_vec(),
+///     b"external AAD".to_vec(),
+///     SigningOrder::SignatureBeforeTimestamp,
+/// );
+/// let mut workflow = sign(SigningAlg::Ed25519, None, envelope);
+/// assert_eq!(workflow.advance()?, Step::AwaitHost);
+/// assert!(matches!(
+///     workflow.outstanding_requests()[0].kind,
+///     SigningOperation::Certificates
+/// ));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn sign(
     algorithm: SigningAlg,
     content_type: Option<ContentType>,
-    payload: Vec<u8>,
-    external_aad: Vec<u8>,
-    order: SigningOrder,
+    envelope: SigningEnvelope,
 ) -> SigningWorkflow {
     CoroutineWorkflow::new(move |host| async move {
         host.set_phase("PreparingSigningHeader");
@@ -195,17 +287,18 @@ pub fn sign(
         };
 
         let header = SigningHeader::new(algorithm, certificates, content_type)?;
-        let request = header.prepare(&payload, &external_aad);
+        let request = header.prepare(&envelope.payload, &envelope.external_aad);
 
-        let before = if order == SigningOrder::TimestampBeforeSignature {
-            Some(evidence(&host, &header, &payload).await?)
+        let before = if envelope.order == SigningOrder::TimestampBeforeSignature {
+            Some(evidence(&host, &header, &envelope.payload).await?)
         } else {
             None
         };
 
         host.set_phase("Signing");
 
-        let raw = match reply(&host, SigningOperation::Sign(request.as_bytes().to_vec())).await? {
+        let input = SignatureInput(request.as_bytes().to_vec());
+        let raw = match reply(&host, SigningOperation::Sign(input)).await? {
             SigningReply::Signature(signature) => signature,
             _ => return Err(SigningWorkflowError::UnexpectedReply),
         };
@@ -226,8 +319,7 @@ pub fn sign(
 
         Ok(SigningOutput {
             header,
-            payload,
-            external_aad,
+            envelope,
             signature,
             unprotected,
         })
@@ -252,12 +344,31 @@ async fn evidence(
 ) -> Result<UnprotectedHeader, SigningWorkflowError> {
     host.set_phase("RequestingTimestamp");
     let protected = header.protected_header_bytes()?;
-    let message = ProtectedHeaderBytes::new(&protected).countersignature_input(data);
+    let message =
+        TimestampInput(ProtectedHeaderBytes::new(&protected).countersignature_input(data));
 
-    let mut unprotected = match reply(host, SigningOperation::Timestamp(message)).await? {
-        SigningReply::Timestamp(header) => header,
+    let timestamp = match reply(host, SigningOperation::Timestamp(message)).await? {
+        SigningReply::Timestamp(timestamp) => timestamp,
         _ => return Err(SigningWorkflowError::UnexpectedReply),
     };
+
+    let mut unprotected = UnprotectedHeader::new();
+
+    if let Some(timestamp) = timestamp {
+        let (label, container) = match timestamp {
+            TimestampMetadata::SigTst(container) => ("sigTst", container),
+            TimestampMetadata::SigTst2(container) => ("sigTst2", container),
+        };
+
+        let bytes = container.to_cbor()?;
+        let value = coset::cbor::from_reader(bytes.as_slice())
+            .map_err(|error| SigningError::CborGenerationError(error.to_string()))?;
+
+        unprotected
+            .header
+            .rest
+            .push((Label::Text(label.into()), value));
+    }
 
     host.set_phase("CollectingOcsp");
 
@@ -295,9 +406,7 @@ mod tests {
         sign(
             SigningAlg::Ed25519,
             Some(ContentType::Text("application/cbor".into())),
-            b"payload".to_vec(),
-            b"aad".to_vec(),
-            order,
+            SigningEnvelope::new(b"payload".to_vec(), b"aad".to_vec(), order),
         )
     }
 
@@ -310,7 +419,7 @@ mod tests {
         match operation {
             SigningOperation::Certificates => SigningReply::Certificates(vec![]),
             SigningOperation::Sign(_) => SigningReply::Signature(vec![7; 64]),
-            SigningOperation::Timestamp(_) => SigningReply::Timestamp(UnprotectedHeader::new()),
+            SigningOperation::Timestamp(_) => SigningReply::Timestamp(None),
             SigningOperation::Ocsp => SigningReply::Ocsp(vec![]),
         }
     }
@@ -318,24 +427,19 @@ mod tests {
     #[test]
     fn diagnostics_never_expose_provider_inputs_or_replies() -> TestResult {
         let secret = b"private provider data".to_vec();
-        let sensitive_header = UnprotectedHeader::from_cbor(
-            &coset::HeaderBuilder::new()
-                .text_value("private".into(), Value::Bytes(secret.clone()))
-                .build()
-                .to_vec()?,
-        )?;
+        let sensitive_timestamp = TimestampMetadata::SigTst(TimestampContainer::new(&secret));
 
         let operations = [
             SigningOperation::Certificates,
-            SigningOperation::Sign(secret.clone()),
-            SigningOperation::Timestamp(secret.clone()),
+            SigningOperation::Sign(SignatureInput(secret.clone())),
+            SigningOperation::Timestamp(TimestampInput(secret.clone())),
             SigningOperation::Ocsp,
         ];
 
         let replies = [
             SigningReply::Certificates(vec![secret.clone()]),
             SigningReply::Signature(secret.clone()),
-            SigningReply::Timestamp(sensitive_header),
+            SigningReply::Timestamp(Some(sensitive_timestamp)),
             SigningReply::Ocsp(vec![secret.clone()]),
             SigningReply::Failed(String::from_utf8(secret.clone())?),
         ];
@@ -372,9 +476,7 @@ mod tests {
             let mut workflow = sign(
                 SigningAlg::Ed25519,
                 Some(ContentType::Coap(u16::MAX)),
-                vec![],
-                vec![],
-                order,
+                SigningEnvelope::new(vec![], vec![], order),
             );
 
             assert_eq!(workflow.advance()?, Step::AwaitHost);
@@ -466,15 +568,22 @@ mod tests {
 
                 let timestamp = Value::Map(vec![(
                     Value::Text("tstTokens".into()),
-                    Value::Array(vec![Value::Bytes(vec![1, 2, 3])]),
+                    Value::Array(vec![Value::Map(vec![(
+                        Value::Text("val".into()),
+                        Value::Bytes(vec![1, 2, 3]),
+                    )])]),
                 )]);
 
-                // Structural metadata is intentionally not required to be a
-                // trusted or even valid RFC 3161 token.
-                let timestamp_header = coset::HeaderBuilder::new()
-                    .text_value(timestamp_label.into(), timestamp.clone())
-                    .build()
-                    .to_vec()?;
+                // Unknown container fields cannot inject a second rVals into
+                // the outer header; OCSP comes only from the OCSP interaction.
+                let mut supplied = timestamp.clone();
+
+                if let Value::Map(fields) = &mut supplied {
+                    fields.push((Value::Text("rVals".into()), ocsp_header(vec![vec![99]])));
+                }
+
+                let mut timestamp_bytes = vec![];
+                coset::cbor::into_writer(&supplied, &mut timestamp_bytes)?;
 
                 let mut workflow = workflow(order);
                 let mut last_id = None;
@@ -490,9 +599,19 @@ mod tests {
                     last_id = Some(operation.id);
 
                     let reply = match &operation.kind {
-                        SigningOperation::Timestamp(_) => SigningReply::Timestamp(
-                            UnprotectedHeader::from_cbor(&timestamp_header)?,
-                        ),
+                        SigningOperation::Timestamp(_) => {
+                            let container = TimestampContainer::from_cbor(&timestamp_bytes)?;
+                            let metadata = match order {
+                                SigningOrder::TimestampBeforeSignature => {
+                                    TimestampMetadata::SigTst(container)
+                                }
+                                SigningOrder::SignatureBeforeTimestamp => {
+                                    TimestampMetadata::SigTst2(container)
+                                }
+                            };
+
+                            SigningReply::Timestamp(Some(metadata))
+                        }
 
                         SigningOperation::Ocsp if with_ocsp => SigningReply::Ocsp(vec![vec![4, 5]]),
 
@@ -528,6 +647,15 @@ mod tests {
                     }
 
                     assert_eq!(sign1.unprotected.rest, expected);
+                    assert_eq!(
+                        sign1
+                            .unprotected
+                            .rest
+                            .iter()
+                            .filter(|(label, _)| *label == Label::Text("rVals".into()))
+                            .count(),
+                        usize::from(with_ocsp),
+                    );
                 }
             }
         }
@@ -594,15 +722,15 @@ mod tests {
 
                 let reply = match &workflow.outstanding_requests()[0].kind {
                     SigningOperation::Sign(input) => {
-                        assert_eq!(input, expected_tbs.as_bytes());
+                        assert_eq!(input.as_bytes(), expected_tbs.as_bytes());
                         operations.push("sign");
                         SigningReply::Signature(signature.clone())
                     }
 
                     SigningOperation::Timestamp(message) => {
-                        assert_eq!(message, &expected_timestamp);
+                        assert_eq!(message.as_bytes(), expected_timestamp);
                         operations.push("timestamp");
-                        SigningReply::Timestamp(UnprotectedHeader::new())
+                        SigningReply::Timestamp(None)
                     }
 
                     SigningOperation::Ocsp => {
@@ -696,7 +824,11 @@ mod tests {
     #[test]
     fn normalization_failure_respects_evidence_order() -> TestResult {
         for order in ORDERS {
-            let mut workflow = sign(SigningAlg::Es256, None, vec![], vec![], order);
+            let mut workflow = sign(
+                SigningAlg::Es256,
+                None,
+                SigningEnvelope::new(vec![], vec![], order),
+            );
             assert_eq!(workflow.advance()?, Step::AwaitHost);
             fulfill(&mut workflow, SigningReply::Certificates(vec![vec![0]]))?;
             let mut operations = vec![];
@@ -718,7 +850,7 @@ mod tests {
 
                     SigningOperation::Timestamp(_) => {
                         operations.push("timestamp");
-                        SigningReply::Timestamp(UnprotectedHeader::new())
+                        SigningReply::Timestamp(None)
                     }
 
                     SigningOperation::Ocsp => {
@@ -766,7 +898,11 @@ mod tests {
         der.extend_from_slice(&normalized[32..]);
 
         for order in ORDERS {
-            let mut workflow = sign(SigningAlg::Es256, None, vec![], vec![], order);
+            let mut workflow = sign(
+                SigningAlg::Es256,
+                None,
+                SigningEnvelope::new(vec![], vec![], order),
+            );
 
             loop {
                 match workflow.advance()? {
@@ -796,13 +932,13 @@ mod tests {
                             )?;
 
                             assert_eq!(
-                                message,
-                                &ProtectedHeaderBytes::new(&header.protected_header_bytes()?)
+                                message.as_bytes(),
+                                ProtectedHeaderBytes::new(&header.protected_header_bytes()?)
                                     .countersignature_input(&encoded)
                             );
                         }
 
-                        SigningReply::Timestamp(UnprotectedHeader::new())
+                        SigningReply::Timestamp(None)
                     }
 
                     SigningOperation::Ocsp => SigningReply::Ocsp(vec![]),
