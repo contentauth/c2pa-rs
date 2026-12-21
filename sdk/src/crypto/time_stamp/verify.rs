@@ -1673,6 +1673,7 @@ pub(crate) mod message_imprint_regression {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn certificates_with_utc_and_generalized_time_validity_are_accepted() {
         for (not_after, generalized) in [(2_524_607_999, false), (2_524_608_000, true)] {
             for signed_attrs in [false, true] {
