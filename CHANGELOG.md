@@ -58,6 +58,13 @@ _01 December 2026_
 
 ## [Unreleased]
 
+## [0.92.10](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.9...c2pa-v0.92.10)
+_21 December 2026_
+
+### Fixed
+
+* Deprecate chrono-based date APIs before 0.93 ([#3106](https://github.com/contentauth/c2pa-rs/pull/3106))
+
 ### Deprecated
 
 * The chrono-based signing-time and timestamp-verification functions (sync and async), `CertificateInfo::date`, `OcspResponse::{next_update, revoked_at}`, `VerifiedIdentity::verified_at`, and `IcaCredential::{valid_from, valid_until}` carry advance compiler warnings for their change or removal in **0.93.0 (scheduled for mid-January 2027)**. These notices are a stable-line security exception because chrono is unmaintained (RUSTSEC-2026-0543). Existing signatures and behavior are unchanged; the `time::OffsetDateTime` replacements are not yet available on stable. See the [Rust migration guide](sdk/src/lib.rs) and [#3105](https://github.com/contentauth/c2pa-rs/pull/3105) for the planned type changes and rejection of leap-second timestamp inputs.
