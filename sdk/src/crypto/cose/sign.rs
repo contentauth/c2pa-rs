@@ -383,7 +383,7 @@ fn drive_signing(
                 let responses = if _sync {
                     signer.ocsp_responses()
                 } else {
-                    signer.ocsp_responses().await
+                    signer.ocsp_responses().await?
                 };
 
                 SigningReply::Ocsp(responses)
@@ -623,8 +623,12 @@ mod tests {
             CoseSigner::cert_chain(self)
         }
 
-        async fn ocsp_responses(&self) -> Vec<Vec<u8>> {
-            CoseSigner::ocsp_responses(self)
+        fn reserve_size(&self) -> usize {
+            AsyncCoseSigner::reserve_size(&self.inner)
+        }
+
+        async fn ocsp_responses(&self) -> Result<Vec<Vec<u8>>, c2pa_raw_crypto::RawSignerError> {
+            Ok(CoseSigner::ocsp_responses(self))
         }
     }
 

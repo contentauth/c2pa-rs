@@ -74,6 +74,8 @@ pub enum ClaimAssetData<'a> {
     Path(&'a Path),
     Bytes(&'a [u8], &'a str),
     Stream(&'a mut dyn ReadSeek, &'a str),
+    #[cfg(feature = "unstable_asset_io")]
+    ParsedStream(&'a mut dyn ReadSeek, &'a str, &'a ::asset_io::Structure),
     StreamFragment(&'a mut dyn ReadSeek, &'a mut dyn ReadSeek, &'a str),
     #[cfg(feature = "file_io")]
     StreamFragments(&'a mut dyn ReadSeek, &'a Vec<std::path::PathBuf>, &'a str),
@@ -90,6 +92,8 @@ impl ClaimAssetData<'_> {
             | ClaimAssetData::StreamFragment(_, _, asset_type) => Some((*asset_type).to_owned()),
             #[cfg(feature = "file_io")]
             ClaimAssetData::StreamFragments(_, _, asset_type) => Some((*asset_type).to_owned()),
+            #[cfg(feature = "unstable_asset_io")]
+            ClaimAssetData::ParsedStream(_, asset_type, _) => Some((*asset_type).to_owned()),
         }
     }
 }
@@ -103,14 +107,14 @@ pub(crate) const ALLOWED_UPDATE_MANIFEST_ACTIONS: [&str; 4] = [
 
 /// Per C2PA 15.12, the exclusion range containing the manifest store must hold only
 /// the manifest store and padding. `manifest_store_range` is the manifest's real
-/// location, found independently by re-parsing the asset; a legitimate exclusion
+/// location, found independently from the asset's structure; a legitimate exclusion
 /// covers exactly it. A mismatch means the exclusion covers non-manifest bytes -- a
 /// detached manifest applied to an unrelated asset, or content injected into the
 /// space freed by shrinking the manifest.
 ///
 /// This fails closed: an exclusion that cannot be checked against a manifest found
 /// in the asset (none there, or the lookup failed) does not match.
-fn data_hash_exclusions_match_manifest(
+pub(super) fn data_hash_exclusions_match_manifest(
     exclusions: &[HashRange],
     manifest_store_range: Option<&HashRange>,
 ) -> bool {
@@ -758,8 +762,11 @@ impl Claim {
                     }
                 }
 
-                // 2.b.v c2pa.created must have a digitalSourceType
-                if action.action() == c2pa_action::CREATED && action.source_type().is_none() {
+                // 2.b.v c2pa.created must have a digitalSourceType, which may come from a
+                // template
+                if action.action() == c2pa_action::CREATED
+                    && actions.effective_source_type(action).is_none()
+                {
                     log_item!(
                         label.clone(),
                         "c2pa.created action must have a digitalSourceType",
@@ -1215,6 +1222,7 @@ impl Claim {
                     }
 
                     if !dh.is_remote_hash() {
+                        let mut exclusion_mismatch: Option<(String, Error)> = None;
                         if let Some(exclusions) = &dh.exclusions {
                             if !data_hash_exclusions_match_manifest(
                                 exclusions,
@@ -1226,19 +1234,13 @@ impl Claim {
                                     ),
                                     None => "data hash exclusion does not match the manifest location in the asset".to_string(),
                                 };
-                                log_item!(
-                                    claim.assertion_uri(&hash_binding_assertion.label()),
+                                exclusion_mismatch = Some((
                                     description,
-                                    "verify_internal"
-                                )
-                                .validation_status(validation_status::ASSERTION_DATAHASH_MISMATCH)
-                                .failure(
-                                    validation_log,
                                     Error::HashMismatch(
                                         "data hash exclusion does not match manifest location"
                                             .to_string(),
                                     ),
-                                )?;
+                                ));
                             }
 
                             // there are extra exclusion then log the information code about extra exclusion
@@ -1283,22 +1285,67 @@ impl Claim {
                                     Some(claim.alg()),
                                     &mut cb,
                                 ),
+                            #[cfg(feature = "unstable_asset_io")]
+                            ClaimAssetData::ParsedStream(stream_data, _, structure) => dh
+                                .verify_structure_hash(
+                                    *stream_data,
+                                    structure,
+                                    Some(claim.alg()),
+                                    context,
+                                ),
                             _ => return Err(Error::UnsupportedType), /* this should never happen (coding error) */
                         };
 
                         match hash_result {
                             Ok(_a) => {
-                                log_item!(
-                                    claim.assertion_uri(&hash_binding_assertion.label()),
-                                    "data hash valid",
-                                    "verify_internal"
-                                )
-                                .validation_status(validation_status::ASSERTION_DATAHASH_MATCH)
-                                .success(validation_log);
+                                if let Some((description, error)) = exclusion_mismatch {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        description,
+                                        "verify_internal"
+                                    )
+                                    .validation_status(
+                                        validation_status::ASSERTION_DATAHASH_MISMATCH,
+                                    )
+                                    .failure(validation_log, error)?;
+                                } else {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        "data hash valid",
+                                        "verify_internal"
+                                    )
+                                    .validation_status(validation_status::ASSERTION_DATAHASH_MATCH)
+                                    .success(validation_log);
+                                }
 
                                 continue;
                             }
+                            Err(Error::OperationCancelled) => {
+                                return Err(Error::OperationCancelled)
+                            }
                             Err(e) => {
+                                if Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )? {
+                                    continue;
+                                }
+
+                                if let Some((description, error)) = exclusion_mismatch {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        description,
+                                        "verify_internal"
+                                    )
+                                    .validation_status(
+                                        validation_status::ASSERTION_DATAHASH_MISMATCH,
+                                    )
+                                    .failure(validation_log, error)?;
+                                }
+
                                 log_item!(
                                     claim.assertion_uri(&hash_binding_assertion.label()),
                                     format!("asset hash error, name: {name}, error: {e}"),
@@ -1393,6 +1440,14 @@ impl Claim {
                                 Some(claim.alg()),
                                 &mut cb,
                             ),
+                        #[cfg(feature = "unstable_asset_io")]
+                        ClaimAssetData::ParsedStream(stream_data, _, structure) => dh
+                            .verify_structure_hash(
+                                *stream_data,
+                                structure,
+                                Some(claim.alg()),
+                                context,
+                            ),
                         ClaimAssetData::StreamFragment(initseg_data, fragment_data, _) => dh
                             .verify_stream_segment_with_progress(
                                 *initseg_data,
@@ -1422,6 +1477,7 @@ impl Claim {
 
                             continue;
                         }
+                        Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
                         Err(e) => {
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
@@ -1429,6 +1485,18 @@ impl Claim {
                                 None,
                                 validation_status::ASSERTION_BMFFHASH_MISMATCH,
                             );
+
+                            if err_str == validation_status::ASSERTION_BMFFHASH_MISMATCH
+                                && Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )?
+                            {
+                                continue;
+                            }
 
                             log_item!(
                                 claim.assertion_uri(&hash_binding_assertion.label()),
@@ -1489,6 +1557,14 @@ impl Claim {
                                 &mut cb,
                             )
                         }
+                        #[cfg(feature = "unstable_asset_io")]
+                        ClaimAssetData::ParsedStream(stream_data, _, structure) => bh
+                            .verify_structure_hash(
+                                *stream_data,
+                                structure,
+                                Some(claim.alg()),
+                                context,
+                            ),
                         ClaimAssetData::Stream(stream_data, asset_type) => {
                             let box_hash_processor = context
                                 .io()
@@ -1533,6 +1609,7 @@ impl Claim {
 
                             continue;
                         }
+                        Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
                         Err(e) => {
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
@@ -1540,6 +1617,18 @@ impl Claim {
                                 Some(validation_status::ASSERTION_BOXHASH_UNKNOWN_BOX),
                                 validation_status::ASSERTION_BOXHASH_MISMATCH,
                             );
+
+                            if err_str == validation_status::ASSERTION_BOXHASH_MISMATCH
+                                && Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )?
+                            {
+                                continue;
+                            }
 
                             log_item!(
                                 claim.assertion_uri(&hash_binding_assertion.label()),

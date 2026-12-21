@@ -100,6 +100,15 @@ impl AssetIoAdapter {
         Arc::clone(handler).parse(&mut input).map_err(err)
     }
 
+    /// A parse for reading metadata only. Containers may skip their media data
+    /// (JPEG stops at the first scan), so the result must not be used to locate,
+    /// hash or write anything.
+    fn parse_metadata(&self, input: &mut dyn ReadSeek) -> Result<Structure> {
+        let mut input = input;
+        let handler = self.handler()?;
+        Arc::clone(handler).parse_metadata(&mut input).map_err(err)
+    }
+
     /// Whether `asset_type` is read only: camera raw formats served by the TIFF
     /// handler.
     fn is_read_only(&self, asset_type: &str) -> bool {
@@ -182,7 +191,10 @@ pub(crate) fn builtin_adapters() -> Vec<Box<dyn AssetIO>> {
 /// second, injected element), and more than one with content is
 /// [`Error::TooManyManifestStores`]. Reading, locating and writing must all agree
 /// on it: data-hash verification compares the exclusion with this location.
-fn c2pa_store_item<'s>(s: &'s Structure, src: &mut dyn ReadSeek) -> Result<Option<&'s aio::Item>> {
+pub(crate) fn c2pa_store_item<'s>(
+    s: &'s Structure,
+    src: &mut dyn ReadSeek,
+) -> Result<Option<&'s aio::Item>> {
     match s.c2pa_item() {
         Err(aio::Error::Ambiguous { .. }) => {}
         other => return other.map_err(store_err),
@@ -246,41 +258,119 @@ fn placeholder_fill<'s>(
 
 impl C2paReader for AssetIoAdapter {
     fn read_c2pa(&self, input_stream: &mut dyn ReadSeek) -> Result<Vec<u8>> {
-        let mut input = input_stream;
-        let s = self.parse(&mut *input)?;
-        let store = match c2pa_store_item(&s, &mut *input)? {
-            None => None,
-            // `c2pa_store` also joins an ISO BMFF `original` and `update`.
-            Some(_) if s.c2pa_item().is_ok() => s.c2pa_store(&mut input).map_err(store_err)?,
-            Some(item) => Some(s.read_content(&mut input, item).map_err(err)?),
-        };
-        match store {
-            // A dedicated carrier may hold anything. Its content is returned as it
-            // is, for the store's parser to accept or reject: reporting no
-            // manifest instead would allow a remote-manifest fallback.
-            Some(v) if !v.is_empty() => Ok(v),
-            // C2PA boxes that travel only with a store (ISO BMFF merkle boxes) mean
-            // the store was removed or retagged. Report tampering rather than an
-            // unsigned asset, which would allow a remote-manifest fallback.
-            None if s
-                .items_labelled(ItemKind::Other, aio::labels::MERKLE)
-                .next()
-                .is_some() =>
-            {
-                Err(Error::C2PAValidation(
-                    "C2PA box present without a readable manifest".to_string(),
-                ))
-            }
-            _ => Err(Error::JumbfNotFound),
-        }
+        let s = self.parse_metadata(input_stream)?;
+        read_c2pa_from_structure(&s, input_stream)
     }
 
     fn read_xmp(&self, input_stream: &mut dyn ReadSeek) -> Option<String> {
-        let mut input = input_stream;
-        let s = self.parse(&mut *input).ok()?;
-        let xmp = s.xmp(&mut input).ok()??;
-        Some(String::from_utf8_lossy(&xmp).into_owned())
+        let s = self.parse_metadata(&mut *input_stream).ok()?;
+        read_xmp_from_structure(&s, input_stream)
     }
+}
+
+/// The XMP of the parsed asset `s`, if it has any that can be read.
+pub(crate) fn read_xmp_from_structure(
+    s: &Structure,
+    mut input: &mut dyn ReadSeek,
+) -> Option<String> {
+    let xmp = s.xmp(&mut input).ok()??;
+    Some(String::from_utf8_lossy(&xmp).into_owned())
+}
+
+pub(crate) fn read_c2pa_from_structure(
+    s: &Structure,
+    mut input: &mut dyn ReadSeek,
+) -> Result<Vec<u8>> {
+    let store = match c2pa_store_item(s, &mut *input)? {
+        None => None,
+        // `c2pa_store` also joins an ISO BMFF `original` and `update`.
+        Some(_) if s.c2pa_item().is_ok() => s.c2pa_store(&mut input).map_err(store_err)?,
+        Some(item) => Some(s.read_content(&mut input, item).map_err(err)?),
+    };
+    match store {
+        // A dedicated carrier may hold anything. Its content is returned as it
+        // is, for the store's parser to accept or reject: reporting no
+        // manifest instead would allow a remote-manifest fallback.
+        Some(v) if !v.is_empty() => Ok(v),
+        // C2PA boxes that travel only with a store (ISO BMFF merkle boxes) mean
+        // the store was removed or retagged. Report tampering rather than an
+        // unsigned asset, which would allow a remote-manifest fallback.
+        None if s
+            .items_labelled(ItemKind::Other, aio::labels::MERKLE)
+            .next()
+            .is_some() =>
+        {
+            Err(Error::C2PAValidation(
+                "C2PA box present without a readable manifest".to_string(),
+            ))
+        }
+        _ => Err(Error::JumbfNotFound),
+    }
+}
+
+fn manifest_location(
+    s: &Structure,
+    manifest: &[aio::Extent],
+    item: &aio::Item,
+) -> Result<ObjectLocations> {
+    let (start, end) = if matches!(
+        s.container_id(),
+        aio::containers::bmff::ID | aio::containers::c2pa::ID
+    ) {
+        // These containers do not use a data hash for their embedded store.
+        let mut start = u64::MAX;
+        let mut end = 0;
+        for part in manifest {
+            let range = s.segment(part.segment()).map_err(err)?.range();
+            start = start.min(range.offset());
+            end = end.max(range.end());
+        }
+        if start > end {
+            return Err(Error::EmbeddingError);
+        }
+        (start, end)
+    } else {
+        let ranges = s.c2pa_data_hash_exclusions(item).map_err(err)?;
+        let mut manifest_range = None;
+        for part in manifest {
+            let extent = part.range();
+            let range = ranges
+                .iter()
+                .find(|range| range.offset() <= extent.offset() && range.end() >= extent.end())
+                .ok_or_else(|| {
+                    Error::NotImplemented(
+                        "disjoint or incomplete manifest data-hash exclusions".to_string(),
+                    )
+                })?;
+            if manifest_range.is_some_and(|previous| previous != *range) {
+                return Err(Error::NotImplemented(
+                    "disjoint manifest data-hash exclusions".to_string(),
+                ));
+            }
+            manifest_range = Some(*range);
+        }
+        let range = manifest_range.ok_or(Error::EmbeddingError)?;
+        (range.offset(), range.end())
+    };
+    Ok(ObjectLocations {
+        offset: start,
+        length: end - start,
+        htype: ObjectType::C2pa,
+    })
+}
+
+pub(crate) fn object_locations_from_structure(
+    s: &Structure,
+    input: &mut dyn ReadSeek,
+) -> Result<Vec<ObjectLocations>> {
+    let Some(item) = c2pa_store_item(s, input)? else {
+        return Ok(Vec::new());
+    };
+    let extents: Vec<_> = item.extents().copied().collect();
+    if extents.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![manifest_location(s, &extents, item)?])
 }
 
 impl C2paWriter for AssetIoAdapter {
@@ -331,7 +421,8 @@ impl C2paWriter for AssetIoAdapter {
 
         // With no manifest, report the layout of the asset as it would be written with
         // one, so the manifest has a location to be excluded at.
-        let (layout, manifest) = if existing.is_empty() {
+        let is_existing = !existing.is_empty();
+        let (layout, manifest) = if !is_existing {
             let planned = s
                 .plan(
                     &mut input,
@@ -348,20 +439,15 @@ impl C2paWriter for AssetIoAdapter {
             (s, existing)
         };
 
-        let mut start = u64::MAX;
-        let mut end = 0u64;
-        for part in &manifest {
-            let x = if self.excludes_payload_only() {
-                part.range()
-            } else {
-                layout.segment(part.segment()).map_err(err)?.range()
-            };
-            start = start.min(x.offset());
-            end = end.max(x.end());
+        let item = if is_existing {
+            c2pa_store_item(&layout, &mut *input)?
+        } else {
+            layout.c2pa_item().map_err(store_err)?
         }
-        if start > end {
-            return Err(Error::EmbeddingError);
-        }
+        .ok_or(Error::EmbeddingError)?;
+        let manifest_location = manifest_location(&layout, &manifest, item)?;
+        let start = manifest_location.offset;
+        let end = start + manifest_location.length;
 
         let xmp_ranges: Vec<_> = layout
             .items_of(ItemKind::Xmp)
@@ -692,6 +778,16 @@ impl AssetIO for AssetIoAdapter {
         C2paWriter::get_object_locations(self, input)
     }
 
+    fn container_handler(&self, asset_type: &str) -> Option<Arc<dyn ContainerHandler>> {
+        self.handler
+            .clone()
+            .filter(|_| !self.is_read_only(asset_type))
+    }
+
+    fn container_handler_for_read(&self, _asset_type: &str) -> Option<Arc<dyn ContainerHandler>> {
+        self.handler.clone()
+    }
+
     fn supported_types(&self) -> &[&str] {
         &self.types
     }
@@ -737,7 +833,8 @@ impl AssetIO for AssetIoAdapter {
         (self.container() != Some(aio::containers::c2pa::ID)).then_some(self as _)
     }
 
-    // ISO BMFF is bound by its own BMFF hash.
+    // ISO BMFF is bound by its own BMFF hash. TIFF, ID3, SVG and PDF have no
+    // named boxes to list, so they keep the data hash.
     fn asset_box_hash_ref(&self) -> Option<&dyn AssetBoxHash> {
         self.handler
             .as_ref()
@@ -747,6 +844,8 @@ impl AssetIO for AssetIoAdapter {
                     aio::containers::tiff::ID
                         | aio::containers::id3::ID
                         | aio::containers::bmff::ID
+                        | aio::containers::svg::ID
+                        | aio::containers::pdf::ID
                 )
             })
             .map(|_| self as &dyn AssetBoxHash)
@@ -764,6 +863,232 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[derive(Debug, Clone, Copy)]
+    struct PayloadContainer {
+        split_exclusion: bool,
+        extra_exclusion: bool,
+    }
+
+    impl ContainerHandler for PayloadContainer {
+        fn id(&self) -> &'static str {
+            "test-payload"
+        }
+
+        fn formats(&self) -> &[aio::container_api::FormatSpec] {
+            const FORMATS: &[aio::container_api::FormatSpec] =
+                &[aio::container_api::FormatSpec::new(
+                    "application/x-test-payload",
+                    "test-payload",
+                )];
+            FORMATS
+        }
+
+        fn parse_async(
+            self: Arc<Self>,
+            mut io: aio::container_api::Io,
+        ) -> aio::container_api::BoxFuture<'static, aio::Result<Structure>> {
+            Box::pin(async move {
+                use aio::{container_api::StructureBuilder, Name, SegmentKind};
+
+                if io.len() < 4 {
+                    return Err(aio::Error::InvalidFormat("short test asset".into()));
+                }
+                let mut builder =
+                    StructureBuilder::new(self, "application/x-test-payload", io.len());
+                builder.push_span(SegmentKind::MediaData, Name::None, 0, 4, 0)?;
+                if io.len() > 4 {
+                    let mut header = [0; 8];
+                    io.read_at(4, &mut header).await?;
+                    let len = u32::from_be_bytes(header[4..].try_into().unwrap()) as u64;
+                    if &header[..4] != b"C2PA" || len != io.len() - 12 {
+                        return Err(aio::Error::InvalidFormat("invalid test block".into()));
+                    }
+                    builder.push_item(
+                        SegmentKind::Metadata,
+                        Name::FourCC(*b"C2PA"),
+                        8,
+                        len,
+                        0,
+                        aio::container_api::ItemInfo::c2pa(),
+                    )?;
+                }
+                builder.finish()
+            })
+        }
+
+        fn write_plan_async<'f, 'a: 'f>(
+            &'f self,
+            source: &'f Structure,
+            _io: aio::container_api::Io,
+            updates: &'a Updates,
+        ) -> aio::container_api::BoxFuture<'f, aio::Result<aio::container_api::WritePlan<'a>>>
+        {
+            Box::pin(async move {
+                use aio::{
+                    container_api::{ItemInfo, MetadataUpdate, PlanBuilder},
+                    Name, SegmentId, SegmentKind,
+                };
+
+                let mut plan = PlanBuilder::new(source);
+                plan.copy_segment(SegmentId::from_index(0)?)?;
+                match updates.c2pa() {
+                    MetadataUpdate::Set(data) => {
+                        let mut header = b"C2PA".to_vec();
+                        header.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                        let id = plan.put_segment(
+                            SegmentKind::Metadata,
+                            Name::FourCC(*b"C2PA"),
+                            header,
+                            data.as_slice(),
+                            &[][..],
+                        )?;
+                        plan.item(ItemInfo::c2pa(), &[id])?;
+                    }
+                    MetadataUpdate::Keep if source.segments().len() > 1 => {
+                        plan.copy_segment(SegmentId::from_index(1)?)?;
+                        plan.carry_items(|item| item.kind() == ItemKind::C2pa);
+                    }
+                    _ => {}
+                }
+                plan.finish()
+            })
+        }
+
+        fn c2pa_data_hash_exclusions(
+            &self,
+            _structure: &Structure,
+            item: &aio::Item,
+        ) -> aio::Result<Vec<ByteRange>> {
+            let range = item.extents().next().unwrap().range();
+            if self.split_exclusion {
+                let middle = range.len() / 2;
+                return Ok(vec![
+                    range.sub(0, middle)?,
+                    range.sub(middle + 1, range.len() - middle - 1)?,
+                ]);
+            }
+            let mut ranges = vec![range];
+            if self.extra_exclusion {
+                ranges.push(ByteRange::new(0, 1)?);
+            }
+            Ok(ranges)
+        }
+    }
+
+    #[test]
+    fn custom_payload_exclusion_signs_and_validates() {
+        use std::io::Cursor;
+
+        use crate::{
+            assertions::DataHash,
+            status_tracker::StatusTracker,
+            store::Store,
+            utils::{test::test_context, test_signer::test_signer},
+            Builder, Reader, SigningAlg, ValidationState,
+        };
+
+        let context = test_context().with_io_handler(PayloadContainer {
+            split_exclusion: false,
+            extra_exclusion: false,
+        });
+        let locations = context
+            .io()
+            .object_locations("test-payload", &mut Cursor::new(b"data"))
+            .unwrap();
+        let placeholder = locations
+            .iter()
+            .find(|loc| loc.htype == ObjectType::C2pa)
+            .unwrap();
+        assert_eq!(placeholder.offset, 12);
+        assert_eq!(placeholder.length, MANIFEST_PLACEHOLDER.len() as u64);
+
+        let mut builder = Builder::from_context(test_context().with_io_handler(PayloadContainer {
+            split_exclusion: false,
+            extra_exclusion: false,
+        }))
+        .with_definition(
+            r#"{"title":"payload exclusion","claim_generator_info":[{"name":"test"}]}"#,
+        )
+        .unwrap();
+        let mut output = Cursor::new(Vec::new());
+        builder
+            .sign(
+                test_signer(SigningAlg::Ed25519).as_ref(),
+                "test-payload",
+                &mut Cursor::new(b"data"),
+                &mut output,
+            )
+            .unwrap();
+        let bytes = output.into_inner();
+        let len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as u64;
+        assert_eq!(len, bytes.len() as u64 - 12);
+
+        let store = Store::from_stream(
+            "test-payload",
+            Cursor::new(&bytes),
+            &mut StatusTracker::default(),
+            &context,
+        )
+        .unwrap();
+        let claim = store.provenance_claim().unwrap();
+        let hash = DataHash::from_assertion(claim.data_hash_assertions()[0].assertion()).unwrap();
+        let ranges = hash.exclusions.unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start(), ranges[0].length()), (12, len));
+
+        let reader = Reader::from_context(context)
+            .with_stream("test-payload", Cursor::new(&bytes))
+            .unwrap();
+        assert!(matches!(
+            reader.validation_state(),
+            ValidationState::Valid | ValidationState::Trusted
+        ));
+
+        let mut tampered = bytes.clone();
+        tampered[0] ^= 1;
+        let reader = Reader::from_context(test_context().with_io_handler(PayloadContainer {
+            split_exclusion: false,
+            extra_exclusion: false,
+        }))
+        .with_stream("test-payload", Cursor::new(tampered))
+        .unwrap();
+        assert_eq!(reader.validation_state(), ValidationState::Invalid);
+
+        let adapter = AssetIoAdapter::from_handler(Arc::new(PayloadContainer {
+            split_exclusion: false,
+            extra_exclusion: true,
+        }));
+        let mut input = Cursor::new(&bytes);
+        let structure = adapter.parse(&mut input).unwrap();
+        for locations in [
+            adapter
+                .get_object_locations(&mut Cursor::new(&bytes))
+                .unwrap(),
+            object_locations_from_structure(&structure, &mut input).unwrap(),
+        ] {
+            let location = locations
+                .iter()
+                .find(|loc| loc.htype == ObjectType::C2pa)
+                .unwrap();
+            assert_eq!((location.offset, location.length), (12, len));
+        }
+
+        let adapter = AssetIoAdapter::from_handler(Arc::new(PayloadContainer {
+            split_exclusion: true,
+            extra_exclusion: false,
+        }));
+        assert!(matches!(
+            adapter.get_object_locations(&mut Cursor::new(&bytes)),
+            Err(Error::NotImplemented(_))
+        ));
+        let mut input = Cursor::new(&bytes);
+        let structure = adapter.parse(&mut input).unwrap();
+        assert!(matches!(
+            object_locations_from_structure(&structure, &mut input),
+            Err(Error::NotImplemented(_))
+        ));
+    }
 
     #[test]
     fn non_jpeg_input_is_reported_as_invalid() {
@@ -904,12 +1229,13 @@ mod tests {
             "mov", "heic", "avif", "m4a", "c2pa",
         ] {
             assert!(
-                context.io().handler(format).is_some(),
+                context.io().container_handler(format).is_some(),
                 "{format} is served by asset-io"
             );
         }
         for format in ["jxl", "zip", "docx"] {
             assert!(context.io().handler(format).is_some(), "{format} is served");
+            assert!(context.io().container_handler(format).is_none(), "{format}");
         }
         // Read-only camera raw formats are read through the TIFF container.
         assert!(context.io().handler("arw").is_some());

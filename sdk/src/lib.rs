@@ -53,7 +53,7 @@
 //! ## Reading a manifest using Context, Settings, and trust list
 //!
 //! Download the official [C2PA trust list](https://opensource.contentauthenticity.org/docs/conformance/trust-lists) PEM and
-//! point `trust.trust_anchors` to its contents.
+//! add its contents to `trust.anchors`.
 //!
 //! ```no_run
 //! use c2pa::{settings::Settings, Context, Reader, Result};
@@ -65,7 +65,10 @@
 //!     let trust_pem = std::fs::read_to_string("path/to/C2PA-TRUST-LIST.pem")?;
 //!
 //!     // Build Settings enabling certificate trust verification against the C2PA trust anchors.
-//!     let settings = Settings::new().with_value("trust.trust_anchors", trust_pem)?;
+//!     let settings = Settings::new().with_value(
+//!         "trust.anchors",
+//!         serde_json::json!([{ "trust_anchors": trust_pem, "trust_kind": "manifest" }]),
+//!     )?;
 //!
 //!     // Create a Context with these settings and read an asset.
 //!     let context = Context::new().with_settings(settings)?;
@@ -213,6 +216,7 @@ pub mod dynamic_assertion;
 pub mod http;
 
 /// The `identity` module provides support for the [CAWG identity assertion](https://cawg.io/identity).
+#[doc(hidden)]
 pub mod identity;
 
 /// The `jumbf_io` module contains the definitions for the JUMBF data in assets.

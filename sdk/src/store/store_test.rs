@@ -2019,10 +2019,11 @@ fn test_update_manifest_v1() {
     // create a new update manifest
     let mut claim = Claim::new("adobe unit test", Some("update_manifest"), 1);
     output_stream.rewind().unwrap();
-    let mut new_store = Store::load_ingredient_to_claim(
-        &mut claim,
-        &load_jumbf_from_stream(format, &mut output_stream).unwrap(),
-        None,
+    let ingredient_bytes = load_jumbf_from_stream(format, &mut output_stream).unwrap();
+    Store::load_ingredient_to_claim(&mut claim, &ingredient_bytes, None, &context).unwrap();
+    let mut new_store = Store::from_jumbf_with_context(
+        &ingredient_bytes,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
         &context,
     )
     .unwrap();
@@ -2102,10 +2103,11 @@ fn test_bad_update_manifest_v1() {
     // create a new update manifest
     let mut claim = Claim::new("adobe unit test", Some("update_manifest"), 1);
     output_stream.rewind().unwrap();
-    let mut new_store = Store::load_ingredient_to_claim(
-        &mut claim,
-        &load_jumbf_from_stream(format, &mut output_stream).unwrap(),
-        None,
+    let ingredient_bytes = load_jumbf_from_stream(format, &mut output_stream).unwrap();
+    Store::load_ingredient_to_claim(&mut claim, &ingredient_bytes, None, &context).unwrap();
+    let mut new_store = Store::from_jumbf_with_context(
+        &ingredient_bytes,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
         &context,
     )
     .unwrap();
@@ -2178,8 +2180,13 @@ fn test_update_manifest_v2() {
     ingredient_stream.rewind().unwrap();
     let (manifest_bytes, _) =
         Store::load_jumbf_from_stream(format, &mut ingredient_stream, &context).unwrap();
-    let mut new_store =
-        Store::load_ingredient_to_claim(&mut claim, &manifest_bytes, None, &context).unwrap();
+    Store::load_ingredient_to_claim(&mut claim, &manifest_bytes, None, &context).unwrap();
+    let mut new_store = Store::from_jumbf_with_context(
+        &manifest_bytes,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
+        &context,
+    )
+    .unwrap();
 
     let ingredient_hashes = new_store.get_manifest_box_hashes(pc);
     let parent_hashed_uri = HashedUri::new(
@@ -2788,10 +2795,16 @@ fn test_ingredient_conflict_with_current_manifest() {
     let (manifest_bytes, _) =
         Store::load_jumbf_from_stream(format, &mut Cursor::new(ingredient_vec.clone()), &context)
             .unwrap();
-    let mut redacted_store = Store::load_ingredient_to_claim(
+    Store::load_ingredient_to_claim(
         &mut claim,
         &manifest_bytes,
         Some(vec![redacted_uri.clone()]),
+        &context,
+    )
+    .unwrap();
+    let mut redacted_store = Store::from_jumbf_with_context(
+        &manifest_bytes,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
         &context,
     )
     .unwrap();
@@ -3004,23 +3017,46 @@ fn test_ingredient_labels_versioned_on_conflict() {
     claim.add_claim_generator_info(ClaimGeneratorInfo::new("outer"));
 
     // No conflict on this load...
-    Store::load_ingredient_to_claim(&mut claim, &bytes_a, None, &context).unwrap();
-    // First conflict happens at this load.
-    Store::load_ingredient_to_claim(&mut claim, &bytes_b, None, &context).unwrap();
-    // This is the second conflict.
-    Store::load_ingredient_to_claim(&mut claim, &bytes_c, None, &context).unwrap();
+    let store_a_label =
+        Store::load_ingredient_to_claim(&mut claim, &bytes_a, None, &context).unwrap();
+    let store_a_expected_label = shared_label;
+    assert_eq!(store_a_label, store_a_expected_label);
 
-    let keys: Vec<&String> = claim.claim_ingredient_store().keys().collect();
-    let has = |label: &str| keys.iter().any(|k| k.as_str() == label);
-    assert!(has(shared_label));
-    // Verifies conflict resolution labelling
-    assert!(
-        has(&format!("{shared_label}::1_1")),
-        "on first conflict, relabel should have version 1, got: {keys:?}"
+    // First conflict happens at this load.
+    let store_b_label =
+        Store::load_ingredient_to_claim(&mut claim, &bytes_b, None, &context).unwrap();
+    let store_b_expected_label = format!("{shared_label}::1_1");
+    assert_eq!(store_b_label, store_b_expected_label);
+
+    // This is the second conflict.
+    let store_c_label =
+        Store::load_ingredient_to_claim(&mut claim, &bytes_c, None, &context).unwrap();
+    let store_c_expected_label = format!("{shared_label}::2_1");
+    assert_eq!(store_c_label, store_c_expected_label);
+
+    let signature_in_claim = |label: &str| {
+        claim
+            .claim_ingredient(label)
+            .unwrap()
+            .signature_val()
+            .clone()
+    };
+    let signature_in_bytes = |bytes: &[u8]| {
+        let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+        let store = Store::from_jumbf_with_context(bytes, &mut report, &context).unwrap();
+        store.provenance_claim().unwrap().signature_val().clone()
+    };
+    assert_eq!(
+        signature_in_claim(store_a_expected_label),
+        signature_in_bytes(&bytes_a)
     );
-    assert!(
-        has(&format!("{shared_label}::2_1")),
-        "second conflict should relabel to version 2, got: {keys:?}"
+    assert_eq!(
+        signature_in_claim(&store_b_expected_label),
+        signature_in_bytes(&bytes_b)
+    );
+    assert_eq!(
+        signature_in_claim(&store_c_expected_label),
+        signature_in_bytes(&bytes_c)
     );
 }
 
@@ -3078,10 +3114,16 @@ fn test_ingredient_conflict_with_incoming_manifest() {
         Store::load_jumbf_from_stream(format, &mut Cursor::new(ingredient_vec.clone()), &context)
             .unwrap();
 
-    let mut redacted_store = Store::load_ingredient_to_claim(
+    Store::load_ingredient_to_claim(
         &mut claim,
         &manifest_bytes,
         Some(vec![redacted_uri]),
+        &context,
+    )
+    .unwrap();
+    let mut redacted_store = Store::from_jumbf_with_context(
+        &manifest_bytes,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
         &context,
     )
     .unwrap();
@@ -3238,10 +3280,16 @@ fn test_ingredient_conflicting_redactions_to_same_manifest() {
 
     output_stream.rewind().unwrap();
     let ingredient_vec = load_jumbf_from_stream(format, &mut output_stream).unwrap();
-    let mut redacted_store = Store::load_ingredient_to_claim(
+    Store::load_ingredient_to_claim(
         &mut claim,
         &ingredient_vec,
         Some(vec![redacted_uri]),
+        &context,
+    )
+    .unwrap();
+    let mut redacted_store = Store::from_jumbf_with_context(
+        &ingredient_vec,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
         &context,
     )
     .unwrap();
@@ -3322,10 +3370,16 @@ fn test_ingredient_conflicting_redactions_to_same_manifest() {
     // created redacted uri
     let redacted_uri2 = to_assertion_uri(pc.label(), TEST_USER_ASSERTION);
 
-    let mut redacted_store2 = Store::load_ingredient_to_claim(
+    Store::load_ingredient_to_claim(
         &mut claim2,
         &ingredient_vec,
         Some(vec![redacted_uri2]),
+        &context,
+    )
+    .unwrap();
+    let mut redacted_store2 = Store::from_jumbf_with_context(
+        &ingredient_vec,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
         &context,
     )
     .unwrap();
@@ -4144,9 +4198,10 @@ fn external_manifest_test(file_name: &str) {
 
         // load the jumbf back into a store
         let mut asset_reader = std::fs::File::open(&setup.output_path).unwrap();
-        let ext_ref = crate::utils::xmp_inmemory_utils::XmpInfo::from_source(
+        let ext_ref = crate::utils::xmp_inmemory_utils::XmpInfo::from_source_with_context(
             &mut asset_reader,
             setup.extension(),
+            &context,
         )
         .provenance
         .unwrap();
@@ -4226,10 +4281,13 @@ fn test_user_guid_external_manifest_embedded() {
     let output_data = output_stream.get_ref().clone();
     let mut output_reader = Cursor::new(output_data);
 
-    let ext_ref =
-        crate::utils::xmp_inmemory_utils::XmpInfo::from_source(&mut output_reader, format)
-            .provenance
-            .unwrap();
+    let ext_ref = crate::utils::xmp_inmemory_utils::XmpInfo::from_source_with_context(
+        &mut output_reader,
+        format,
+        &context,
+    )
+    .provenance
+    .unwrap();
 
     assert_eq!(ext_ref, url_string);
 
@@ -4518,6 +4576,61 @@ fn test_boxhash_embeddable_manifest() {
         Store::from_stream("image/jpeg", &mut out_stream, &mut report, &context).unwrap();
 
     assert!(!report.has_any_error());
+}
+
+#[test]
+fn test_dynamic_assertion_placeholder_reserves_exact_size() {
+    #[derive(Debug)]
+    struct ReservedAssertion(usize);
+
+    impl DynamicAssertion for ReservedAssertion {
+        fn label(&self) -> String {
+            "com.example.reserved".to_string()
+        }
+
+        fn reserve_size(&self) -> Result<usize> {
+            Ok(self.0)
+        }
+
+        fn content(
+            &self,
+            _label: &str,
+            _size: Option<usize>,
+            _claim: &PartialClaim,
+        ) -> Result<DynamicAssertionContent> {
+            Err(Error::NotImplemented("placeholder-only test".into()))
+        }
+    }
+
+    for size in [
+        0, 1, 2, 23, 24, 25, 26, 255, 256, 257, 258, 259, 65_535, 65_536, 65_537, 65_538, 65_539,
+        65_540,
+    ] {
+        let mut store = Store::from_context(&Context::new());
+        store.commit_claim(Claim::new("test", None, 1)).unwrap();
+        let assertions: Vec<Box<dyn DynamicAssertion>> = vec![Box::new(ReservedAssertion(size))];
+        let result = store.add_dynamic_assertion_placeholders(&assertions);
+        if size == 0 {
+            assert!(matches!(result, Err(Error::BadParam(_))));
+            continue;
+        }
+        result.expect("reserve dynamic assertion placeholder");
+        let claim = store.provenance_claim().unwrap();
+        let placeholder = claim
+            .claim_assertion_store()
+            .last()
+            .unwrap()
+            .assertion()
+            .data();
+        assert_eq!(placeholder.len(), size, "reserve size {size}");
+    }
+    let mut store = Store::from_context(&Context::new());
+    store.commit_claim(Claim::new("test", None, 1)).unwrap();
+    let assertions: Vec<Box<dyn DynamicAssertion>> = vec![Box::new(ReservedAssertion(usize::MAX))];
+    assert!(matches!(
+        store.add_dynamic_assertion_placeholders(&assertions),
+        Err(Error::BadParam(_))
+    ));
 }
 
 #[test]
@@ -5717,8 +5830,13 @@ fn test_redacted_ingredient_assertion_removes_claim() {
 
     let (m1_jumbf, _) =
         Store::load_jumbf_from_stream(format, &mut Cursor::new(m1_vec.clone()), &context).unwrap();
-    let mut m2_store =
-        Store::load_ingredient_to_claim(&mut m2_claim, &m1_jumbf, None, &context).unwrap();
+    Store::load_ingredient_to_claim(&mut m2_claim, &m1_jumbf, None, &context).unwrap();
+    let mut m2_store = Store::from_jumbf_with_context(
+        &m1_jumbf,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
+        &context,
+    )
+    .unwrap();
 
     let m1_hashes = m1_store_loaded.get_manifest_box_hashes(m1_pc);
     let parent_uri = HashedUri::new(
@@ -6618,8 +6736,13 @@ fn build_asset_with_input_to_ingredient(corrupt_hash: bool) -> (&'static str, Ve
 
     let (m1_jumbf, _) =
         Store::load_jumbf_from_stream(format, &mut Cursor::new(m1_vec.clone()), &context).unwrap();
-    let mut m2_store =
-        Store::load_ingredient_to_claim(&mut m2_claim, &m1_jumbf, None, &context).unwrap();
+    Store::load_ingredient_to_claim(&mut m2_claim, &m1_jumbf, None, &context).unwrap();
+    let mut m2_store = Store::from_jumbf_with_context(
+        &m1_jumbf,
+        &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
+        &context,
+    )
+    .unwrap();
 
     let m1_hashes = m1_store_loaded.get_manifest_box_hashes(m1_pc);
     let mut manifest_box_hash = m1_hashes.manifest_box_hash.clone();
@@ -6821,8 +6944,13 @@ fn test_shared_ingredient_inputto_graph_verified_once() {
         let (prev_jumbf, _) =
             Store::load_jumbf_from_stream(format, &mut Cursor::new(prev_vec), &build_context)
                 .unwrap();
-        let mut store =
-            Store::load_ingredient_to_claim(&mut claim, &prev_jumbf, None, &build_context).unwrap();
+        Store::load_ingredient_to_claim(&mut claim, &prev_jumbf, None, &build_context).unwrap();
+        let mut store = Store::from_jumbf_with_context(
+            &prev_jumbf,
+            &mut StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError),
+            &build_context,
+        )
+        .unwrap();
 
         for _ in 0..2 {
             let parent_uri = HashedUri::new(

@@ -242,6 +242,170 @@ fn test_builder_sidecar_only() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[cfg(feature = "unstable_asset_io")]
+fn test_builder_audio_sidecar_preserves_original_bytes() -> Result<()> {
+    use id3::{Encoder, Frame, Tag, TagLike, Version};
+
+    let mp3 = include_bytes!("fixtures/sample1.mp3");
+    let tag_end = 10
+        + mp3[6..10]
+            .iter()
+            .fold(0usize, |size, byte| (size << 7) | usize::from(*byte));
+    let retag = |version, padding| {
+        let mut tag = Tag::new();
+        tag.add_frame(Frame::text("TIT2", "Example title"));
+        let mut encoder = Encoder::new().version(version);
+        if let Some(padding) = padding {
+            encoder = encoder.padding(padding);
+        }
+        let mut bytes = Vec::new();
+        encoder
+            .encode(&tag, &mut bytes)
+            .expect("encode fixture tag");
+        bytes.extend_from_slice(&mp3[tag_end..]);
+        bytes
+    };
+    let cases = [
+        ("MP3 ID3v2.4", "audio/mpeg", mp3.to_vec()),
+        ("MP3 ID3v2.3", "audio/mpeg", retag(Version::Id3v23, None)),
+        (
+            "MP3 ID3v2.4 with padding",
+            "audio/mpeg",
+            retag(Version::Id3v24, Some(1024)),
+        ),
+        (
+            "FLAC without ID3",
+            "audio/flac",
+            include_bytes!("fixtures/sample1.flac").to_vec(),
+        ),
+        (
+            "WAV control",
+            "audio/wav",
+            include_bytes!("fixtures/sample1.wav").to_vec(),
+        ),
+    ];
+    let context = test_context().into_shared();
+    for (name, format, input) in cases {
+        let mut builder = Builder::from_shared_context(&context);
+        builder.set_intent(BuilderIntent::Create(
+            c2pa::DigitalSourceType::DigitalCapture,
+        ));
+        builder.set_no_embed(true);
+        let mut output = Cursor::new(Vec::new());
+        let sidecar = builder.sign(
+            context.signer()?,
+            format,
+            &mut Cursor::new(&input),
+            &mut output,
+        )?;
+        println!(
+            "{name}: input {} bytes, output {} bytes, identical: {}",
+            input.len(),
+            output.get_ref().len(),
+            input == *output.get_ref()
+        );
+        assert!(input == *output.get_ref(), "{name}: output changed");
+        for (asset_name, asset) in [
+            ("original", input.as_slice()),
+            ("output", output.get_ref().as_slice()),
+        ] {
+            let reader = Reader::from_shared_context(&context).with_manifest_data_and_stream(
+                &sidecar,
+                format,
+                Cursor::new(asset),
+            )?;
+            let results = format!("{:?}", reader.validation_results());
+            assert!(
+                results.contains(validation_status::ASSERTION_DATAHASH_MATCH),
+                "{name}/{asset_name}: missing data hash match: {results}"
+            );
+            assert_ne!(
+                reader.validation_state(),
+                ValidationState::Invalid,
+                "{name}/{asset_name}: {results}"
+            );
+            println!("{name}/{asset_name}: assertion.dataHash.match");
+        }
+    }
+    Ok(())
+}
+
+// A TIFF signed with a signed JPEG as an ingredient keeps the ingredient's own
+// manifest and validates, for single-page, large and multi-page files and for each
+// way of naming the format. Thumbnails are off: they are irrelevant here and decoding
+// the TIFFs in a debug build makes each signing take seconds.
+#[test]
+fn test_builder_tiff_with_signed_ingredient() -> Result<()> {
+    let context = test_context()
+        .with_settings_value("builder.thumbnail.enabled", false)?
+        .into_shared();
+
+    let mut builder = Builder::from_shared_context(&context);
+    builder.set_intent(BuilderIntent::Create(
+        c2pa::DigitalSourceType::DigitalCreation,
+    ));
+    let mut ingredient = Cursor::new(Vec::new());
+    builder.sign(
+        context.signer()?,
+        "image/jpeg",
+        &mut Cursor::new(include_bytes!("fixtures/IMG_0003.jpg")),
+        &mut ingredient,
+    )?;
+    let ingredient_label = Reader::from_shared_context(&context)
+        .with_stream("image/jpeg", &mut ingredient)?
+        .active_label()
+        .unwrap()
+        .to_owned();
+
+    let fixtures: [(&str, &[u8]); 3] = [
+        ("TUSCANY.TIF", include_bytes!("fixtures/TUSCANY.TIF")),
+        ("test.tiff", include_bytes!("fixtures/test.tiff")),
+        ("MultiPage.tif", include_bytes!("fixtures/MultiPage.tif")),
+    ];
+    for (name, bytes) in fixtures {
+        for format in ["tif", "tiff", "image/tiff"] {
+            ingredient.rewind()?;
+            let mut builder = Builder::from_shared_context(&context);
+            builder.set_intent(BuilderIntent::Edit);
+            builder.add_ingredient_from_stream(
+                serde_json::json!({ "title": "Signed JPEG ingredient" }).to_string(),
+                "image/jpeg",
+                &mut ingredient,
+            )?;
+            let mut dest = Cursor::new(Vec::new());
+            builder.sign(
+                context.signer()?,
+                format,
+                &mut Cursor::new(bytes),
+                &mut dest,
+            )?;
+
+            dest.rewind()?;
+            let reader = Reader::from_shared_context(&context).with_stream(format, &mut dest)?;
+            let active = reader.active_manifest().unwrap();
+            assert!(
+                active
+                    .ingredients()
+                    .iter()
+                    .any(|i| i.active_manifest() == Some(ingredient_label.as_str())),
+                "{name}/{format}: missing signed ingredient reference"
+            );
+            assert!(
+                reader.manifests().contains_key(&ingredient_label),
+                "{name}/{format}: missing ingredient manifest"
+            );
+            assert_ne!(
+                reader.validation_state(),
+                ValidationState::Invalid,
+                "{name}/{format}: {:?}",
+                reader.validation_results()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[cfg(feature = "file_io")]
