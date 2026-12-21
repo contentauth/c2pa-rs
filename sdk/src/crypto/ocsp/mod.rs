@@ -323,7 +323,7 @@ pub(crate) enum OcspError {
 pub(crate) mod asn1;
 mod fetch;
 
-pub(crate) use fetch::{fetch_ocsp_response, fetch_ocsp_response_async};
+pub(crate) use fetch::{fetch_ocsp_response_with_budget, fetch_ocsp_response_with_budget_async};
 
 #[cfg(test)]
 pub(crate) mod test_responder;

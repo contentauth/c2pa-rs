@@ -43,6 +43,10 @@ pub enum AcquisitionError {
     /// Strict request encoding failed.
     #[error(transparent)]
     Request(#[from] ocsp::RequestError),
+
+    /// Host policy stopped acquisition before another HTTP request.
+    #[error("OCSP request limit reached")]
+    RequestLimitReached,
 }
 
 /// A host-side failure, without potentially sensitive transport diagnostics.
@@ -53,6 +57,9 @@ pub enum FetchFailure {
 
     /// Body size exceeded the limit; try the next responder.
     ResponseTooLarge,
+
+    /// Host policy prohibits further requests; do not try another responder.
+    RequestLimitReached,
 }
 
 /// An external operation required by acquisition.
@@ -242,6 +249,9 @@ async fn acquire_response(
             Ok(response) => return Ok(Some(UnverifiedOcspResponse(response.into_body()))),
             Err(FetchFailure::ResponseTooLarge) => continue,
             Err(FetchFailure::Transport) => return Ok(None),
+            Err(FetchFailure::RequestLimitReached) => {
+                return Err(AcquisitionError::RequestLimitReached);
+            }
         }
     }
 
@@ -386,6 +396,23 @@ mod tests {
             ],
             "request/base64+".into(),
         )
+    }
+
+    #[test]
+    fn request_limit_is_distinct_from_unavailable_and_stops_fallback() {
+        let mut workflow = workflow();
+        permit(&mut workflow, 1);
+        reply(
+            &mut workflow,
+            AcquisitionReply::Http(Err(FetchFailure::RequestLimitReached)),
+        );
+
+        assert!(matches!(
+            workflow.advance(),
+            Err(AcquisitionError::RequestLimitReached)
+        ));
+        assert!(workflow.outstanding_requests().is_empty());
+        assert!(workflow.finish().is_err());
     }
 
     fn reply(workflow: &mut AcquisitionWorkflow, reply: AcquisitionReply) {

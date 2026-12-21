@@ -720,6 +720,14 @@ pub struct Verify {
     ///
     /// [`CertificateStatus`]: https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#certificate_status_assertion
     pub ocsp_fetch_should_override: bool,
+
+    /// Maximum HTTP requests for one online OCSP chain check, shared by issuing
+    /// CAs, the leaf, and fallback responders. The default is 16. Zero disables
+    /// requests. Exhaustion is informational unavailable evidence, not proof of
+    /// revocation or non-revocation; embedded evidence can still be checked.
+    /// Counts resolver calls, not resolver-internal redirects or retries.
+    pub max_ocsp_requests: usize,
+
     /// Whether to fetch remote manifests in the following scenarios:
     /// - Constructing a [`Reader`]
     /// - Adding an [`Ingredient`] to the [`Builder`]
@@ -768,6 +776,7 @@ impl Default for Verify {
             verify_timestamp_trust: !cfg!(test), // verify timestamp trust unless in test mode
             ocsp_fetch: false,
             ocsp_fetch_should_override: false,
+            max_ocsp_requests: 16,
             remote_manifest_fetch: true,
             max_manifest_response_size: DEFAULT_MAX_MANIFEST_RESPONSE_SIZE,
             skip_ingredient_conflict_resolution: false,
@@ -1540,6 +1549,40 @@ pub mod tests {
         ] {
             assert!(Settings::new()
                 .with_value("core.http_request_timeout_in_ms", value)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn test_max_ocsp_requests_configuration() {
+        let old_json = r#"{"verify":{"ocsp_fetch":true}}"#;
+        assert_eq!(
+            Settings::new()
+                .with_json(old_json)
+                .unwrap()
+                .verify
+                .max_ocsp_requests,
+            16
+        );
+
+        for limit in [0usize, 1, 32] {
+            let settings = Settings::new()
+                .with_value("verify.max_ocsp_requests", limit)
+                .unwrap();
+            let json = serde_json::to_string(&settings).unwrap();
+            assert_eq!(
+                Settings::new()
+                    .with_json(&json)
+                    .unwrap()
+                    .verify
+                    .max_ocsp_requests,
+                limit
+            );
+        }
+
+        for value in [serde_json::json!(-1), serde_json::json!("unlimited")] {
+            assert!(Settings::new()
+                .with_value("verify.max_ocsp_requests", value)
                 .is_err());
         }
     }

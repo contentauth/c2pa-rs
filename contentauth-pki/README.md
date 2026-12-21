@@ -32,7 +32,22 @@ revocation verdict after checking signatures, issuer binding, responder
 authorization, trust, and time. A missing CA response continues; an accepted
 revoked CA stops before the leaf. The final self-signed anchor has no in-chain
 issuer and is not fetched. Cancelling one acquisition remains no response, not
-global workflow cancellation. `Context`, HTTP/body I/O, SDK settings, policy,
+global workflow cancellation. Empty and singleton chains complete without a
+fetch. The original DER collection supplies the chain length without eagerly
+parsing unused certificates or changing SDK compatibility error precedence.
+
+The SDK shares `verify.max_ocsp_requests` (default 16) across all CA, leaf, and
+fallback-responder HTTP requests for one chain check. A zero allowance prevents
+all requests. The host signals a typed request-limit result to acquisition and
+checking, stopping further traversal without asserting revocation or
+non-revocation. It reports the local limit as informational unavailable evidence:
+`signingCredential.ocsp.inaccessible`, with an explicit request-limit diagnostic.
+Embedded evidence remains eligible under the existing source-precedence policy;
+accepted revocation still stops checking. The allowance counts requests issued
+to the host resolver; any resolver-internal redirects or retries remain
+transport-owned.
+
+`Context`, HTTP/body I/O, SDK settings, policy,
 diagnostics, and final response objects remain SDK-owned. Neither workflow adds
 retries or concurrency, or changes supplied-issuer and fallback selection rules.
 

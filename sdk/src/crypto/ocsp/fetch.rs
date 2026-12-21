@@ -17,7 +17,9 @@ use async_generic::async_generic;
 #[cfg(test)]
 use contentauth_pki::ocsp;
 use contentauth_pki::{
-    ocsp::acquisition::{acquire, AcquisitionReply, AcquisitionRequest, FetchFailure},
+    ocsp::acquisition::{
+        acquire, AcquisitionError, AcquisitionReply, AcquisitionRequest, FetchFailure,
+    },
     sdk_compat::parse_certificate,
     MAX_RESPONSE_BYTES,
 };
@@ -154,28 +156,76 @@ fn legacy_ocsp_responders(certs: &[Vec<u8>], subject_index: usize) -> Option<Vec
     }
 }
 
-/// Retrieve an OCSP response for the certificate at `subject_index` if available.
-///
-/// Checks for an OCSP responder in that certificate's AIA extension. If found,
-/// it will attempt to retrieve the raw DER-encoded OCSP response.
-///
-/// Both fetch APIs accept at most 1,000,000 body bytes, ignoring `Content-Length`.
-/// They consume at most one extra byte to detect overflow and try the next AIA
-/// responder on overflow. SDK response-vector capacity requests are bounded by
-/// that budget, plus an 8192-byte stack read buffer. This does not bound buffering
-/// performed by the HTTP resolver before it returns the body.
+#[cfg(test)]
 #[async_generic]
-pub(crate) fn fetch_ocsp_response(
+fn fetch_ocsp_response(
     certs: &[Vec<u8>],
     subject_index: usize,
     context: &Context,
 ) -> Option<Vec<u8>> {
-    let subject = parse_certificate(certs.get(subject_index)?).ok()?;
-    let mut workflow = match acquire(&subject, certs.get(subject_index + 1)?) {
+    let mut remaining_requests = context.settings().verify.max_ocsp_requests;
+
+    let result = if _sync {
+        fetch_ocsp_response_with_budget(certs, subject_index, context, &mut remaining_requests)
+    } else {
+        fetch_ocsp_response_with_budget_async(
+            certs,
+            subject_index,
+            context,
+            &mut remaining_requests,
+        )
+        .await
+    };
+
+    match result {
+        Ok(response) => response,
+        Err(_) => {
+            log::debug!("OCSP acquisition stopped at the configured request limit");
+            None
+        }
+    }
+}
+
+/// Local resource-policy exhaustion, not a certificate validity verdict.
+#[derive(Debug)]
+pub(crate) struct OcspRequestLimitReached;
+
+/// Drive acquisition against the remaining chain-wide HTTP request allowance.
+///
+/// Checks this subject's AIA extension and retrieves raw DER bytes, without
+/// implying validity. Both fetch APIs accept at most 1,000,000 body bytes,
+/// ignoring `Content-Length`. They consume at most one extra byte to detect
+/// overflow and try the next AIA responder on overflow. SDK response-vector
+/// capacity requests are bounded by that budget, plus an 8192-byte stack read
+/// buffer. This does not bound buffering inside the HTTP resolver.
+#[async_generic]
+pub(crate) fn fetch_ocsp_response_with_budget(
+    certs: &[Vec<u8>],
+    subject_index: usize,
+    context: &Context,
+    remaining_requests: &mut usize,
+) -> Result<Option<Vec<u8>>, OcspRequestLimitReached> {
+    if *remaining_requests == 0 {
+        return Err(OcspRequestLimitReached);
+    }
+
+    let Some(subject_der) = certs.get(subject_index) else {
+        return Ok(None);
+    };
+
+    let Some(issuer_der) = certs.get(subject_index + 1) else {
+        return Ok(None);
+    };
+
+    let Ok(subject) = parse_certificate(subject_der) else {
+        return Ok(None);
+    };
+
+    let mut workflow = match acquire(&subject, issuer_der) {
         Ok(workflow) => workflow,
         Err(error) => {
             log::debug!("Could not prepare OCSP acquisition: {error}");
-            return None;
+            return Ok(None);
         }
     };
 
@@ -183,23 +233,26 @@ pub(crate) fn fetch_ocsp_response(
         match workflow.advance() {
             Ok(Step::Complete) => {
                 return match workflow.finish() {
-                    Ok(response) => response.map(|response| response.into_der()),
+                    Ok(response) => Ok(response.map(|response| response.into_der())),
                     Err(error) => {
                         log::error!("OCSP acquisition workflow failed: {error}");
-                        None
+                        Ok(None)
                     }
                 };
             }
             Ok(Step::AwaitHost) => {}
+            Err(AcquisitionError::RequestLimitReached) => {
+                return Err(OcspRequestLimitReached);
+            }
             result => {
                 log::error!("Unexpected OCSP acquisition workflow step: {result:?}");
-                return None;
+                return Ok(None);
             }
         }
 
         let Some(operation) = workflow.outstanding_requests().first() else {
             log::error!("OCSP acquisition workflow has no host request");
-            return None;
+            return Ok(None);
         };
 
         let id = operation.id;
@@ -210,46 +263,53 @@ pub(crate) fn fetch_ocsp_response(
                     .is_ok(),
             ),
             AcquisitionRequest::HttpGet(request) => {
-                let mut request = request.clone();
-                request
-                    .extensions_mut()
-                    .insert(MaxResponseBodySize(MAX_OCSP_RESPONSE_SIZE as u64));
-
-                let response = if _sync {
-                    context.resolver().http_resolve(request)
+                if *remaining_requests == 0 {
+                    AcquisitionReply::Http(Err(FetchFailure::RequestLimitReached))
                 } else {
-                    context.resolver_async().http_resolve_async(request).await
-                };
+                    *remaining_requests -= 1;
 
-                let response = response.and_then(|response| {
-                    let (parts, body) = response.into_parts();
-                    let bytes = if parts.status == 200 {
-                        read_ocsp_response(body)?
+                    let mut request = request.clone();
+                    request
+                        .extensions_mut()
+                        .insert(MaxResponseBodySize(MAX_OCSP_RESPONSE_SIZE as u64));
+
+                    let response = if _sync {
+                        context.resolver().http_resolve(request)
                     } else {
-                        Vec::new()
+                        context.resolver_async().http_resolve_async(request).await
                     };
 
-                    Ok(http::Response::from_parts(parts, bytes))
-                });
+                    let response = response.and_then(|response| {
+                        let (parts, body) = response.into_parts();
+                        let bytes = if parts.status == 200 {
+                            read_ocsp_response(body)?
+                        } else {
+                            Vec::new()
+                        };
 
-                AcquisitionReply::Http(response.map_err(|error| match error {
-                    HttpResolverError::ResponseTooLarge => {
-                        log::warn!(
-                            "OCSP response exceeds the {MAX_OCSP_RESPONSE_SIZE}-byte fetch limit"
-                        );
-                        FetchFailure::ResponseTooLarge
-                    }
-                    error => {
-                        log::debug!("Could not fetch OCSP response: {error}");
-                        FetchFailure::Transport
-                    }
-                }))
+                        Ok(http::Response::from_parts(parts, bytes))
+                    });
+
+                    AcquisitionReply::Http(response.map_err(|error| match error {
+                        HttpResolverError::ResponseTooLarge => {
+                            log::warn!(
+                                "OCSP response exceeds the {MAX_OCSP_RESPONSE_SIZE}-byte fetch limit"
+                            );
+
+                            FetchFailure::ResponseTooLarge
+                        }
+                        error => {
+                            log::debug!("Could not fetch OCSP response: {error}");
+                            FetchFailure::Transport
+                        }
+                    }))
+                }
             }
         };
 
         if let Err(error) = workflow.fulfill(id, reply) {
             log::error!("Could not fulfill OCSP acquisition request: {error}");
-            return None;
+            return Ok(None);
         }
     }
 }
@@ -875,6 +935,10 @@ mod tests {
     }
 
     fn chain_with_two_responders() -> Vec<Vec<u8>> {
+        chain_with_responders(2)
+    }
+
+    fn chain_with_responders(count: usize) -> Vec<Vec<u8>> {
         let mut certs = ca_chain();
         let mut leaf = Certificate::from_der(&certs[0]).unwrap();
         let extension = leaf
@@ -887,12 +951,65 @@ mod tests {
             .unwrap();
 
         // Fetching parses AIA without checking the certificate's signature.
-        let mut responders = Vec::<Any>::from_der(extension.extn_value.as_bytes()).unwrap();
-        responders.push(responders[0].clone());
+        let responders = Vec::<Any>::from_der(extension.extn_value.as_bytes()).unwrap();
+        let responders = vec![responders[0].clone(); count];
         extension.extn_value = OctetString::new(responders.to_der().unwrap()).unwrap();
         certs[0] = leaf.to_der().unwrap();
-        assert_eq!(process_ocsp_responders(&certs, 0).unwrap().len(), 2);
+        assert_eq!(process_ocsp_responders(&certs, 0).unwrap().len(), count);
         certs
+    }
+
+    #[test]
+    fn request_budget_bounds_fallbacks_and_is_not_replenished_between_subjects() {
+        let certs = chain_with_responders(17);
+
+        for reply in [Reply::NonSuccess, Reply::Oversize] {
+            for limit in [0, 1, 2, 16] {
+                let (resolver, requests) = resolver(reply);
+                let context = Context::new().with_resolver(resolver);
+                let mut remaining = limit;
+                assert!(
+                    fetch_ocsp_response_with_budget(&certs, 0, &context, &mut remaining).is_err()
+                );
+
+                assert_eq!(remaining, 0);
+                assert_eq!(requests.lock().unwrap().len(), limit);
+
+                assert!(
+                    fetch_ocsp_response_with_budget(&certs, 1, &context, &mut remaining).is_err()
+                );
+
+                assert_eq!(requests.lock().unwrap().len(), limit);
+            }
+        }
+
+        let (resolver, requests) = resolver(Reply::NonSuccess);
+        let context = Context::new().with_resolver(resolver);
+        assert!(fetch_ocsp_response(&certs, 0, &context).is_none());
+        assert_eq!(requests.lock().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn final_permitted_request_can_succeed_and_cancellation_does_not_spend_budget() {
+        for cancel in [false, true] {
+            let (mut resolver, requests) = resolver(Reply::NonSuccess);
+            resolver.later_reply = Some(Reply::Bytes);
+            let context = Context::new()
+                .with_resolver(resolver)
+                .with_progress_callback(move |_, _, _| !cancel);
+            let mut remaining = 2;
+            let response = fetch_ocsp_response_with_budget(
+                &chain_with_two_responders(),
+                0,
+                &context,
+                &mut remaining,
+            )
+            .unwrap();
+
+            assert_eq!(response, if cancel { None } else { Some(vec![1, 2, 3]) });
+            assert_eq!(remaining, if cancel { 2 } else { 0 });
+            assert_eq!(requests.lock().unwrap().len(), if cancel { 0 } else { 2 });
+        }
     }
 
     #[test]

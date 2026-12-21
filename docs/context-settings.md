@@ -385,6 +385,7 @@ Here's the `Settings` JSON with all default values:
     "verify_timestamp_trust": true,
     "ocsp_fetch": false,
     "ocsp_fetch_should_override": false,
+    "max_ocsp_requests": 16,
     "remote_manifest_fetch": true,
     "max_manifest_response_size": 10485760,
     "skip_ingredient_conflict_resolution": false,

@@ -69,6 +69,9 @@ pub enum CheckingReply {
     /// Original bytes, or no response (including cancelled acquisition).
     Fetched(Option<Vec<u8>>),
 
+    /// Host policy stopped acquisition before another HTTP request.
+    RequestLimitReached,
+
     /// Whether the host's accepted evidence identifies this subject as revoked.
     Checked {
         /// An accepted revocation verdict, not merely a parsed status.
@@ -83,6 +86,7 @@ impl fmt::Debug for CheckingReply {
                 .debug_struct("Fetched")
                 .field("body_len", &response.as_ref().map(Vec::len))
                 .finish_non_exhaustive(),
+            Self::RequestLimitReached => formatter.write_str("RequestLimitReached"),
             Self::Checked { revoked } => formatter
                 .debug_struct("Checked")
                 .field("revoked", revoked)
@@ -96,7 +100,7 @@ impl Request for CheckingRequest {
 
     fn expected_reply(&self) -> &'static str {
         match self {
-            Self::Fetch { .. } => "acquired bytes or no response",
+            Self::Fetch { .. } => "acquired bytes, no response, or request limit",
             Self::Check { .. } => "host-accepted revocation verdict",
         }
     }
@@ -105,6 +109,7 @@ impl Request for CheckingRequest {
         matches!(
             (self, reply),
             (Self::Fetch { .. }, CheckingReply::Fetched(_))
+                | (Self::Fetch { .. }, CheckingReply::RequestLimitReached)
                 | (Self::Check { .. }, CheckingReply::Checked { .. })
         )
     }
@@ -118,6 +123,12 @@ pub enum CheckingOutcome {
 
     /// The host checked the leaf; its result and diagnostics remain host-owned.
     LeafChecked,
+
+    /// Host policy stopped acquisition; no revocation verdict is implied.
+    RequestLimitReached {
+        /// Subject whose acquisition could not complete.
+        subject_index: usize,
+    },
 
     /// The host accepted an issuer revocation; no later fetch was requested.
     IssuerRevoked {
@@ -134,24 +145,43 @@ pub type CheckingWorkflow = CoroutineWorkflow<CheckingRequest, CheckingOutcome, 
 /// The host has already selected the chain and opted into this order. A missing
 /// issuer response is informational and continues; an accepted issuer revocation
 /// stops before leaf acquisition. Cancellation of one acquisition is represented
-/// as no response, not cancellation of the entire chain workflow.
-pub fn check_chain(certificate_count: usize) -> CheckingWorkflow {
+/// as no response, not cancellation of the entire chain workflow. A host request
+/// limit stops the entire workflow instead.
+///
+/// The chain is leaf-first. Fewer than two certificates cannot supply an issuer
+/// and complete without a fetch. Accepting the original DER collection avoids
+/// eagerly parsing certificates that the host's compatibility policy may not use.
+pub fn check_chain(chain: &[Vec<u8>]) -> CheckingWorkflow {
+    let certificate_count = chain.len();
+
     CoroutineWorkflow::new(move |host| async move {
-        for subject_index in (1..certificate_count.saturating_sub(1)).chain(std::iter::once(0)) {
+        if certificate_count < 2 {
+            return Ok(CheckingOutcome::LeafUnavailable);
+        }
+
+        for subject_index in (1..certificate_count - 1).chain(std::iter::once(0)) {
             host.set_phase("FetchingOCSP");
 
             let response = host
-                .ask(CheckingRequest::Fetch { subject_index }, |id, reply| {
-                    let CheckingReply::Fetched(response) = reply else {
-                        return Err(ProtocolError::ReplyMismatch {
+                .ask(
+                    CheckingRequest::Fetch { subject_index },
+                    |id, reply| match reply {
+                        CheckingReply::Fetched(response) => Ok(Ok(response)),
+                        CheckingReply::RequestLimitReached => Ok(Err(())),
+                        _ => Err(ProtocolError::ReplyMismatch {
                             id,
-                            expected: "acquired bytes or no response",
-                        });
-                    };
-
-                    Ok(response)
-                })
+                            expected: "acquired bytes, no response, or request limit",
+                        }),
+                    },
+                )
                 .await?;
+
+            let response = match response {
+                Ok(response) => response,
+                Err(()) => {
+                    return Ok(CheckingOutcome::RequestLimitReached { subject_index });
+                }
+            };
 
             let Some(response) = response else {
                 if subject_index == 0 {
@@ -202,7 +232,7 @@ mod tests {
     #[test]
     fn wrong_replies_preserve_requests_and_fail_if_host_checks_are_bypassed() {
         for check_stage in [false, true] {
-            let mut workflow = check_chain(3);
+            let mut workflow = workflow_for_length(3);
 
             if check_stage {
                 fetch(&mut workflow, 1, Some(vec![1, 2, 3]));
@@ -256,6 +286,7 @@ mod tests {
         for reply in [
             CheckingReply::Fetched(Some(secret.to_vec())),
             CheckingReply::Fetched(None),
+            CheckingReply::RequestLimitReached,
             CheckingReply::Checked { revoked: true },
         ] {
             let diagnostic = format!("{reply:?}");
@@ -275,6 +306,10 @@ mod tests {
         workflow
             .fulfill(id, CheckingReply::Fetched(response))
             .unwrap();
+    }
+
+    fn workflow_for_length(length: usize) -> CheckingWorkflow {
+        check_chain(&vec![Vec::new(); length])
     }
 
     fn check(workflow: &mut CheckingWorkflow, index: usize, revoked: bool) {
@@ -297,7 +332,7 @@ mod tests {
 
     #[test]
     fn missing_issuer_continues_and_leaf_is_checked_last() {
-        let mut workflow = check_chain(4);
+        let mut workflow = workflow_for_length(4);
         fetch(&mut workflow, 1, None);
         fetch(&mut workflow, 2, Some(vec![1, 2, 3]));
         check(&mut workflow, 2, false);
@@ -309,7 +344,7 @@ mod tests {
 
     #[test]
     fn revoked_issuer_stops_before_later_issuers_and_leaf() {
-        let mut workflow = check_chain(4);
+        let mut workflow = workflow_for_length(4);
         fetch(&mut workflow, 1, Some(vec![1, 2, 3]));
         check(&mut workflow, 1, true);
         assert_eq!(workflow.advance().unwrap(), Step::Complete);
@@ -320,12 +355,48 @@ mod tests {
     }
 
     #[test]
-    fn short_chains_still_attempt_leaf_and_report_absence() {
-        for length in 0..=2 {
-            let mut workflow = check_chain(length);
-            fetch(&mut workflow, 0, None);
+    fn chains_without_an_issuer_complete_without_fetching() {
+        for length in 0..2 {
+            let mut workflow = workflow_for_length(length);
             assert_eq!(workflow.advance().unwrap(), Step::Complete);
+            assert!(workflow.outstanding_requests().is_empty());
             assert_eq!(workflow.finish().unwrap(), CheckingOutcome::LeafUnavailable);
+        }
+
+        let mut workflow = workflow_for_length(2);
+        fetch(&mut workflow, 0, None);
+        assert_eq!(workflow.advance().unwrap(), Step::Complete);
+        assert_eq!(workflow.finish().unwrap(), CheckingOutcome::LeafUnavailable);
+    }
+
+    #[test]
+    fn request_limit_stops_before_later_certificates_without_a_verdict() {
+        for subject_index in [1, 0] {
+            let mut workflow = workflow_for_length(3);
+
+            if subject_index == 0 {
+                fetch(&mut workflow, 1, None);
+            }
+
+            assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+            let operation = &workflow.outstanding_requests()[0];
+
+            assert!(matches!(
+                operation.kind,
+                CheckingRequest::Fetch { subject_index: actual } if actual == subject_index
+            ));
+
+            let id = operation.id;
+            workflow
+                .fulfill(id, CheckingReply::RequestLimitReached)
+                .unwrap();
+
+            assert_eq!(workflow.advance().unwrap(), Step::Complete);
+            assert!(workflow.outstanding_requests().is_empty());
+            assert_eq!(
+                workflow.finish().unwrap(),
+                CheckingOutcome::RequestLimitReached { subject_index }
+            );
         }
     }
 }
