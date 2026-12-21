@@ -12,7 +12,11 @@
 // each license.
 
 use async_generic::async_generic;
-use contentauth_pki::sdk_compat::{cose::ocsp_response, parse_certificate};
+use contentauth_pki::{
+    ocsp::checking::{check_chain, CheckingOutcome, CheckingReply, CheckingRequest},
+    sdk_compat::{cose::ocsp_response, parse_certificate},
+};
+use contentauth_sans_io_core::{Step, Workflow};
 use coset::CoseSign1;
 
 use crate::{
@@ -733,24 +737,99 @@ pub(crate) fn fetch_and_check_ocsp_response(
         .map(|tst_info| tst_info.gen_time.clone().into()),
     };
 
-    // C2PA 2.4 section 15.9: a revoked issuing CA makes the credential untrusted.
-    // Query each CA against its own AIA responder (subject = certs[i], issuer =
-    // certs[i + 1]); the self-signed anchor at the end has no in-chain issuer.
-    for i in 1..certs.len().saturating_sub(1) {
-        let ca_der = if _sync {
-            crate::crypto::ocsp::fetch_ocsp_response(&certs, i, context)
-        } else {
-            crate::crypto::ocsp::fetch_ocsp_response_async(&certs, i, context).await
-        };
-        let Some(ca_der) = ca_der else {
-            continue;
+    let mut workflow = check_chain(&certs);
+    let mut remaining_requests = context.settings().verify.max_ocsp_requests;
+    let mut leaf_response = OcspResponse::default();
+    let workflow_error =
+        |error| CoseError::InternalError(format!("OCSP checking workflow: {error}"));
+
+    let outcome = loop {
+        match workflow.advance().map_err(workflow_error)? {
+            Step::Complete => break workflow.finish().map_err(workflow_error)?,
+            Step::AwaitHost => {}
+            step => {
+                return Err(CoseError::InternalError(format!(
+                    "unexpected OCSP checking workflow step: {step:?}"
+                )));
+            }
+        }
+
+        let operation = workflow.outstanding_requests().first().ok_or_else(|| {
+            CoseError::InternalError("OCSP checking workflow has no host request".into())
+        })?;
+        let id = operation.id;
+
+        let reply = match &operation.kind {
+            CheckingRequest::Fetch { subject_index } => {
+                let response = if _sync {
+                    crate::crypto::ocsp::fetch_ocsp_response_with_budget(
+                        &certs,
+                        *subject_index,
+                        context,
+                        &mut remaining_requests,
+                    )
+                } else {
+                    crate::crypto::ocsp::fetch_ocsp_response_with_budget_async(
+                        &certs,
+                        *subject_index,
+                        context,
+                        &mut remaining_requests,
+                    )
+                    .await
+                };
+
+                match response {
+                    Ok(response) => CheckingReply::Fetched(response),
+                    Err(_) => CheckingReply::RequestLimitReached,
+                }
+            }
+            CheckingRequest::Check {
+                subject_index,
+                response,
+            } => {
+                let checked = if *subject_index == 0 {
+                    validate_fetched_ocsp(response, &certs, ctp, signing_time, validation_log)
+                } else {
+                    let mut ca_log = StatusTracker::default();
+
+                    validate_fetched_ocsp(
+                        response,
+                        &certs[*subject_index..],
+                        ctp,
+                        signing_time,
+                        &mut ca_log,
+                    )
+                };
+                let revoked = checked.revoked_at.is_some();
+
+                if *subject_index == 0 {
+                    leaf_response = checked;
+                }
+
+                CheckingReply::Checked { revoked }
+            }
         };
 
-        let mut ca_log = StatusTracker::default();
-        let ca_response =
-            validate_fetched_ocsp(&ca_der, &certs[i..], ctp, signing_time, &mut ca_log);
+        workflow.fulfill(id, reply).map_err(workflow_error)?;
+    };
 
-        if ca_response.revoked_at.is_some() {
+    match outcome {
+        CheckingOutcome::RequestLimitReached { subject_index } => {
+            log_item!(
+                "",
+                format!(
+                    "OCSP acquisition for chain certificate {subject_index} stopped at the \
+                     configured {}-request limit",
+                    context.settings().verify.max_ocsp_requests
+                ),
+                "fetch_and_check_ocsp_response"
+            )
+            .validation_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE)
+            .informational(validation_log);
+
+            return Ok(OcspResponse::default());
+        }
+        CheckingOutcome::IssuerRevoked { .. } => {
             log_item!("", "issuing CA revoked", "fetch_and_check_ocsp_response")
                 .validation_status(SIGNING_CREDENTIAL_UNTRUSTED)
                 .failure_no_throw(validation_log, CertificateTrustError::CertificateNotTrusted);
@@ -759,39 +838,26 @@ pub(crate) fn fetch_and_check_ocsp_response(
                 CertificateTrustError::CertificateNotTrusted,
             ));
         }
+        CheckingOutcome::LeafUnavailable => {
+            log_item!(
+                "",
+                "signing cert not fetched".to_string(),
+                "fetch_and_check_ocsp_response"
+            )
+            .validation_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE)
+            .informational(validation_log);
+
+            return Ok(OcspResponse::default());
+        }
+        CheckingOutcome::LeafChecked => {}
     }
 
-    let ocsp_der = if _sync {
-        crate::crypto::ocsp::fetch_ocsp_response(&certs, 0, context)
-    } else {
-        crate::crypto::ocsp::fetch_ocsp_response_async(&certs, 0, context).await
-    };
-
-    let Some(ocsp_response_der) = ocsp_der else {
-        log_item!(
-            "",
-            "signing cert not fetched".to_string(),
-            "fetch_and_check_ocsp_response"
-        )
-        .validation_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE)
-        .informational(validation_log);
-
-        return Ok(OcspResponse::default());
-    };
-
-    let response = validate_fetched_ocsp(
-        &ocsp_response_der,
-        &certs,
-        ctp,
-        signing_time,
-        validation_log,
-    );
-    if response.revoked_at.is_some() {
+    if leaf_response.revoked_at.is_some() {
         return Err(CoseError::CertificateTrustError(
             CertificateTrustError::CertificateNotTrusted,
         ));
     }
-    Ok(response)
+    Ok(leaf_response)
 }
 
 /// Validate a fetched OCSP response for the certificate identified by
@@ -1294,8 +1360,86 @@ mod tests {
         }
     }
 
-    // Drives the full online path: each cert (leaf and issuing CA) is queried
-    // against its own AIA responder and the responses are processed.
+    #[c2pa_macros::c2pa_test_async]
+    async fn request_limit_is_shared_by_the_chain_and_is_informational() {
+        #[derive(Clone)]
+        struct UnavailableResolver(Arc<AtomicUsize>);
+
+        impl SyncHttpResolver for UnavailableResolver {
+            fn http_resolve(
+                &self,
+                _: Request<Vec<u8>>,
+            ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::builder()
+                    .status(404)
+                    .body(Box::new(std::io::empty()) as Box<dyn Read>)
+                    .unwrap())
+            }
+        }
+
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        impl AsyncHttpResolver for UnavailableResolver {
+            async fn http_resolve_async(
+                &self,
+                request: Request<Vec<u8>>,
+            ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+                self.http_resolve(request)
+            }
+        }
+
+        let mut chain = ca_chain();
+        let mut ca = Certificate::from_der(&chain[1]).unwrap();
+        let aia = ca
+            .tbs_certificate
+            .extensions
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|extension| extension.extn_id.to_string() == "1.3.6.1.5.5.7.1.1")
+            .unwrap();
+        let responders = Vec::<Any>::from_der(aia.extn_value.as_bytes()).unwrap();
+        aia.extn_value =
+            OctetString::new(vec![responders[0].clone(); 17].to_der().unwrap()).unwrap();
+        chain[1] = ca.to_der().unwrap();
+        let sign1 = sign1_with_x5chain(&chain);
+        let ctp = CertificateTrustPolicy::default();
+
+        for limit in [0usize, 1, 16, 18] {
+            for use_async in [false, true] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let resolver = UnavailableResolver(calls.clone());
+                let context = Context::new()
+                    .with_resolver(resolver.clone())
+                    .with_resolver_async(resolver)
+                    .with_settings_value("verify.max_ocsp_requests", limit)
+                    .unwrap();
+                let mut log = StatusTracker::default();
+                let response = if use_async {
+                    fetch_and_check_ocsp_response_async(
+                        &sign1, b"payload", &ctp, None, &mut log, &context,
+                    )
+                    .await
+                } else {
+                    fetch_and_check_ocsp_response(
+                        &sign1, b"payload", &ctp, None, &mut log, &context,
+                    )
+                }
+                .unwrap();
+
+                assert_eq!(calls.load(Ordering::SeqCst), limit);
+                assert!(response.revoked_at.is_none());
+                assert!(response.ocsp_certs.is_none());
+                assert!(log.has_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE));
+                assert!(!log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+                assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+                assert!(!log.has_any_error());
+            }
+        }
+    }
+
+    // Drives the full online path against each certificate's own responder.
     #[test]
     fn fetch_and_check_queries_leaf_and_ca() {
         struct OcspResolver;
@@ -1632,6 +1776,43 @@ mod tests {
         let good = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der").to_vec();
         let revoked =
             include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der").to_vec();
+
+        for staple in [false, true] {
+            let sign1 = sign1_with_staple(staple.then(|| revoked.clone()));
+            let assertions = vec![revoked.clone()];
+            let counter = Arc::new(AtomicUsize::new(0));
+            let context = Context::new()
+                .with_resolver(CountingSyncResolver {
+                    counter: counter.clone(),
+                    status: 200,
+                    body: good.clone(),
+                })
+                .with_settings(serde_json::json!({
+                    "verify": {
+                        "ocsp_fetch_should_override": true,
+                        "max_ocsp_requests": 0
+                    }
+                }))
+                .unwrap();
+            let mut log = StatusTracker::default();
+
+            let result = check_ocsp_status(
+                &sign1,
+                b"data",
+                OcspFetchPolicy::FetchAllowed,
+                &anchored,
+                (!staple).then_some(&assertions),
+                None,
+                &mut log,
+                &context,
+            );
+
+            assert!(result.is_err());
+            assert_eq!(counter.load(Ordering::SeqCst), 0);
+            assert!(log.has_status(SIGNING_CREDENTIAL_REVOKED));
+            assert!(!log.has_status(SIGNING_CREDENTIAL_OCSP_INACCESSIBLE));
+            assert!(!log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+        }
 
         // Case 1 (Default ocsp_fetch_should_override == false, OcspFetchPolicy::FetchAllowed, stapled response_revoked.der)
         let sign1_revoked = sign1_with_staple(Some(revoked.clone()));

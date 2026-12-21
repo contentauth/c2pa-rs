@@ -6,7 +6,7 @@ timestamp acquisition. Subsequent layers add deterministic timestamp
 cryptographic verification, X.509 certificate/profile/chain mechanics,
 deterministic OCSP responder discovery, request encoding, and signature/CertID
 verification, and certificate-backed COSE Sign1 signing mechanics and verification. Application roles,
-profile policy selection, trust, OCSP acquisition and acceptance, and COSE
+profile policy selection, trust, OCSP acceptance, and COSE
 host policy remain in the C2PA SDK.
 
 `ParsedCertificate::issuer_candidate` performs ordered, lazy, name-only issuer
@@ -17,9 +17,39 @@ time. The SDK shares fetched/stapled responder authorization while retaining
 historical credential time versus current fetched-responder time, delegated
 responder role checks, explicit-trust exceptions, and source-specific log
 commit behavior. Network transport, OCSP status windows, and source precedence
-remain SDK policy; these synchronous operations introduce no host-driven workflow.
-The SDK prepares request DER/base64 once per subject/issuer pair, preserving AIA
-order, duplicates, URL filtering, and bounded sync/async transport.
+remain SDK policy. `ocsp::acquisition::acquire` prepares request DER/base64 once
+per subject/issuer pair and yields progress/cancellation and HTTP operations
+through `contentauth-sans-io-core`. AIA order, duplicates, URL filtering, and URL
+join behavior are preserved. Non-200 and oversized replies advance to the next
+responder; transport/read failures and cancellation stop that acquisition.
+The host bounds response reads to 1,000,001 bytes, and acquisition accepts at
+most 1,000,000 bytes. It returns unchanged, **unverified** bytes, including empty
+or malformed bodies; successful acquisition never means cryptographic validity.
+
+`ocsp::checking::check_chain` yields fetch and check operations for each issuing
+CA, then the leaf. The SDK drives acquisition and supplies its existing accepted
+revocation verdict after checking signatures, issuer binding, responder
+authorization, trust, and time. A missing CA response continues; an accepted
+revoked CA stops before the leaf. The final self-signed anchor has no in-chain
+issuer and is not fetched. Cancelling one acquisition remains no response, not
+global workflow cancellation. Empty and singleton chains complete without a
+fetch. The original DER collection supplies the chain length without eagerly
+parsing unused certificates or changing SDK compatibility error precedence.
+
+The SDK shares `verify.max_ocsp_requests` (default 16) across all CA, leaf, and
+fallback-responder HTTP requests for one chain check. A zero allowance prevents
+all requests. The host signals a typed request-limit result to acquisition and
+checking, stopping further traversal without asserting revocation or
+non-revocation. It reports the local limit as informational unavailable evidence:
+`signingCredential.ocsp.inaccessible`, with an explicit request-limit diagnostic.
+Embedded evidence remains eligible under the existing source-precedence policy;
+accepted revocation still stops checking. The allowance counts requests issued
+to the host resolver; any resolver-internal redirects or retries remain
+transport-owned.
+
+`Context`, HTTP/body I/O, SDK settings, policy,
+diagnostics, and final response objects remain SDK-owned. Neither workflow adds
+retries or concurrency, or changes supplied-issuer and fallback selection rules.
 
 The OCSP consolidation also includes a bounded correctness change: when the
 credential omits its issuer, SDK fallback selection continues past same-name

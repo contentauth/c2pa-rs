@@ -32,7 +32,9 @@
 //!   Signature verification, profile validity, and anchor association are distinct
 //!   outcomes; none alone grants application trust.
 //! - **[OCSP mechanics](ocsp):** parse unverified claims, authenticate responder
-//!   signatures, and bind claims to a host-supplied leaf and issuer. Responder
+//!   signatures, and bind claims to a host-supplied leaf and issuer. Resumable
+//!   [acquisition](ocsp::acquisition) and [checking](ocsp::checking) workflows
+//!   sequence bounded responder requests and issuer-before-leaf checks. Responder
 //!   authorization, freshness, signing-time policy, and acceptance remain host-side.
 //! - **[COSE mechanics](cose):** construct certificate-backed signing headers,
 //!   encode signing inputs/envelopes, normalize host-produced signatures, and
@@ -54,12 +56,15 @@
 //! It does not establish a correct message imprint, signature validity,
 //! certificate-profile validity, or TSA trust. Use `timestamp::verification` for
 //! cryptographic checks, then apply host profile/trust policy before acceptance.
+//! OCSP acquisition checks HTTP status and body size only, returning opaque bytes.
+//! Its checking workflow sequences host checks without granting validity or trust.
 //!
 //! This crate is an unpublished experiment. Timestamp acquisition, cryptographic
 //! verification, X.509 mechanics, deterministic OCSP checks, and certificate-backed
 //! COSE signing mechanics and verification are provided.
-//! Application role/policy selection, trust reporting, OCSP acquisition and
-//! acceptance, and COSE orchestration remain host-side.
+//! OCSP acquisition and issuer-before-leaf checking are resumable workflows;
+//! application role/policy selection, trust reporting, OCSP acceptance, and
+//! COSE orchestration remain host-side.
 //! COSE is supporting machinery, not a general-purpose COSE environment.
 
 #![deny(missing_docs)]
@@ -71,6 +76,11 @@ pub mod cose;
 pub mod ocsp;
 pub mod timestamp;
 pub mod x509;
+
+/// Maximum accepted timestamp or OCSP acquisition body size, independent of
+/// `Content-Length`. Hosts must read at most this limit plus one byte to detect
+/// overflow; buffering performed by the HTTP client is outside this guarantee.
+pub const MAX_RESPONSE_BYTES: usize = 1_000_000;
 
 mod asn1;
 
