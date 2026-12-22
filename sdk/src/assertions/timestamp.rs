@@ -103,14 +103,14 @@ impl TimeStamp {
         message: &[u8],
         context: &Context,
     ) -> Result<Vec<u8>> {
-        let body = crate::crypto::time_stamp::default_timestamp_request_body(message)?;
+        let body = crate::pki::time_stamp::default_timestamp_request_body(message)?;
 
         let bytes = if _sync {
-            crate::crypto::time_stamp::default_rfc3161_request(
+            crate::pki::time_stamp::default_rfc3161_request(
                 tsa_url, headers, &body, message, context,
             )
         } else {
-            crate::crypto::time_stamp::default_rfc3161_request_async(
+            crate::pki::time_stamp::default_rfc3161_request_async(
                 tsa_url, headers, &body, message, context,
             )
             .await
@@ -122,15 +122,9 @@ impl TimeStamp {
         let mut tracker = StatusTracker::default();
 
         if _sync {
-            crate::crypto::time_stamp::verify_time_stamp(
-                &bytes,
-                message,
-                &ctp,
-                &mut tracker,
-                false,
-            )?;
+            crate::pki::time_stamp::verify_time_stamp(&bytes, message, &ctp, &mut tracker, false)?;
         } else {
-            crate::crypto::time_stamp::verify_time_stamp_async(
+            crate::pki::time_stamp::verify_time_stamp_async(
                 &bytes,
                 message,
                 &ctp,

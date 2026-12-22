@@ -44,9 +44,9 @@ use crate::{
             TrustAnchorType,
         },
         ocsp::OcspResponse,
-        time_stamp::TimeStampError,
     },
     log_item,
+    pki::time_stamp::TimeStampError,
     status_tracker::StatusTracker,
     validation_results::validation_codes::{
         ALGORITHM_UNSUPPORTED, CLAIM_SIGNATURE_OUTSIDE_VALIDITY, SIGNING_CREDENTIAL_INVALID,

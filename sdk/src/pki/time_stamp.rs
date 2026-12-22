@@ -1,4 +1,4 @@
-// Copyright 2022 Adobe. All rights reserved.
+// Copyright 2026 Adobe. All rights reserved.
 // This file is licensed to you under the Apache License,
 // Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
 // or the MIT license (http://opensource.org/licenses/MIT),
@@ -11,28 +11,617 @@
 // specific language governing permissions and limitations under
 // each license.
 
+//! Functions for working with [RFC 3161] time stamp service providers.
+//!
+//! SDK context, retry policy, trust decisions, and reporting remain here;
+//! reusable timestamp mechanics are supplied by `contentauth_pki`.
+//!
+//! # Migrating from `crypto::time_stamp`
+//!
+//! Replace `c2pa::crypto::time_stamp` imports with `c2pa::pki::time_stamp`.
+//! The old public paths directly reexport these items, preserving type identity,
+//! provider implementations, error conversions, and behavior. Those aliases are
+//! deprecated in 0.93.0 for removal in 0.94.0 (mid-March 2027).
+//! The already deprecated request-message and certificate-lookup helpers retain
+//! their separate replacement guidance below.
+//!
+//! [RFC 3161]: https://www.ietf.org/rfc/rfc3161.txt
+
+use std::time::Duration;
+
 use async_generic::async_generic;
+use async_trait::async_trait;
+use bcder::{decode::Constructed, encode::Values};
 use contentauth_pki::{
     sdk_compat::verified_timestamp_info,
-    timestamp::verification::{
-        signer_certificate_from_token, ParsedTimestamp, VerificationError, VerificationErrorKind,
-        VerificationStage,
+    timestamp::{
+        acquisition::{acquire_with_body, AcquisitionError, AcquisitionReply, AcquisitionRequest},
+        verification::{
+            signer_certificate_from_token, ParsedTimestamp, VerificationError,
+            VerificationErrorKind, VerificationStage,
+        },
     },
+    MAX_RESPONSE_BYTES,
 };
+use contentauth_sans_io_core::{CoroutineWorkflow, ProtocolError, Request, Step, Workflow};
+use http::header;
+use rand::RngExt;
+use thiserror::Error;
 
 use crate::{
+    context::Context,
     crypto::{
-        asn1::rfc3161::TstInfo,
+        asn1::rfc3161::{TimeStampReq, TstInfo},
         cose::{CertificateInput, CertificateRole, CertificateTrustPolicy, TrustAnchorType},
-        time_stamp::TimeStampError,
     },
+    http::{HttpResolverError, MaxResponseBodySize, RequestTimeout},
     log_item,
+    maybe_send_sync::MaybeSync,
     status_tracker::StatusTracker,
     validation_status::{
         TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH, TIMESTAMP_OUTSIDE_VALIDITY, TIMESTAMP_TRUSTED,
         TIMESTAMP_UNTRUSTED, TIMESTAMP_VALIDATED,
     },
 };
+
+/// Describes errors that can occur when requesting or verifying an [RFC 3161]
+/// time stamp.
+///
+/// Additional failure variants may be introduced; downstream matches must
+/// include a wildcard arm.
+///
+/// [RFC 3161]: https://www.ietf.org/rfc/rfc3161.txt
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum TimeStampError {
+    /// The time stamp uses a certificate that was not valid at the time of
+    /// signing.
+    ///
+    /// This typically occurs when the certificate is used beyond its period of
+    /// validity, but may also occur when the certificate has not yet become
+    /// valid.
+    #[error("time stamp has an expired certificate")]
+    ExpiredCertificate,
+
+    /// The time stamp in the signature did not match the signed data.
+    #[error("time stamp does not match data")]
+    InvalidData,
+
+    /// The time stamp uses an unsupported signing or hash algorithm.
+    #[error("time stamp contains an unsupported algorithm")]
+    UnsupportedAlgorithm,
+
+    /// The time stamp authority is not on trust list
+    #[error("time stamp authority is untrusted")]
+    Untrusted,
+
+    /// An error was encountered when decoding the time stamp response.
+    #[error("decode error ({0})")]
+    DecodeError(String),
+
+    /// An I/O error occurred while processing the HTTPS time stamp response.
+    #[error(transparent)]
+    IoError(#[from] std::io::Error),
+
+    /// The time stamp service did not respond with the same nonce as provided.
+    #[error("nonce mismatch")]
+    NonceMismatch,
+
+    /// The time stamp service responded with an error condition.
+    #[error("service responded with an HTTP error (status = {0}, content-type = {1:?})")]
+    HttpErrorResponse(u16, Option<String>),
+
+    /// Unable to complete the HTTPS time stamp request.
+    ///
+    /// This error should be used _only_ if no response is received from the
+    /// time stamp service. Any error response from the service should be
+    /// described using `HttpRequestError`.
+    #[error("unable to complete HTTP request ({0})")]
+    HttpConnectionError(String),
+
+    /// An unexpected internal error occurred while requesting the time stamp
+    /// response.
+    #[error("internal error ({0})")]
+    InternalError(String),
+
+    /// An error occurred while resolving the http request.
+    #[error(transparent)]
+    HttpResolverError(#[from] HttpResolverError),
+
+    /// The timestamp response exceeded the 1,000,000-byte acquisition limit.
+    #[error("timestamp response exceeds 1000000 bytes")]
+    ResponseTooLarge,
+}
+
+impl From<AcquisitionError> for TimeStampError {
+    fn from(error: AcquisitionError) -> Self {
+        match error {
+            AcquisitionError::Protocol(error) => Self::InternalError(error.to_string()),
+            AcquisitionError::InvalidRequest(error) => Self::InternalError(error),
+
+            AcquisitionError::HttpRequestError(error) => {
+                Self::HttpResolverError(HttpResolverError::Http(error))
+            }
+
+            AcquisitionError::DecodeError(error) => Self::DecodeError(error),
+
+            AcquisitionError::HttpErrorResponse(response) => {
+                let content_type = response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+
+                Self::HttpErrorResponse(response.status(), content_type)
+            }
+
+            AcquisitionError::Transport(error) => Self::HttpConnectionError(error),
+            AcquisitionError::NonceMismatch => Self::NonceMismatch,
+            AcquisitionError::ResponseTooLarge => Self::ResponseTooLarge,
+            error => {
+                Self::InternalError(format!("unrecognized timestamp acquisition error: {error}"))
+            }
+        }
+    }
+}
+
+impl From<VerificationError> for TimeStampError {
+    fn from(error: VerificationError) -> Self {
+        match error.kind {
+            VerificationErrorKind::DecodeError(message) => Self::DecodeError(message),
+
+            VerificationErrorKind::InvalidData | VerificationErrorKind::NoMatchingCertificate => {
+                Self::InvalidData
+            }
+
+            VerificationErrorKind::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
+            VerificationErrorKind::SignatureMismatch => Self::Untrusted,
+
+            kind => Self::InternalError(format!(
+                "unrecognized timestamp verification error: {kind}; stage: {:?}; {}",
+                error.stage, error.diagnostic
+            )),
+        }
+    }
+}
+
+/// A `TimeStampProvider` implementation can contact a [RFC 3161] time stamp
+/// service and generate a corresponding time stamp for a specific piece of
+/// data.
+///
+/// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
+pub trait TimeStampProvider {
+    /// Return the URL for time stamp service.
+    fn time_stamp_service_url(&self) -> Option<String> {
+        None
+    }
+
+    /// Additional request headers to pass to the time stamp service.
+    ///
+    /// IMPORTANT: You should not include the "Content-type" header here.
+    /// That is provided by default.
+    fn time_stamp_request_headers(&self) -> Option<Vec<(String, String)>> {
+        None
+    }
+
+    /// Generate the request body for the HTTPS request to the time stamp
+    /// service.
+    fn time_stamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>, TimeStampError> {
+        default_timestamp_request_body(message)
+    }
+
+    /// Request a [RFC 3161] time stamp over an arbitrary data packet.
+    ///
+    /// The default implementation will send the request to the URL
+    /// provided by [`Self::time_stamp_service_url()`], if any.
+    ///
+    /// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
+    ///
+    /// Uses the caller's resolver, network policy, and time-stamp request settings from `context`.
+    fn send_time_stamp_request(
+        &self,
+        message: &[u8],
+        context: &Context,
+    ) -> Option<Result<Vec<u8>, TimeStampError>> {
+        if let Some(url) = self.time_stamp_service_url() {
+            if let Ok(body) = self.time_stamp_request_body(message) {
+                let headers: Option<Vec<(String, String)>> = self.time_stamp_request_headers();
+
+                return Some(default_rfc3161_request(
+                    &url, headers, &body, message, context,
+                ));
+            }
+        }
+
+        None
+    }
+}
+
+/// An `AsyncTimeStampProvider` implementation can contact a [RFC 3161] time
+/// stamp service and generate a corresponding time stamp for a specific piece
+/// of data.
+///
+/// This is identical to [`TimeStampProvider`] except for performing its work
+/// asynchronously.
+///
+/// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+pub trait AsyncTimeStampProvider: MaybeSync {
+    /// Return the URL for time stamp service.
+    fn time_stamp_service_url(&self) -> Option<String> {
+        None
+    }
+
+    /// Additional request headers to pass to the time stamp service.
+    ///
+    /// IMPORTANT: You should not include the "Content-type" header here.
+    /// That is provided by default.
+    fn time_stamp_request_headers(&self) -> Option<Vec<(String, String)>> {
+        None
+    }
+
+    /// Generate the request body for the HTTPS request to the time stamp
+    /// service.
+    fn time_stamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>, TimeStampError> {
+        default_timestamp_request_body(message)
+    }
+
+    /// Request a [RFC 3161] time stamp over an arbitrary data packet.
+    ///
+    /// The default implementation will send the request to the URL
+    /// provided by [`Self::time_stamp_service_url()`], if any.
+    ///
+    /// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
+    /// Uses the caller's resolver, network policy, and timeout settings from `context`.
+    /// Request-body generation and transport failures are returned as
+    /// `Some(Err(_))`, not treated as disabled timestamping.
+    async fn send_time_stamp_request(
+        &self,
+        message: &[u8],
+        context: &Context,
+    ) -> Option<Result<Vec<u8>, TimeStampError>> {
+        if let Some(url) = self.time_stamp_service_url() {
+            return Some(match self.time_stamp_request_body(message) {
+                Ok(body) => {
+                    let headers = self.time_stamp_request_headers();
+
+                    default_rfc3161_request_async(&url, headers, &body, message, context).await
+                }
+
+                Err(error) => Err(error),
+            });
+        }
+
+        None
+    }
+}
+
+/// Create an [RFC 3161] time stamp request message for a given piece of data.
+///
+/// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
+#[deprecated(
+    since = "0.93.0",
+    note = "Use contentauth_pki::timestamp::acquisition::request_body with a fresh host-supplied nonce instead. Scheduled for removal in 0.94.0 (mid-March)."
+)]
+pub fn default_rfc3161_message(data: &[u8]) -> Result<Vec<u8>, TimeStampError> {
+    default_timestamp_request_body(data)
+}
+
+pub(crate) fn default_timestamp_request_body(data: &[u8]) -> Result<Vec<u8>, TimeStampError> {
+    let mut random = [0u8; 8];
+    rand::rng().fill(&mut random);
+
+    let nonce = contentauth_pki::timestamp::acquisition::Nonce::new(u64::from_le_bytes(random));
+
+    contentauth_pki::timestamp::acquisition::request_body(data, nonce).map_err(Into::into)
+}
+
+/// Request an [RFC 3161] time stamp for a given piece of data from a timestamp
+/// provider.
+///
+/// If successful, responds with the raw bytestream of the response.
+///
+/// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
+#[async_generic]
+pub fn default_rfc3161_request(
+    url: &str,
+    headers: Option<Vec<(String, String)>>,
+    data: &[u8],
+    message: &[u8],
+    context: &Context,
+) -> Result<Vec<u8>, TimeStampError> {
+    let request = Constructed::decode(
+        bcder::decode::SliceSource::new(data),
+        bcder::Mode::Der,
+        TimeStampReq::take_from,
+    )
+    .map_err(|_err| {
+        TimeStampError::InternalError("failure to decode Constructed TimeStampReq".to_string())
+    })?;
+
+    let ts = if _sync {
+        time_stamp_request_http_with_retries(url, headers, &request, context)?
+    } else {
+        time_stamp_request_http_async(url, headers, &request, context).await?
+    };
+
+    let mut local_log = StatusTracker::default();
+    let ctp = CertificateTrustPolicy::passthrough();
+
+    // Make sure the time stamp is valid before we return it.
+    if _sync {
+        verify_time_stamp(&ts, message, &ctp, &mut local_log, false)?;
+    } else {
+        verify_time_stamp_async(&ts, message, &ctp, &mut local_log, false).await?;
+    }
+
+    Ok(ts)
+}
+
+/// Sends a blocking time-stamp request, and sends it again after a transient failure.
+///
+/// The number of attempts and the pause between them come from the context's settings
+/// ([`Core::time_stamp_request_attempts`], [`Core::time_stamp_retry_delay_in_ms`]). Only the
+/// blocking path retries on native and WASI targets. The workflow yields delays to
+/// this host, which sleeps; async and browser WASM requests remain single-attempt.
+///
+/// [`Core::time_stamp_request_attempts`]: crate::settings::Core::time_stamp_request_attempts
+/// [`Core::time_stamp_retry_delay_in_ms`]: crate::settings::Core::time_stamp_retry_delay_in_ms
+fn time_stamp_request_http_with_retries(
+    url: &str,
+    headers: Option<Vec<(String, String)>>,
+    timestamp_request: &TimeStampReq,
+    context: &Context,
+) -> Result<Vec<u8>, TimeStampError> {
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    let core = &context.settings().core;
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    let attempts = core.time_stamp_request_attempts.max(1);
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    let attempts = 1;
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    let delay = Duration::from_millis(core.time_stamp_retry_delay_in_ms);
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    let delay = Duration::ZERO;
+
+    let mut workflow = retry_workflow(attempts, delay);
+
+    loop {
+        match workflow.advance().map_err(retry_protocol_error)? {
+            Step::Complete => return workflow.finish().map_err(retry_protocol_error)?,
+            Step::AwaitHost => {}
+
+            _ => {
+                return Err(TimeStampError::InternalError(
+                    "unexpected timestamp retry workflow step".into(),
+                ))
+            }
+        }
+
+        let operation = workflow.outstanding_requests().first().ok_or_else(|| {
+            TimeStampError::InternalError("timestamp retry workflow has no request".into())
+        })?;
+
+        let id = operation.id;
+
+        let reply = match operation.kind {
+            RetryRequest::Acquire => RetryReply::Acquired(time_stamp_request_http(
+                url,
+                headers.clone(),
+                timestamp_request,
+                context,
+            )),
+
+            RetryRequest::Delay(delay) => {
+                if cfg!(all(target_arch = "wasm32", not(target_os = "wasi"))) {
+                    return Err(TimeStampError::InternalError(format!(
+                        "timestamp retry delay {delay:?} is unsupported in browser WASM"
+                    )));
+                }
+
+                #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+                std::thread::sleep(delay);
+
+                RetryReply::Delayed
+            }
+        };
+
+        workflow.fulfill(id, reply).map_err(retry_protocol_error)?;
+    }
+}
+
+/// SDK retry policy, separate from PKI acquisition and host HTTP/timer effects.
+#[derive(Clone, Copy, Debug)]
+enum RetryRequest {
+    Acquire,
+    Delay(Duration),
+}
+
+#[derive(Debug)]
+enum RetryReply {
+    Acquired(Result<Vec<u8>, TimeStampError>),
+    Delayed,
+}
+
+impl Request for RetryRequest {
+    type Reply = RetryReply;
+
+    fn expected_reply(&self) -> &'static str {
+        match self {
+            Self::Acquire => "timestamp acquisition result",
+            Self::Delay(_) => "elapsed timestamp retry delay",
+        }
+    }
+
+    fn accepts(&self, reply: &Self::Reply) -> bool {
+        matches!(
+            (self, reply),
+            (Self::Acquire, RetryReply::Acquired(_)) | (Self::Delay(_), RetryReply::Delayed)
+        )
+    }
+}
+
+fn retry_protocol_error(error: ProtocolError) -> TimeStampError {
+    TimeStampError::InternalError(error.to_string())
+}
+
+/// Acquisition success is not timestamp verification or trust acceptance.
+///
+/// Keep the domain result as output so the coroutine engine does not replace a
+/// typed SDK error with its textual workflow-failure diagnostic.
+fn retry_workflow(
+    attempts: u32,
+    mut delay: Duration,
+) -> CoroutineWorkflow<RetryRequest, Result<Vec<u8>, TimeStampError>, ProtocolError> {
+    CoroutineWorkflow::new(move |host| async move {
+        let attempts = attempts.max(1);
+        let mut attempt = 1;
+
+        loop {
+            host.set_phase("Timestamp acquisition");
+
+            let result = host
+                .ask(RetryRequest::Acquire, |id, reply| match reply {
+                    RetryReply::Acquired(result) => Ok(result),
+
+                    _ => Err(ProtocolError::ReplyMismatch {
+                        id,
+                        expected: "timestamp acquisition result",
+                    }),
+                })
+                .await?;
+
+            match result {
+                Err(error) if attempt < attempts && is_transient(&error) => {
+                    if !delay.is_zero() {
+                        host.set_phase("Timestamp retry delay");
+
+                        host.ask(RetryRequest::Delay(delay), |id, reply| match reply {
+                            RetryReply::Delayed => Ok(()),
+
+                            _ => Err(ProtocolError::ReplyMismatch {
+                                id,
+                                expected: "elapsed timestamp retry delay",
+                            }),
+                        })
+                        .await?;
+                    }
+
+                    delay = delay.saturating_mul(2);
+                    attempt += 1;
+                }
+
+                result => return Ok(result),
+            }
+        }
+    })
+}
+
+/// Whether another attempt of a time-stamp request may succeed: no answer, a timeout, or an
+/// HTTP status that asks to try again later.
+fn is_transient(err: &TimeStampError) -> bool {
+    match err {
+        TimeStampError::HttpErrorResponse(status, _) => {
+            matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+        }
+
+        TimeStampError::HttpConnectionError(_) | TimeStampError::IoError(_) => true,
+        TimeStampError::HttpResolverError(
+            HttpResolverError::Io(_) | HttpResolverError::Other(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+#[async_generic]
+fn time_stamp_request_http(
+    url: &str,
+    headers: Option<Vec<(String, String)>>,
+    timestamp_request: &TimeStampReq,
+    context: &Context,
+) -> Result<Vec<u8>, TimeStampError> {
+    use std::io::Read;
+
+    let mut body = Vec::new();
+
+    timestamp_request
+        .encode_ref()
+        .write_encoded(bcder::Mode::Der, &mut body)?;
+
+    let mut request = http::Request::post(url);
+
+    for (name, value) in headers.unwrap_or_default() {
+        request = request.header(name, value);
+    }
+
+    let (parts, ()) = request
+        .body(())
+        .map_err(HttpResolverError::Http)?
+        .into_parts();
+
+    let mut workflow = acquire_with_body(parts.uri, parts.headers, &body)?;
+
+    loop {
+        match workflow.advance()? {
+            Step::Complete => return Ok(workflow.finish()?.into_der()),
+            Step::AwaitHost => {}
+
+            _ => {
+                return Err(TimeStampError::InternalError(
+                    "unexpected timestamp workflow step".into(),
+                ))
+            }
+        }
+
+        let operation = workflow.outstanding_requests().first().ok_or_else(|| {
+            TimeStampError::InternalError("timestamp workflow has no HTTP request".into())
+        })?;
+
+        let id = operation.id;
+        let AcquisitionRequest::HttpPost(request) = &operation.kind;
+        let mut request = request.clone();
+
+        // Let acquisition distinguish an exact-limit body from one-byte overflow,
+        // while bounding buffering in the host's optional request scheduler.
+        request
+            .extensions_mut()
+            .insert(MaxResponseBodySize(MAX_RESPONSE_BYTES as u64 + 1));
+
+        request
+            .extensions_mut()
+            .insert(RequestTimeout(Duration::from_millis(
+                context.settings().core.time_stamp_request_timeout_in_ms,
+            )));
+
+        let response = if _sync {
+            context.resolver().http_resolve(request)?
+        } else {
+            context.resolver_async().http_resolve_async(request).await?
+        };
+
+        let (parts, body) = response.into_parts();
+
+        let content_type = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+
+        let mut bytes = Vec::new();
+
+        // Preserve HTTP-error precedence without reading an error body. Never
+        // reserve from Content-Length; one extra byte detects an oversized reply.
+        if parts.status == 200 && content_type == Some("application/timestamp-reply") {
+            body.take(MAX_RESPONSE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+        }
+
+        workflow.fulfill(
+            id,
+            AcquisitionReply::Http(Ok(http::Response::from_parts(parts, bytes))),
+        )?;
+    }
+}
 
 #[cfg(all(test, feature = "openssl", not(target_arch = "wasm32")))]
 const TIMESTAMP_OID_STR: &str = "1.3.6.1.5.5.7.3.8";
@@ -301,6 +890,1205 @@ fn generalized_time_to_datetime<T: Into<time::OffsetDateTime>>(gt: T) -> time::O
 }
 
 #[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn verification_failures_retain_sdk_error_categories_and_details() {
+        use contentauth_pki::timestamp::verification::VerificationStage;
+
+        for (kind, expected) in [
+            (
+                VerificationErrorKind::DecodeError("invalid CMS".into()),
+                "decode error (invalid CMS)",
+            ),
+            (
+                VerificationErrorKind::InvalidData,
+                "time stamp does not match data",
+            ),
+            (
+                VerificationErrorKind::NoMatchingCertificate,
+                "time stamp does not match data",
+            ),
+            (
+                VerificationErrorKind::UnsupportedAlgorithm,
+                "time stamp contains an unsupported algorithm",
+            ),
+            (
+                VerificationErrorKind::SignatureMismatch,
+                "time stamp authority is untrusted",
+            ),
+        ] {
+            let error = VerificationError {
+                stage: VerificationStage::Signature,
+                kind,
+                diagnostic: "timestamp verification failed",
+            };
+
+            assert_eq!(TimeStampError::from(error).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn acquisition_failures_retain_sdk_error_categories_and_details() {
+        use contentauth_sans_io_core::ProtocolError;
+
+        assert!(matches!(
+            TimeStampError::from(AcquisitionError::Protocol(ProtocolError::WorkflowNotComplete)),
+            TimeStampError::InternalError(message)
+                if message == ProtocolError::WorkflowNotComplete.to_string()
+        ));
+
+        assert!(matches!(
+            TimeStampError::from(AcquisitionError::InvalidRequest("invalid DER".into())),
+            TimeStampError::InternalError(message) if message == "invalid DER"
+        ));
+
+        assert!(matches!(
+            TimeStampError::from(AcquisitionError::DecodeError("invalid CMS".into())),
+            TimeStampError::DecodeError(message) if message == "invalid CMS"
+        ));
+
+        assert!(matches!(
+            TimeStampError::from(AcquisitionError::Transport("host cancelled".into())),
+            TimeStampError::HttpConnectionError(message) if message == "host cancelled"
+        ));
+
+        assert!(matches!(
+            TimeStampError::from(AcquisitionError::NonceMismatch),
+            TimeStampError::NonceMismatch
+        ));
+
+        assert!(matches!(
+            TimeStampError::from(AcquisitionError::ResponseTooLarge),
+            TimeStampError::ResponseTooLarge
+        ));
+
+        assert!(matches!(
+            http::Request::post("bad\nuri")
+                .body(Vec::<u8>::new())
+                .map_err(AcquisitionError::HttpRequestError)
+                .map_err(TimeStampError::from),
+            Err(TimeStampError::HttpResolverError(HttpResolverError::Http(
+                _
+            )))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use bcder::decode::Constructed;
+    use sha2::{Digest, Sha256};
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+    use crate::crypto::asn1::rfc3161::TimeStampReq;
+
+    #[test]
+    #[expect(
+        deprecated,
+        reason = "Exercise the legacy request-message API until its removal."
+    )]
+    fn default_request_has_sha256_imprint_nonce_and_certificate_request() {
+        for data in [b"".as_slice(), b"payload"] {
+            let encoded = crate::pki::time_stamp::default_rfc3161_message(data).unwrap();
+
+            let request = Constructed::decode(
+                encoded.as_slice(),
+                bcder::Mode::Der,
+                TimeStampReq::take_from,
+            )
+            .unwrap();
+
+            assert_eq!(request.version, bcder::Integer::from(1));
+
+            assert_eq!(
+                request.message_imprint.hash_algorithm.algorithm.to_string(),
+                "2.16.840.1.101.3.4.2.1"
+            );
+
+            assert_eq!(
+                request.message_imprint.hashed_message.to_bytes().as_ref(),
+                Sha256::digest(data).as_slice()
+            );
+
+            assert!(request.nonce.is_some());
+            assert_eq!(request.cert_req, Some(true));
+            assert!(request.req_policy.is_none());
+            assert!(request.extensions.is_none());
+        }
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn default_providers_do_not_request_timestamps_without_a_url() {
+        struct DefaultProvider;
+        impl TimeStampProvider for DefaultProvider {}
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        impl AsyncTimeStampProvider for DefaultProvider {}
+
+        assert!(TimeStampProvider::time_stamp_service_url(&DefaultProvider).is_none());
+        assert!(TimeStampProvider::time_stamp_request_headers(&DefaultProvider).is_none());
+        assert!(TimeStampProvider::time_stamp_request_body(&DefaultProvider, b"data").is_ok());
+
+        assert!(TimeStampProvider::send_time_stamp_request(
+            &DefaultProvider,
+            b"data",
+            &crate::Context::new()
+        )
+        .is_none());
+
+        assert!(AsyncTimeStampProvider::time_stamp_service_url(&DefaultProvider).is_none());
+        assert!(AsyncTimeStampProvider::time_stamp_request_headers(&DefaultProvider).is_none());
+        assert!(AsyncTimeStampProvider::time_stamp_request_body(&DefaultProvider, b"data").is_ok());
+
+        assert!(AsyncTimeStampProvider::send_time_stamp_request(
+            &DefaultProvider,
+            b"data",
+            &crate::Context::new()
+        )
+        .await
+        .is_none());
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn request_body_failure_is_propagated_by_async_provider() {
+        struct InvalidBody;
+        impl TimeStampProvider for InvalidBody {
+            fn time_stamp_service_url(&self) -> Option<String> {
+                Some("https://unused.invalid/".into())
+            }
+
+            fn time_stamp_request_body(&self, _message: &[u8]) -> Result<Vec<u8>, TimeStampError> {
+                Err(TimeStampError::InternalError("test body failure".into()))
+            }
+        }
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        impl AsyncTimeStampProvider for InvalidBody {
+            fn time_stamp_service_url(&self) -> Option<String> {
+                TimeStampProvider::time_stamp_service_url(self)
+            }
+
+            fn time_stamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>, TimeStampError> {
+                TimeStampProvider::time_stamp_request_body(self, message)
+            }
+        }
+
+        assert!(TimeStampProvider::send_time_stamp_request(
+            &InvalidBody,
+            b"data",
+            &crate::Context::new()
+        )
+        .is_none());
+
+        assert!(matches!(
+            AsyncTimeStampProvider::send_time_stamp_request(
+                &InvalidBody,
+                b"data",
+                &crate::Context::new()
+            )
+            .await,
+            Some(Err(TimeStampError::InternalError(message))) if message == "test body failure"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::{
+        collections::VecDeque,
+        io::{self, Cursor, Read},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+    };
+
+    use async_trait::async_trait;
+    use http::{Request, Response};
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+    use crate::{
+        crypto::tests::time_stamp::response_der,
+        http::{AsyncHttpResolver, SyncHttpResolver},
+        pki::time_stamp::default_timestamp_request_body,
+    };
+
+    #[derive(Clone)]
+    struct FixtureResolver {
+        status: u16,
+        content_type: Option<&'static str>,
+        content_length: Option<&'static str>,
+        body: Vec<u8>,
+        fail_read: bool,
+        fail_resolve: bool,
+        bytes_read: Arc<AtomicUsize>,
+        expected_body: Option<Vec<u8>>,
+    }
+
+    impl FixtureResolver {
+        fn new(body: Vec<u8>) -> Self {
+            Self {
+                status: 200,
+                content_type: Some("application/timestamp-reply"),
+                content_length: None,
+                body,
+                fail_read: false,
+                fail_resolve: false,
+                bytes_read: Arc::new(AtomicUsize::new(0)),
+                expected_body: None,
+            }
+        }
+
+        fn context(self) -> Context {
+            Context::new()
+                .with_resolver(self.clone())
+                .with_resolver_async(self)
+        }
+    }
+
+    struct BrokenReader;
+
+    impl Read for BrokenReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("test read failure"))
+        }
+    }
+
+    struct CountedReader {
+        body: Cursor<Vec<u8>>,
+        bytes_read: Arc<AtomicUsize>,
+    }
+
+    impl Read for CountedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.body.read(buf)?;
+            self.bytes_read.fetch_add(count, Ordering::SeqCst);
+            Ok(count)
+        }
+    }
+
+    impl SyncHttpResolver for FixtureResolver {
+        fn http_resolve(
+            &self,
+            request: Request<Vec<u8>>,
+        ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(request.uri(), "https://tsa.example/");
+
+            assert_eq!(
+                request.headers()[header::CONTENT_TYPE],
+                "application/timestamp-query"
+            );
+
+            assert_eq!(request.headers()["x-test"], "characterization");
+
+            assert!(Constructed::decode(
+                request.body().as_slice(),
+                bcder::Mode::Der,
+                TimeStampReq::take_from
+            )
+            .is_ok());
+
+            if let Some(expected) = &self.expected_body {
+                assert_eq!(request.body(), expected);
+            }
+
+            if self.fail_resolve {
+                return Err(HttpResolverError::SyncHttpResolverNotImplemented);
+            }
+
+            let mut response = Response::builder().status(self.status);
+
+            if let Some(value) = self.content_type {
+                response = response.header(header::CONTENT_TYPE, value);
+            }
+
+            if let Some(value) = self.content_length {
+                response = response.header(header::CONTENT_LENGTH, value);
+            }
+
+            let body: Box<dyn Read> = if self.fail_read {
+                Box::new(BrokenReader)
+            } else {
+                Box::new(CountedReader {
+                    body: Cursor::new(self.body.clone()),
+                    bytes_read: self.bytes_read.clone(),
+                })
+            };
+
+            Ok(response.body(body).unwrap())
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl AsyncHttpResolver for FixtureResolver {
+        async fn http_resolve_async(
+            &self,
+            request: Request<Vec<u8>>,
+        ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+            self.http_resolve(request)
+        }
+    }
+
+    fn request() -> TimeStampReq {
+        Constructed::decode(
+            default_timestamp_request_body(b"data").unwrap().as_slice(),
+            bcder::Mode::Der,
+            TimeStampReq::take_from,
+        )
+        .unwrap()
+    }
+
+    fn headers() -> Option<Vec<(String, String)>> {
+        Some(vec![("x-test".into(), "characterization".into())])
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[c2pa_macros::c2pa_test_async]
+    async fn scheduler_bounds_timestamp_response_and_retains_typed_errors() {
+        for extra in 0..=2 {
+            let length = MAX_RESPONSE_BYTES + extra;
+            let resolver = FixtureResolver::new(vec![0; length]);
+            let scheduler =
+                crate::http::RequestScheduler::new(std::num::NonZeroUsize::MIN).unwrap();
+            let context = Context::new()
+                .with_resolver(resolver)
+                .with_request_scheduler(scheduler);
+
+            let sync_result =
+                time_stamp_request_http("https://tsa.example/", headers(), &request(), &context);
+            let async_result = time_stamp_request_http_async(
+                "https://tsa.example/",
+                headers(),
+                &request(),
+                &context,
+            )
+            .await;
+
+            for result in [sync_result, async_result] {
+                match extra {
+                    0 => {
+                        assert!(matches!(result, Err(TimeStampError::DecodeError(_))))
+                    }
+                    1 => {
+                        assert!(matches!(result, Err(TimeStampError::ResponseTooLarge)));
+                    }
+                    _ => {
+                        assert_eq!(extra, 2);
+                        assert!(matches!(
+                            result,
+                            Err(TimeStampError::HttpResolverError(
+                                HttpResolverError::ResponseTooLarge
+                            ))
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn malformed_uri_and_headers_keep_typed_errors() {
+        let context = FixtureResolver::new(Vec::new()).context();
+
+        for (url, headers) in [
+            ("bad\nuri", headers()),
+            (
+                "https://tsa.example/",
+                Some(vec![("bad\nheader".into(), "value".into())]),
+            ),
+        ] {
+            for result in [
+                time_stamp_request_http(url, headers.clone(), &request(), &context),
+                time_stamp_request_http_async(url, headers, &request(), &context).await,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(TimeStampError::HttpResolverError(HttpResolverError::Http(
+                        _
+                    )))
+                ));
+            }
+        }
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn status_content_type_decode_and_transport_failures_propagate() {
+        let request = request();
+
+        for (status, content_type) in [
+            (503, Some("application/timestamp-reply")),
+            (201, Some("application/timestamp-reply")),
+            (200, Some("application/octet-stream")),
+            (200, Some("application/timestamp-reply; charset=binary")),
+            (200, None),
+        ] {
+            let mut resolver = FixtureResolver::new(Vec::new());
+            resolver.status = status;
+            resolver.content_type = content_type;
+            resolver.fail_read = true;
+            let context = resolver.context();
+
+            for result in [
+                time_stamp_request_http("https://tsa.example/", headers(), &request, &context),
+                time_stamp_request_http_async(
+                    "https://tsa.example/",
+                    headers(),
+                    &request,
+                    &context,
+                )
+                .await,
+            ] {
+                assert!(
+                    matches!(result, Err(TimeStampError::HttpErrorResponse(s, c)) if s == status && c.as_deref() == content_type)
+                );
+            }
+        }
+
+        for (read, resolve) in [(false, false), (true, false), (false, true)] {
+            let mut resolver = FixtureResolver::new(vec![0]);
+            resolver.fail_read = read;
+            resolver.fail_resolve = resolve;
+            let context = resolver.context();
+
+            for result in [
+                time_stamp_request_http("https://tsa.example/", headers(), &request, &context),
+                time_stamp_request_http_async(
+                    "https://tsa.example/",
+                    headers(),
+                    &request,
+                    &context,
+                )
+                .await,
+            ] {
+                assert!(match result {
+                    Err(TimeStampError::IoError(_)) => read,
+                    Err(TimeStampError::HttpResolverError(_)) => resolve,
+                    Err(TimeStampError::DecodeError(_)) => !read && !resolve,
+                    _ => false,
+                });
+            }
+        }
+
+        let context = FixtureResolver::new(Vec::new()).context();
+
+        assert!(matches!(
+            default_rfc3161_request(
+                "https://tsa.example/",
+                headers(),
+                b"invalid",
+                b"data",
+                &context
+            ),
+            Err(TimeStampError::InternalError(_))
+        ));
+
+        assert!(matches!(
+            default_rfc3161_request_async(
+                "https://tsa.example/",
+                headers(),
+                b"invalid",
+                b"data",
+                &context
+            )
+            .await,
+            Err(TimeStampError::InternalError(_))
+        ));
+    }
+
+    /// One scripted answer of [`SequenceResolver`].
+    enum Outcome {
+        Status(u16),
+        Unreachable,
+        Disallowed,
+    }
+
+    /// Answers each request with the next scripted outcome, then with a well-formed response,
+    /// and records the timeout each request carried.
+    #[derive(Clone)]
+    struct SequenceResolver {
+        outcomes: Arc<Mutex<VecDeque<Outcome>>>,
+        timeouts: Arc<Mutex<Vec<Option<RequestTimeout>>>>,
+    }
+
+    impl SequenceResolver {
+        fn new(outcomes: Vec<Outcome>) -> Self {
+            Self {
+                outcomes: Arc::new(Mutex::new(outcomes.into())),
+                timeouts: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.timeouts.lock().unwrap().len()
+        }
+    }
+
+    impl SyncHttpResolver for SequenceResolver {
+        fn http_resolve(
+            &self,
+            request: Request<Vec<u8>>,
+        ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+            self.timeouts
+                .lock()
+                .unwrap()
+                .push(request.extensions().get::<RequestTimeout>().copied());
+
+            let (status, body) = match self.outcomes.lock().unwrap().pop_front() {
+                Some(Outcome::Unreachable) => {
+                    return Err(HttpResolverError::Io(io::Error::from(
+                        io::ErrorKind::ConnectionRefused,
+                    )))
+                }
+
+                Some(Outcome::Disallowed) => {
+                    return Err(HttpResolverError::UriDisallowed {
+                        uri: request.uri().to_string(),
+                    })
+                }
+
+                Some(Outcome::Status(status)) => (status, Vec::new()),
+                None => (200, response_der(2, None)),
+            };
+
+            let body: Box<dyn Read> = Box::new(Cursor::new(body));
+            Ok(Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/timestamp-reply")
+                .body(body)
+                .unwrap())
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl AsyncHttpResolver for SequenceResolver {
+        async fn http_resolve_async(
+            &self,
+            request: Request<Vec<u8>>,
+        ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+            self.http_resolve(request)
+        }
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn async_requests_remain_single_attempt() {
+        let resolver = SequenceResolver::new(vec![Outcome::Status(503)]);
+        let context = Context::new()
+            .with_settings_value("core.time_stamp_request_attempts", 3u32)
+            .unwrap()
+            .with_settings_value("core.time_stamp_retry_delay_in_ms", 50u64)
+            .unwrap()
+            .with_resolver_async(resolver.clone());
+
+        assert!(matches!(
+            default_rfc3161_request_async(
+                "https://tsa.example/",
+                None,
+                &default_timestamp_request_body(b"data").unwrap(),
+                b"data",
+                &context,
+            )
+            .await,
+            Err(TimeStampError::HttpErrorResponse(503, _))
+        ));
+
+        assert_eq!(resolver.calls(), 1);
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    #[wasm_bindgen_test]
+    fn browser_requests_remain_single_attempt() {
+        let resolver = SequenceResolver::new(vec![Outcome::Status(503)]);
+
+        assert!(matches!(
+            request_with_retries(&resolver, 3),
+            Err(TimeStampError::HttpErrorResponse(503, _))
+        ));
+
+        assert_eq!(resolver.calls(), 1);
+    }
+
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    #[test]
+    fn retry_workflow_yields_correlated_delays_and_replays_deterministically() {
+        // Drive the same host transcript twice, without a clock, network, or sleep.
+        let mut traces = Vec::new();
+
+        for _ in 0..2 {
+            let mut workflow = retry_workflow(4, Duration::MAX / 2);
+            let mut trace = Vec::new();
+
+            for delay in [
+                Duration::MAX / 2,
+                Duration::MAX - Duration::from_nanos(1),
+                Duration::MAX,
+            ] {
+                assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+                let operation = &workflow.outstanding_requests()[0];
+                assert!(matches!(operation.kind, RetryRequest::Acquire));
+                let id = operation.id;
+                assert!(!trace.contains(&id));
+                trace.push(id);
+
+                assert!(matches!(
+                    workflow.fulfill(id, RetryReply::Delayed),
+                    Err(ProtocolError::ReplyMismatch { .. })
+                ));
+
+                workflow
+                    .fulfill(
+                        id,
+                        RetryReply::Acquired(Err(TimeStampError::HttpErrorResponse(503, None))),
+                    )
+                    .unwrap();
+
+                assert!(matches!(
+                    workflow.fulfill(id, RetryReply::Delayed),
+                    Err(ProtocolError::UnknownRequest(_))
+                ));
+
+                assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+                let operation = &workflow.outstanding_requests()[0];
+                assert!(matches!(operation.kind, RetryRequest::Delay(value) if value == delay));
+                let id = operation.id;
+                assert!(!trace.contains(&id));
+                trace.push(id);
+
+                assert!(matches!(
+                    workflow
+                        .fulfill(id, RetryReply::Acquired(Ok(Vec::new())))
+                        .map_err(retry_protocol_error),
+                    Err(TimeStampError::InternalError(message))
+                        if message.contains(&id.to_string())
+                            && message.contains("elapsed timestamp retry delay")
+                ));
+
+                assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+                assert_eq!(workflow.outstanding_requests()[0].id, id);
+
+                workflow.fulfill(id, RetryReply::Delayed).unwrap();
+            }
+
+            assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+            let id = workflow.outstanding_requests()[0].id;
+            assert!(!trace.contains(&id));
+            trace.push(id);
+
+            workflow
+                .fulfill(id, RetryReply::Acquired(Ok(vec![1, 2, 3])))
+                .unwrap();
+
+            assert_eq!(workflow.advance().unwrap(), Step::Complete);
+            assert_eq!(workflow.finish().unwrap().unwrap(), [1, 2, 3]);
+            traces.push(trace);
+        }
+
+        assert_eq!(traces[0], traces[1]);
+    }
+
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    #[test]
+    fn retry_workflow_clamps_attempts_skips_zero_delay_and_keeps_last_error() {
+        for attempts in [0, 1, 3] {
+            let mut workflow = retry_workflow(attempts, Duration::ZERO);
+
+            for attempt in 0..attempts.max(1) {
+                assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+                let operation = &workflow.outstanding_requests()[0];
+                assert!(matches!(operation.kind, RetryRequest::Acquire));
+                let id = operation.id;
+
+                workflow
+                    .fulfill(
+                        id,
+                        RetryReply::Acquired(Err(TimeStampError::HttpErrorResponse(
+                            429,
+                            Some(attempt.to_string()),
+                        ))),
+                    )
+                    .unwrap();
+            }
+
+            assert_eq!(workflow.advance().unwrap(), Step::Complete);
+
+            assert!(matches!(
+                workflow.finish().unwrap(),
+                Err(TimeStampError::HttpErrorResponse(429, Some(value)))
+                    if value == (attempts.max(1) - 1).to_string()
+            ));
+        }
+
+        let mut workflow = retry_workflow(3, Duration::from_millis(50));
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        let id = workflow.outstanding_requests()[0].id;
+
+        workflow
+            .fulfill(
+                id,
+                RetryReply::Acquired(Err(TimeStampError::ResponseTooLarge)),
+            )
+            .unwrap();
+
+        assert_eq!(workflow.advance().unwrap(), Step::Complete);
+
+        assert!(matches!(
+            workflow.finish().unwrap(),
+            Err(TimeStampError::ResponseTooLarge)
+        ));
+    }
+
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    #[test]
+    fn retry_workflow_preserves_transient_errors_and_typed_final_io_failure() {
+        let errors = [408, 429, 500, 502, 503, 504]
+            .into_iter()
+            .map(|status| TimeStampError::HttpErrorResponse(status, None))
+            .chain([
+                TimeStampError::HttpConnectionError("unreachable".into()),
+                TimeStampError::IoError(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                TimeStampError::HttpResolverError(HttpResolverError::Io(io::Error::from(
+                    io::ErrorKind::TimedOut,
+                ))),
+            ]);
+
+        for error in errors {
+            let mut workflow = retry_workflow(2, Duration::from_millis(17));
+            assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+            let id = workflow.outstanding_requests()[0].id;
+            workflow
+                .fulfill(id, RetryReply::Acquired(Err(error)))
+                .unwrap();
+
+            assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+            let operation = &workflow.outstanding_requests()[0];
+
+            assert!(matches!(
+                operation.kind,
+                RetryRequest::Delay(delay) if delay == Duration::from_millis(17)
+            ));
+
+            let id = operation.id;
+            workflow.fulfill(id, RetryReply::Delayed).unwrap();
+            assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+            let operation = &workflow.outstanding_requests()[0];
+            assert!(matches!(operation.kind, RetryRequest::Acquire));
+            let id = operation.id;
+
+            workflow
+                .fulfill(
+                    id,
+                    RetryReply::Acquired(Err(TimeStampError::IoError(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "last attempt",
+                    )))),
+                )
+                .unwrap();
+
+            assert_eq!(workflow.advance().unwrap(), Step::Complete);
+
+            assert!(matches!(
+                workflow.finish().unwrap(),
+                Err(TimeStampError::IoError(error))
+                    if error.kind() == io::ErrorKind::ConnectionReset
+                        && error.to_string() == "last attempt"
+            ));
+        }
+    }
+
+    /// Sends a request through `resolver` with the given attempts, a 2 s timeout, and no pause.
+    fn request_with_retries(
+        resolver: &SequenceResolver,
+        attempts: u32,
+    ) -> Result<Vec<u8>, TimeStampError> {
+        let context = Context::new()
+            .with_settings_value("core.time_stamp_request_attempts", attempts)
+            .unwrap()
+            .with_settings_value("core.time_stamp_request_timeout_in_ms", 2000u64)
+            .unwrap()
+            .with_settings_value("core.time_stamp_retry_delay_in_ms", 0u64)
+            .unwrap()
+            .with_resolver(resolver.clone());
+
+        time_stamp_request_http_with_retries("https://tsa.example/", None, &request(), &context)
+    }
+
+    #[test]
+    fn transient_failures_are_retried_with_a_timeout_on_each_attempt() {
+        let resolver = SequenceResolver::new(vec![Outcome::Unreachable, Outcome::Status(503)]);
+
+        assert_eq!(
+            request_with_retries(&resolver, 3).unwrap(),
+            response_der(2, None)
+        );
+
+        assert_eq!(resolver.calls(), 3);
+
+        assert!(resolver
+            .timeouts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|timeout| *timeout == Some(RequestTimeout(Duration::from_millis(2000)))));
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    #[test]
+    fn blocking_host_completes_nonzero_delays_between_acquisition_attempts() {
+        let resolver = SequenceResolver::new(vec![Outcome::Unreachable, Outcome::Status(503)]);
+        let context = Context::new()
+            .with_settings_value("core.time_stamp_request_attempts", 3u32)
+            .unwrap()
+            .with_settings_value("core.time_stamp_retry_delay_in_ms", 1u64)
+            .unwrap()
+            .with_resolver(resolver.clone());
+
+        assert_eq!(
+            time_stamp_request_http_with_retries(
+                "https://tsa.example/",
+                None,
+                &request(),
+                &context,
+            )
+            .unwrap(),
+            response_der(2, None)
+        );
+
+        assert_eq!(resolver.calls(), 3);
+    }
+
+    #[test]
+    fn retries_stop_after_the_last_attempt() {
+        for attempts in [1, 2, 5] {
+            let resolver =
+                SequenceResolver::new((0..attempts + 1).map(|_| Outcome::Status(429)).collect());
+
+            assert!(matches!(
+                request_with_retries(&resolver, attempts),
+                Err(TimeStampError::HttpErrorResponse(429, _))
+            ));
+
+            assert_eq!(resolver.calls(), attempts as usize);
+        }
+    }
+
+    #[test]
+    fn permanent_failures_are_not_retried() {
+        let resolver = SequenceResolver::new(vec![Outcome::Status(400)]);
+
+        assert!(matches!(
+            request_with_retries(&resolver, 3),
+            Err(TimeStampError::HttpErrorResponse(400, _))
+        ));
+
+        assert_eq!(resolver.calls(), 1);
+
+        let resolver = SequenceResolver::new(vec![Outcome::Disallowed]);
+
+        assert!(matches!(
+            request_with_retries(&resolver, 3),
+            Err(TimeStampError::HttpResolverError(
+                HttpResolverError::UriDisallowed { .. }
+            ))
+        ));
+
+        assert_eq!(resolver.calls(), 1);
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn non_granted_response_is_preserved_by_transport() {
+        let response = response_der(2, None);
+        let context = FixtureResolver::new(response.clone()).context();
+
+        assert_eq!(
+            time_stamp_request_http("https://tsa.example/", headers(), &request(), &context)
+                .unwrap(),
+            response
+        );
+
+        assert_eq!(
+            time_stamp_request_http_async("https://tsa.example/", headers(), &request(), &context)
+                .await
+                .unwrap(),
+            response
+        );
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn bounded_reads_detect_overflow_and_ignore_hostile_content_length() {
+        let request = request();
+
+        for content_length in [
+            Some("0"),
+            Some("18446744073709551615"),
+            Some("invalid"),
+            None,
+        ] {
+            let mut resolver = FixtureResolver::new(vec![0; MAX_RESPONSE_BYTES + 100]);
+            resolver.content_length = content_length;
+            let bytes_read = resolver.bytes_read.clone();
+            let context = resolver.context();
+
+            assert!(matches!(
+                time_stamp_request_http("https://tsa.example/", headers(), &request, &context),
+                Err(TimeStampError::ResponseTooLarge)
+            ));
+
+            assert_eq!(bytes_read.swap(0, Ordering::SeqCst), MAX_RESPONSE_BYTES + 1);
+
+            assert!(matches!(
+                time_stamp_request_http_async(
+                    "https://tsa.example/",
+                    headers(),
+                    &request,
+                    &context
+                )
+                .await,
+                Err(TimeStampError::ResponseTooLarge)
+            ));
+
+            assert_eq!(bytes_read.load(Ordering::SeqCst), MAX_RESPONSE_BYTES + 1);
+        }
+
+        let response = response_der(2, None);
+        let mut resolver = FixtureResolver::new(response.clone());
+        resolver.content_length = Some("18446744073709551615");
+        let context = resolver.context();
+
+        assert_eq!(
+            time_stamp_request_http("https://tsa.example/", headers(), &request, &context).unwrap(),
+            response
+        );
+
+        assert_eq!(
+            time_stamp_request_http_async("https://tsa.example/", headers(), &request, &context)
+                .await
+                .unwrap(),
+            response
+        );
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn exact_response_limit_preserves_the_complete_der() {
+        use der::Encode;
+
+        #[derive(der::Sequence)]
+        struct Status {
+            status: u8,
+            text: Vec<String>,
+        }
+
+        #[derive(der::Sequence)]
+        struct Response {
+            status: Status,
+        }
+
+        let encode = |length| {
+            Response {
+                status: Status {
+                    status: 2,
+                    text: vec!["x".repeat(length)],
+                },
+            }
+            .to_der()
+            .unwrap()
+        };
+
+        let overhead = encode(MAX_RESPONSE_BYTES).len() - MAX_RESPONSE_BYTES;
+        let response = encode(MAX_RESPONSE_BYTES - overhead);
+        assert_eq!(response.len(), MAX_RESPONSE_BYTES);
+        let resolver = FixtureResolver::new(response.clone());
+        let bytes_read = resolver.bytes_read.clone();
+        let context = resolver.context();
+
+        assert_eq!(
+            time_stamp_request_http("https://tsa.example/", headers(), &request(), &context)
+                .unwrap(),
+            response
+        );
+
+        assert_eq!(bytes_read.swap(0, Ordering::SeqCst), MAX_RESPONSE_BYTES);
+
+        assert_eq!(
+            time_stamp_request_http_async("https://tsa.example/", headers(), &request(), &context)
+                .await
+                .unwrap(),
+            response
+        );
+
+        assert_eq!(bytes_read.load(Ordering::SeqCst), MAX_RESPONSE_BYTES);
+        assert!(!is_transient(&TimeStampError::ResponseTooLarge));
+    }
+
+    #[c2pa_macros::c2pa_test_async]
+    async fn customized_request_and_typed_http_errors_have_sync_async_parity() {
+        let mut request = request();
+        request.nonce = None;
+        request.cert_req = Some(false);
+        request.req_policy = Some("1.2.3.4".parse().unwrap());
+        let mut body = Vec::new();
+
+        request
+            .encode_ref()
+            .write_encoded(bcder::Mode::Der, &mut body)
+            .unwrap();
+
+        let response = response_der(2, None);
+        let mut resolver = FixtureResolver::new(response.clone());
+        resolver.expected_body = Some(body);
+        let context = resolver.context();
+
+        assert_eq!(
+            time_stamp_request_http("https://tsa.example/", headers(), &request, &context).unwrap(),
+            response
+        );
+
+        assert_eq!(
+            time_stamp_request_http_async("https://tsa.example/", headers(), &request, &context)
+                .await
+                .unwrap(),
+            response
+        );
+
+        for result in [
+            time_stamp_request_http(
+                "https://tsa.example/",
+                Some(vec![("bad\nheader".into(), "x".into())]),
+                &request,
+                &context,
+            ),
+            time_stamp_request_http_async(
+                "https://tsa.example/",
+                Some(vec![("bad\nheader".into(), "x".into())]),
+                &request,
+                &context,
+            )
+            .await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(TimeStampError::HttpResolverError(HttpResolverError::Http(
+                    _
+                )))
+            ));
+        }
+    }
+
+    #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
+    #[c2pa_macros::c2pa_test_async]
+    async fn valid_response_is_verified_and_nonce_mismatch_is_rejected() {
+        use openssl::hash::MessageDigest;
+
+        use crate::pki::time_stamp::message_imprint_regression::{build_token, OID_SHA256};
+
+        let token = build_token(OID_SHA256, MessageDigest::sha256(), b"data");
+        let response = response_der(0, Some(&token));
+        let mut request = request();
+        request.nonce = None;
+
+        for content_length in [None, Some("invalid"), Some("0"), Some("4096")] {
+            let mut resolver = FixtureResolver::new(response.clone());
+            resolver.content_length = content_length;
+            let context = resolver.context();
+            let mut body = Vec::new();
+
+            request
+                .encode_ref()
+                .write_encoded(bcder::Mode::Der, &mut body)
+                .unwrap();
+
+            assert_eq!(
+                default_rfc3161_request(
+                    "https://tsa.example/",
+                    headers(),
+                    &body,
+                    b"data",
+                    &context
+                )
+                .unwrap(),
+                response
+            );
+
+            assert_eq!(
+                default_rfc3161_request_async(
+                    "https://tsa.example/",
+                    headers(),
+                    &body,
+                    b"data",
+                    &context
+                )
+                .await
+                .unwrap(),
+                response
+            );
+        }
+
+        let mut body = Vec::new();
+
+        request
+            .encode_ref()
+            .write_encoded(bcder::Mode::Der, &mut body)
+            .unwrap();
+
+        let context = FixtureResolver::new(response.clone()).context();
+
+        for result in [
+            default_rfc3161_request(
+                "https://tsa.example/",
+                headers(),
+                &body,
+                b"wrong message",
+                &context,
+            ),
+            default_rfc3161_request_async(
+                "https://tsa.example/",
+                headers(),
+                &body,
+                b"wrong message",
+                &context,
+            )
+            .await,
+        ] {
+            assert!(matches!(result, Err(TimeStampError::InvalidData)));
+        }
+
+        request.nonce = Some(bcder::Integer::from(1));
+        let context = FixtureResolver::new(response).context();
+
+        assert!(matches!(
+            time_stamp_request_http("https://tsa.example/", headers(), &request, &context),
+            Err(TimeStampError::NonceMismatch)
+        ));
+
+        assert!(matches!(
+            time_stamp_request_http_async("https://tsa.example/", headers(), &request, &context)
+                .await,
+            Err(TimeStampError::NonceMismatch)
+        ));
+    }
+}
+
+#[cfg(test)]
 mod rsa_pss_ski_regression {
     //! SDK trust and status regressions for RSA timestamp profiles and SKI signers.
 
@@ -322,10 +2110,10 @@ mod rsa_pss_ski_regression {
     const DATA: &[u8] = b"RSA timestamp regression";
     const SHA256: &str = "2.16.840.1.101.3.4.2.1";
     const SHA384: &str = "2.16.840.1.101.3.4.2.2";
-    const PS256: &[u8] = include_bytes!("../../../tests/fixtures/crypto/time_stamp/ps256.tst");
-    const PS384: &[u8] = include_bytes!("../../../tests/fixtures/crypto/time_stamp/ps384.tst");
-    const PS512: &[u8] = include_bytes!("../../../tests/fixtures/crypto/time_stamp/ps512.tst");
-    const PKCS1: &[u8] = include_bytes!("../../../tests/fixtures/crypto/time_stamp/rsa-pkcs1.tst");
+    const PS256: &[u8] = include_bytes!("../../tests/fixtures/crypto/time_stamp/ps256.tst");
+    const PS384: &[u8] = include_bytes!("../../tests/fixtures/crypto/time_stamp/ps384.tst");
+    const PS512: &[u8] = include_bytes!("../../tests/fixtures/crypto/time_stamp/ps512.tst");
+    const PKCS1: &[u8] = include_bytes!("../../tests/fixtures/crypto/time_stamp/rsa-pkcs1.tst");
 
     fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut output = vec![tag];
@@ -515,9 +2303,8 @@ mod rsa_pss_ski_regression {
     #[test]
     fn pss_actual_salt_must_match_the_declared_profile() {
         for token in [
-            include_bytes!("../../../tests/fixtures/crypto/time_stamp/ps256-salt0.tst").as_slice(),
-            include_bytes!("../../../tests/fixtures/crypto/time_stamp/ps256-saltmax.tst")
-                .as_slice(),
+            include_bytes!("../../tests/fixtures/crypto/time_stamp/ps256-salt0.tst").as_slice(),
+            include_bytes!("../../tests/fixtures/crypto/time_stamp/ps256-saltmax.tst").as_slice(),
         ] {
             assert!(verify(token).0.is_err());
 
@@ -600,7 +2387,7 @@ mod rsa_pss_ski_regression {
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
-mod tests {
+mod verification_tests {
     #[test]
     #[expect(
         deprecated,
@@ -625,7 +2412,7 @@ mod tests {
 
         // A non-SEQUENCE is treated as an absent optional token by lookup.
         assert!(
-            crate::crypto::time_stamp::tsa_signer_cert_der_from_token(b"not DER")
+            crate::pki::time_stamp::tsa_signer_cert_der_from_token(b"not DER")
                 .expect("non-SEQUENCE is treated as an absent token")
                 .is_none()
         );
@@ -657,10 +2444,8 @@ pub(crate) mod message_imprint_regression {
         generalized_time_to_datetime, tsa_signer_certificate_from_token, verify_time_stamp,
     };
     use crate::{
-        crypto::{
-            cose::{CertificateTrustPolicy, TrustAnchorType},
-            time_stamp::TimeStampError,
-        },
+        crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
+        pki::time_stamp::TimeStampError,
         status_tracker::StatusTracker,
         validation_status::{
             SIGNING_CREDENTIAL_INVALID, TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH,
@@ -1856,10 +3641,9 @@ pub(crate) mod message_imprint_regression {
                     },
                 );
 
-                let tsa =
-                    crate::crypto::time_stamp::verify::tsa_signer_certificate_from_token(&token)
-                        .unwrap()
-                        .unwrap();
+                let tsa = crate::pki::time_stamp::tsa_signer_certificate_from_token(&token)
+                    .unwrap()
+                    .unwrap();
 
                 let tsa_pem = openssl::x509::X509::from_der(&tsa)
                     .unwrap()
@@ -2084,7 +3868,7 @@ pub(crate) mod message_imprint_regression {
             policy
                 .add_trust_anchors(
                     include_bytes!(
-                        "../../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
+                        "../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
                     ),
                     "test:unrelated_tsa",
                     TrustAnchorType::TSA,

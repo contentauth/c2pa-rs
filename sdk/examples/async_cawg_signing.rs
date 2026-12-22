@@ -34,11 +34,12 @@ mod example {
     use anyhow::{bail, Result};
     use async_trait::async_trait;
     use c2pa::{
-        crypto::{cose::AsyncCoseSigner, time_stamp::AsyncTimeStampProvider},
+        crypto::cose::AsyncCoseSigner,
         http::http::{header, Request},
         identity::{
             builder::AsyncCredentialHolder, x509::AsyncX509CredentialHolder, SignerPayload,
         },
+        pki::time_stamp::AsyncTimeStampProvider,
         Context, RawSignerError, SigningAlg,
     };
 

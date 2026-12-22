@@ -19,6 +19,10 @@ pub mod cose;
 pub(crate) mod hash;
 pub(crate) mod internal;
 pub mod ocsp;
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
 pub mod time_stamp;
 
 #[cfg(test)]

@@ -22,9 +22,9 @@ use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{AsyncCoseSigner, CertificateTrustPolicy, CoseError, CoseSigner, TimeStampStorage},
-        time_stamp::{verify_time_stamp, verify_time_stamp_async, TimeStampError},
     },
     log_item,
+    pki::time_stamp::{verify_time_stamp, verify_time_stamp_async, TimeStampError},
     status_tracker::StatusTracker,
     validation_status, Result,
 };
@@ -406,12 +406,12 @@ mod tests {
     async fn locally_signed_timestamps_round_trip_both_versions_and_apis() {
         use openssl::hash::MessageDigest;
 
-        use crate::crypto::{
-            cose::{
+        use crate::{
+            crypto::cose::{
                 signing_time_from_sign1_for_sdk as signing_time_from_sign1,
                 signing_time_from_sign1_for_sdk_async as signing_time_from_sign1_async,
             },
-            time_stamp::verify::message_imprint_regression::{build_token, OID_SHA256},
+            pki::time_stamp::message_imprint_regression::{build_token, OID_SHA256},
         };
 
         let protected = ProtectedHeader::default();

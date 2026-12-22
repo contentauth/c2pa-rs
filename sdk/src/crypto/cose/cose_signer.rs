@@ -23,8 +23,8 @@ use async_trait::async_trait;
 use c2pa_raw_crypto::{RawSigner, RawSignerError, SigningAlg};
 
 use crate::{
-    crypto::time_stamp::{AsyncTimeStampProvider, TimeStampProvider},
     maybe_send_sync::{MaybeSend, MaybeSync},
+    pki::time_stamp::{AsyncTimeStampProvider, TimeStampProvider},
 };
 
 /// A `CoseSigner` produces a raw signature and supplies the time stamp and OCSP
@@ -146,7 +146,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::{
-        crypto::{cert_chain_pem_to_der, time_stamp::TimeStampError},
+        crypto::cert_chain_pem_to_der, pki::time_stamp::TimeStampError,
         utils::test_signer::cert_chain_and_private_key_for_alg,
     };
 

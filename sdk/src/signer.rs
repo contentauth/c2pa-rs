@@ -75,7 +75,7 @@ pub trait Signer {
     }
 
     fn timestamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>> {
-        crate::crypto::time_stamp::default_timestamp_request_body(message).map_err(|e| e.into())
+        crate::pki::time_stamp::default_timestamp_request_body(message).map_err(|e| e.into())
     }
 
     /// Request RFC 3161 timestamp to be included in the manifest data
@@ -91,7 +91,7 @@ pub trait Signer {
             if let Ok(body) = self.timestamp_request_body(message) {
                 let headers: Option<Vec<(String, String)>> = self.timestamp_request_headers();
                 return Some(
-                    crate::crypto::time_stamp::default_rfc3161_request(
+                    crate::pki::time_stamp::default_rfc3161_request(
                         &url, headers, &body, message, context,
                     )
                     .map_err(|e| e.into()),
@@ -194,7 +194,7 @@ pub trait AsyncSigner: MaybeSend + MaybeSync {
     }
 
     fn timestamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>> {
-        crate::crypto::time_stamp::default_timestamp_request_body(message).map_err(|e| e.into())
+        crate::pki::time_stamp::default_timestamp_request_body(message).map_err(|e| e.into())
     }
 
     /// Request RFC 3161 timestamp to be included in the manifest data
@@ -214,7 +214,7 @@ pub trait AsyncSigner: MaybeSend + MaybeSync {
             if let Ok(body) = self.timestamp_request_body(message) {
                 let headers: Option<Vec<(String, String)>> = self.timestamp_request_headers();
                 return Some(
-                    crate::crypto::time_stamp::default_rfc3161_request_async(
+                    crate::pki::time_stamp::default_rfc3161_request_async(
                         &url, headers, &body, message, context,
                     )
                     .await
