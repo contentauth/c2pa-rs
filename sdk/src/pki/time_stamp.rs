@@ -22,8 +22,8 @@
 //! The old public paths directly reexport these items, preserving type identity,
 //! provider implementations, error conversions, and behavior. Those aliases are
 //! deprecated in 0.93.0 for removal in 0.94.0 (mid-March 2027).
-//! The already deprecated request-message and certificate-lookup helpers retain
-//! their separate replacement guidance below.
+//! The already deprecated request-message and certificate-lookup helpers remain
+//! only in `crypto::time_stamp`, with their separate replacement guidance.
 //!
 //! [RFC 3161]: https://www.ietf.org/rfc/rfc3161.txt
 
@@ -295,17 +295,6 @@ pub trait AsyncTimeStampProvider: MaybeSync {
 
         None
     }
-}
-
-/// Create an [RFC 3161] time stamp request message for a given piece of data.
-///
-/// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
-#[deprecated(
-    since = "0.93.0",
-    note = "Use contentauth_pki::timestamp::acquisition::request_body with a fresh host-supplied nonce instead. Scheduled for removal in 0.94.0 (mid-March)."
-)]
-pub fn default_rfc3161_message(data: &[u8]) -> Result<Vec<u8>, TimeStampError> {
-    default_timestamp_request_body(data)
 }
 
 pub(crate) fn default_timestamp_request_body(data: &[u8]) -> Result<Vec<u8>, TimeStampError> {
@@ -868,16 +857,6 @@ pub fn verify_time_stamp(
     Err(last_err)
 }
 
-/// Extract the first TSA signer's certificate without verifying or trusting it.
-/// Supports issuer/serial and strictly decoded subject-key-identifier signer IDs.
-#[deprecated(
-    since = "0.93.0",
-    note = "Use contentauth_pki::timestamp::verification::signer_certificate_from_token instead. Scheduled for removal in 0.94.0 (mid-March)."
-)]
-pub fn tsa_signer_cert_der_from_token(ts: &[u8]) -> Result<Option<Vec<u8>>, TimeStampError> {
-    tsa_signer_certificate_from_token(ts)
-}
-
 pub(crate) fn tsa_signer_certificate_from_token(
     ts: &[u8],
 ) -> Result<Option<Vec<u8>>, TimeStampError> {
@@ -989,13 +968,9 @@ mod provider_tests {
     use crate::crypto::asn1::rfc3161::TimeStampReq;
 
     #[test]
-    #[expect(
-        deprecated,
-        reason = "Exercise the legacy request-message API until its removal."
-    )]
     fn default_request_has_sha256_imprint_nonce_and_certificate_request() {
         for data in [b"".as_slice(), b"payload"] {
-            let encoded = crate::pki::time_stamp::default_rfc3161_message(data).unwrap();
+            let encoded = default_timestamp_request_body(data).unwrap();
 
             let request = Constructed::decode(
                 encoded.as_slice(),
@@ -2389,10 +2364,6 @@ mod rsa_pss_ski_regression {
 #[allow(clippy::expect_used)]
 mod verification_tests {
     #[test]
-    #[expect(
-        deprecated,
-        reason = "Exercise the legacy certificate-lookup API until its removal."
-    )]
     fn malformed_tokens_are_reported_without_changing_legacy_lookup() {
         use super::*;
         let mut log = StatusTracker::default();
@@ -2411,11 +2382,9 @@ mod verification_tests {
         assert!(log.has_status(TIMESTAMP_MALFORMED));
 
         // A non-SEQUENCE is treated as an absent optional token by lookup.
-        assert!(
-            crate::pki::time_stamp::tsa_signer_cert_der_from_token(b"not DER")
-                .expect("non-SEQUENCE is treated as an absent token")
-                .is_none()
-        );
+        assert!(tsa_signer_certificate_from_token(b"not DER")
+            .expect("non-SEQUENCE is treated as an absent token")
+            .is_none());
     }
 }
 

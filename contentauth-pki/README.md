@@ -245,8 +245,8 @@ in 0.94.0 (mid-March):
 | Legacy helper | PKI replacement |
 | --- | --- |
 | `timestamptoken_from_timestamprsp` (crate-internal COSE helper) | `timestamp::verification::token_from_response` |
-| `pki::time_stamp::tsa_signer_cert_der_from_token` | `timestamp::verification::signer_certificate_from_token` |
-| `pki::time_stamp::default_rfc3161_message` | `timestamp::acquisition::request_body` with a fresh host-supplied nonce |
+| `crypto::time_stamp::tsa_signer_cert_der_from_token` | `timestamp::verification::signer_certificate_from_token` |
+| `crypto::time_stamp::default_rfc3161_message` | `timestamp::acquisition::request_body` with a fresh host-supplied nonce |
 
 Existing wrappers preserve their SDK error mappings and request nonce generation
 until removal. Internal SDK adapters use crate-private helpers instead of the
@@ -258,6 +258,8 @@ The SDK timestamp namespace is now `c2pa::pki::time_stamp`. The old public
 not a change to this crate's boundary. Rust warns for imports of the deprecated
 module, but does not currently propagate reexport deprecations to direct item
 imports; the previously deprecated helpers still warn.
+Those helpers remain only in `c2pa::crypto::time_stamp`, keeping the new SDK
+`pki::time_stamp` namespace free of legacy deprecations.
 
 The SDK's `pki::time_stamp::verify_time_stamp`/`verify_time_stamp_async`,
 `default_rfc3161_request`/`default_rfc3161_request_async`, and provider/signer
