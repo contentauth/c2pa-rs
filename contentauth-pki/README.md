@@ -812,13 +812,25 @@ CMS models for SDK acceptance-regression fixtures, not as a supported codec API.
 Response wrappers and legacy token/response codecs are no longer exported.
 `verified_timestamp_info` adapts a `VerifiedTimestamp` to the existing SDK
 `TstInfo` contract; it does not validate trust.
-Its `cose` module offers `check_parsed_signature_encoding` and
+Its `cose` module offers `VerificationInput` for SDK verification paths that
+already decoded a raw Sign1. It borrows that envelope immutably, caches its
+certificate-header selection, and produces a `PreparedVerification` after checking
+the algorithm, signature encoding, and certificate headers. Role-aware SDK calls
+can inspect the same cached chain before preparation; direct calls prepare first
+to retain algorithm/encoding-before-chain failure precedence. Verification then
+reuses the bound algorithm and chain without repeating those checks. Certificate
+DER parsing remains deferred until after SDK trust/profile reporting and retains
+trailing-byte compatibility. These deterministic steps are synchronous; role,
+time, trust, custom-provider, and status-reporting policy remain SDK-owned.
+
+The module also retains `check_parsed_signature_encoding` and
 `verify_parsed_signature` over the opaque `ParsedSign1`; the latter narrowly
 preserves the SDK's legacy certificate-parsing behavior. The five original
 codec-taking/returning bridge functions retain their signatures but are deprecated
 on the same SDK 0.93.0/0.94.0 schedule. The independent COSE API and all new bridge
-functions keep the mutable parser representation private. SDK-internal
-unprotected metadata remains unverified.
+functions except the SDK-decoded `VerificationInput` constructor keep the mutable
+parser representation private. `VerificationInput` does not expose or mutate its
+borrowed envelope. SDK-internal unprotected metadata remains unverified.
 The bridge is provisional, not a supported codec API. Legacy CMS decoding is
 compiled only for codec tests. Original MPL-2.0 source notices are retained
 in the codec files; surrounding code uses the repository's MIT/Apache licensing.

@@ -102,15 +102,116 @@ pub fn check_chain_at_legacy_time(
 ///
 /// This bridge carries parsed, **unverified** headers, including timestamp and
 /// OCSP metadata. Signature verification does not authenticate unprotected
-/// headers or establish profile/trust. New entry points use opaque `ParsedSign1`;
-/// codec-exposing legacy entry points remain deprecated until SDK 0.94.0.
+/// headers or establish profile/trust. Opaque entry points use `ParsedSign1`;
+/// `VerificationInput` reuses an SDK-decoded Sign1 without reparsing it.
+/// Deprecated legacy entry points remain available until SDK 0.94.0.
 pub mod cose {
     use c2pa_raw_crypto::SigningAlg;
     use coset::CoseSign1;
 
-    use crate::cose::{
-        CertificateHeaderPolicy, ParsedSign1, SignatureVerifiedPayload, VerificationError,
+    use crate::{
+        cose::{CertificateHeaderPolicy, ParsedSign1, SignatureVerifiedPayload, VerificationError},
+        x509::ParsedCertificate,
     };
+
+    /// An SDK-decoded Sign1 whose successfully decoded certificate headers are reused.
+    ///
+    /// The immutable borrow binds all preparation to this envelope, including its
+    /// original protected-header bytes. Construction performs no validation.
+    /// Hosts may inspect the chain before preparation for role checks, or prepare
+    /// first to report algorithm and encoding failures before chain failures.
+    pub struct VerificationInput<'sign1> {
+        sign1: &'sign1 CoseSign1,
+        policy: CertificateHeaderPolicy,
+        certificates: Option<Vec<&'sign1 [u8]>>,
+    }
+
+    impl<'sign1> VerificationInput<'sign1> {
+        /// Borrow the existing decoded envelope under an explicit header policy.
+        pub fn new(sign1: &'sign1 CoseSign1, policy: CertificateHeaderPolicy) -> Self {
+            Self {
+                sign1,
+                policy,
+                certificates: None,
+            }
+        }
+
+        /// Decode and cache unverified leaf-first certificate bytes.
+        ///
+        /// This does not parse certificates or establish purpose, profile, or trust.
+        pub fn certificate_chain(&mut self) -> Result<&[&'sign1 [u8]], VerificationError> {
+            match self.certificates {
+                Some(ref certificates) => Ok(certificates),
+                None => Ok(self
+                    .certificates
+                    .insert(crate::cose::certificate_chain(self.sign1, self.policy)?)),
+            }
+        }
+
+        /// Check algorithm, signature encoding, and then certificate headers.
+        ///
+        /// An already-decoded chain is reused. Certificate DER, the signature,
+        /// and application policy remain unchecked.
+        pub fn prepare(self) -> Result<PreparedVerification<'sign1>, VerificationError> {
+            let algorithm = crate::cose::signing_algorithm(self.sign1)?;
+            crate::cose::check_signature_encoding(self.sign1, algorithm)?;
+
+            let certificates = match self.certificates {
+                Some(certificates) => certificates,
+                None => crate::cose::certificate_chain(self.sign1, self.policy)?,
+            };
+
+            Ok(PreparedVerification {
+                sign1: self.sign1,
+                algorithm,
+                certificates,
+            })
+        }
+    }
+
+    /// Signature inputs bound to one envelope, after deterministic preflight.
+    ///
+    /// Neither preparation nor the exposed metadata establishes authenticity,
+    /// certificate validity, purpose, profile, or trust.
+    pub struct PreparedVerification<'sign1> {
+        sign1: &'sign1 CoseSign1,
+        algorithm: SigningAlg,
+        certificates: Vec<&'sign1 [u8]>,
+    }
+
+    impl PreparedVerification<'_> {
+        /// Protected signing algorithm selected during preparation.
+        pub fn signing_algorithm(&self) -> SigningAlg {
+            self.algorithm
+        }
+
+        /// Unverified certificate bytes selected from the same envelope.
+        pub fn certificate_chain(&self) -> &[&[u8]] {
+            &self.certificates
+        }
+
+        /// Verify the supplied payload, overriding any encoded payload.
+        ///
+        /// Reuses preparation without rechecking headers or signature encoding.
+        /// Certificate parsing retains SDK compatibility, including trailing DER
+        /// bytes, and is deferred until this call, after host policy reporting.
+        pub fn verify_signature<'verified>(
+            &'verified self,
+            payload: &'verified [u8],
+            external_aad: &[u8],
+        ) -> Result<SignatureVerifiedPayload<'verified>, VerificationError> {
+            let certificate = ParsedCertificate::parse(self.certificates[0], true)
+                .map_err(|_| VerificationError::InvalidCertificate)?;
+
+            crate::cose::verify_signature_with_certificate(
+                self.sign1,
+                payload,
+                external_aad,
+                self.algorithm,
+                certificate,
+            )
+        }
+    }
 
     /// Encode CounterSignature input without reparsing a mutable legacy header.
     ///

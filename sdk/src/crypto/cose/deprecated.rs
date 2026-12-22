@@ -33,12 +33,13 @@ use coset::CoseSign1;
 use thiserror::Error;
 use x509_parser::num_bigint::BigUint;
 
+#[cfg(test)]
+use crate::crypto::cose::certificate_chain_from_sign1_for_sdk;
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{
-            certificate_chain_from_sign1_for_sdk, ocsp, parse_cose_sign1_for_sdk, sign1,
-            signing_algorithm_from_sign1_for_sdk, sigtst, CertificateInfo, CertificateInput,
+            ocsp, parse_cose_sign1_for_sdk, sign1, sigtst, CertificateInfo, CertificateInput,
             CertificateRole, CertificateTrustError, CertificateTrustPolicy, OcspFetchPolicy,
             TrustAnchorType,
         },
@@ -620,30 +621,17 @@ impl Verifier<'_> {
         validation_log: &mut StatusTracker,
     ) -> Result<CertificateInfo, CoseError> {
         let sign1 = parse_cose_sign1_for_sdk(cose_sign1, data, validation_log)?;
+        let mut input = pki_cose::VerificationInput::new(&sign1, CertificateHeaderPolicy::C2pa);
 
-        let certificates = if !matches!(self, Self::IgnoreProfileAndTrustPolicy) {
-            let certificates = certificate_chain_from_sign1_for_sdk(&sign1)?;
-
-            role.check_purpose(&certificates[0], validation_log)?;
-
-            Some(certificates)
-        } else {
-            None
-        };
+        if !matches!(self, Self::IgnoreProfileAndTrustPolicy) {
+            role.check_purpose(input.certificate_chain()?[0], validation_log)?;
+        }
 
         if _sync {
-            self.verify_parsed_signature(
-                &sign1,
-                certificates,
-                data,
-                additional_data,
-                tst_info,
-                validation_log,
-            )
+            self.verify_parsed_signature(input, data, additional_data, tst_info, validation_log)
         } else {
             self.verify_parsed_signature_async(
-                &sign1,
-                certificates,
+                input,
                 data,
                 additional_data,
                 tst_info,
@@ -663,21 +651,14 @@ impl Verifier<'_> {
         tst_info: Option<&TstInfo>,
         validation_log: &mut StatusTracker,
     ) -> Result<CertificateInfo, CoseError> {
-        let sign1 = parse_cose_sign1(cose_sign1, data, validation_log)?;
+        let sign1 = parse_cose_sign1_for_sdk(cose_sign1, data, validation_log)?;
+        let input = pki_cose::VerificationInput::new(&sign1, CertificateHeaderPolicy::C2pa);
 
         if _sync {
-            self.verify_parsed_signature(
-                &sign1,
-                None,
-                data,
-                additional_data,
-                tst_info,
-                validation_log,
-            )
+            self.verify_parsed_signature(input, data, additional_data, tst_info, validation_log)
         } else {
             self.verify_parsed_signature_async(
-                &sign1,
-                None,
+                input,
                 data,
                 additional_data,
                 tst_info,
@@ -690,50 +671,40 @@ impl Verifier<'_> {
     #[async_generic]
     fn verify_parsed_signature(
         &self,
-        sign1: &CoseSign1,
-        certificates: Option<Vec<Vec<u8>>>,
+        input: pki_cose::VerificationInput<'_>,
         data: &[u8],
         additional_data: &[u8],
         tst_info: Option<&TstInfo>,
         validation_log: &mut StatusTracker,
     ) -> Result<CertificateInfo, CoseError> {
-        let Ok(alg) = signing_algorithm_from_sign1_for_sdk(sign1) else {
-            log_item!(
-                "Cose_Sign1",
-                "unsupported or missing Cose algorithm",
-                "verify_cose"
-            )
-            .validation_status(ALGORITHM_UNSUPPORTED)
-            .failure_no_throw(validation_log, CoseError::UnsupportedSigningAlgorithm);
+        let prepared = input.prepare().inspect_err(|error| match error {
+            VerificationError::UnsupportedSigningAlgorithm => {
+                log_item!(
+                    "Cose_Sign1",
+                    "unsupported or missing Cose algorithm",
+                    "verify_cose"
+                )
+                .validation_status(ALGORITHM_UNSUPPORTED)
+                .failure_no_throw(validation_log, CoseError::UnsupportedSigningAlgorithm);
+            }
+            VerificationError::InvalidEcdsaSignature => {
+                log_item!(
+                    "Cose_Sign1",
+                    "unsupported signature format (EC signature should be in P1363 r|s format)",
+                    "verify_cose"
+                )
+                .validation_status(SIGNING_CREDENTIAL_INVALID)
+                .failure_no_throw(validation_log, CoseError::InvalidEcdsaSignature);
+            }
+            _ => {}
+        })?;
 
-            return Err(CoseError::UnsupportedSigningAlgorithm);
-        };
-
-        #[expect(
-            deprecated,
-            reason = "Reuse the SDK's decoded headers until the legacy codec bridge is removed."
-        )]
-        let encoding = pki_cose::check_signature_encoding(sign1, alg);
-
-        if encoding.is_err() {
-            // Should have been in P1363 format, not DER.
-            log_item!(
-                "Cose_Sign1",
-                "unsupported signature format (EC signature should be in P1363 r|s format)",
-                "verify_cose"
-            )
-            .validation_status(SIGNING_CREDENTIAL_INVALID)
-            .failure_no_throw(validation_log, CoseError::InvalidEcdsaSignature);
-
-            return Err(CoseError::InvalidEcdsaSignature);
-        }
-
-        // Role-aware calls already extracted the chain before checking purpose.
-        // Direct calls must reject algorithm/encoding faults before chain faults.
-        let certs = match certificates {
-            Some(certificates) => certificates,
-            None => certificate_chain_from_sign1_for_sdk(sign1)?,
-        };
+        let alg = prepared.signing_algorithm();
+        let certs: Vec<Vec<u8>> = prepared
+            .certificate_chain()
+            .iter()
+            .map(|certificate| certificate.to_vec())
+            .collect();
 
         // check the trust for this item
         let trust_log_start = validation_log.logged_items().len();
@@ -776,30 +747,26 @@ impl Verifier<'_> {
             validation_log.remove_status_since(trust_log_start, SIGNING_CREDENTIAL_TRUSTED);
         }
 
-        #[expect(
-            deprecated,
-            reason = "Reuse the SDK's decoded headers until the legacy codec bridge is removed."
-        )]
-        let verified =
-            pki_cose::verify_signature(sign1, data, additional_data, CertificateHeaderPolicy::C2pa)
-                .map_err(|error| {
-                    if matches!(error, VerificationError::IncompatibleCertificateKey) {
-                        log_item!(
-                            "Cose_Sign1",
-                            "certificate key algorithm does not match COSE signing algorithm",
-                            "verify_cose"
-                        )
-                        .validation_status(SIGNING_CREDENTIAL_INVALID)
-                        .failure_no_throw(
-                            validation_log,
-                            CoseError::RawSignatureValidationError(
-                                RawSignatureValidationError::InvalidPublicKey,
-                            ),
-                        );
-                    }
+        let verified = prepared
+            .verify_signature(data, additional_data)
+            .map_err(|error| {
+                if matches!(error, VerificationError::IncompatibleCertificateKey) {
+                    log_item!(
+                        "Cose_Sign1",
+                        "certificate key algorithm does not match COSE signing algorithm",
+                        "verify_cose"
+                    )
+                    .validation_status(SIGNING_CREDENTIAL_INVALID)
+                    .failure_no_throw(
+                        validation_log,
+                        CoseError::RawSignatureValidationError(
+                            RawSignatureValidationError::InvalidPublicKey,
+                        ),
+                    );
+                }
 
-                    CoseError::from(error)
-                })?;
+                CoseError::from(error)
+            })?;
 
         let sign_cert = verified.signer_certificate();
 
@@ -1133,10 +1100,19 @@ mod verifier_tests {
                     Verifier::VerifyCertificateProfileOnly(Cow::Borrowed(&policy))
                 };
 
-                for missing_chain in [false, true] {
+                for (missing_chain, invalid_encoding) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
                     let mut sign1 = original.clone();
                     sign1.protected.original_data = None;
-                    sign1.protected.header.alg = None;
+
+                    let expected_status = if invalid_encoding {
+                        sign1.signature = vec![0x30, 6, 2, 1, 1, 2, 1, 2];
+                        SIGNING_CREDENTIAL_INVALID
+                    } else {
+                        sign1.protected.header.alg = None;
+                        ALGORITHM_UNSUPPORTED
+                    };
 
                     if missing_chain {
                         sign1.protected.header.rest.clear();
@@ -1170,9 +1146,13 @@ mod verifier_tests {
                     .unwrap_err();
 
                     if ignore_policy {
-                        assert!(matches!(error, CoseError::UnsupportedSigningAlgorithm));
+                        assert!(matches!(
+                            (invalid_encoding, error),
+                            (false, CoseError::UnsupportedSigningAlgorithm)
+                                | (true, CoseError::InvalidEcdsaSignature)
+                        ));
                         assert_eq!(log.logged_items().len(), 1);
-                        assert!(log.has_status(ALGORITHM_UNSUPPORTED));
+                        assert!(log.has_status(expected_status));
                     } else if missing_chain {
                         assert!(matches!(error, CoseError::MissingSigningCertificateChain));
                         assert!(log.logged_items().is_empty());
@@ -1196,9 +1176,13 @@ mod verifier_tests {
                     }
                     .unwrap_err();
 
-                    assert!(matches!(error, CoseError::UnsupportedSigningAlgorithm));
+                    assert!(matches!(
+                        (invalid_encoding, error),
+                        (false, CoseError::UnsupportedSigningAlgorithm)
+                            | (true, CoseError::InvalidEcdsaSignature)
+                    ));
                     assert_eq!(log.logged_items().len(), 1);
-                    assert!(log.has_status(ALGORITHM_UNSUPPORTED));
+                    assert!(log.has_status(expected_status));
                 }
             }
         }
