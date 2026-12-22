@@ -19,6 +19,13 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ### Deprecated
 
+* `crypto::ocsp::OcspResponse` is deprecated in 0.93.0 for removal in
+  0.94.0 (scheduled for mid-March 2027). Its public path, fields, `Default`,
+  and the legacy `check_ocsp_status`/`check_ocsp_status_async` return type
+  remain unchanged. Use high-level SDK validation or independent
+  `contentauth-pki` OCSP mechanics with explicit host policy and reporting;
+  there is no drop-in replacement. See the
+  [migration guidance](contentauth-pki/README.md#ocsp-boundary).
 * The public `crypto::time_stamp` items are deprecated in 0.93.0 for removal
   in 0.94.0 (scheduled for mid-March 2027). Replace that namespace with
   `pki::time_stamp`; the old paths directly reexport the same SDK types,

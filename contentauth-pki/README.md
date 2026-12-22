@@ -320,6 +320,19 @@ codes.
 
 ## OCSP boundary
 
+SDK `crypto::ocsp::OcspResponse` is deprecated since 0.93.0 for removal in
+0.94.0 (scheduled for mid-March 2027). Like the legacy COSE verifier and error
+types, this retirement uses the pre-1.0 deprecation policy's best-effort
+exception: there is no drop-in replacement for this SDK policy-bearing result.
+Its public path, fields, `Default`, and the deprecated
+`crypto::cose::check_ocsp_status`/`check_ocsp_status_async` return type remain
+unchanged. Use `c2pa::Reader` for high-level manifest validation. Independent
+consumers can use `ocsp::ParsedOcspResponse` and signature/certificate-bound
+evidence, but must explicitly apply freshness, responder authorization, trust,
+revocation acceptance, and reporting policy. Those evidence types are not
+equivalent to the SDK result. No replacement public SDK type is introduced,
+and the deprecated type is not moved into SDK `pki`.
+
 `x509::ParsedCertificate::ocsp_responder_uris` returns
 ordered OCSP URI facts, including duplicates and syntactically invalid URLs.
 Missing or empty AIA, or no OCSP URI, produces an empty vector; duplicate

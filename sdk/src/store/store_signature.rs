@@ -35,6 +35,7 @@ impl Store {
     // Currently only called from manifest_store behind a feature flag but this is allowable
     // anywhere so allow dead code here for future uses to compile
     #[allow(dead_code)]
+    #[allow(deprecated, reason = "Report the retained SDK OCSP response fields.")]
     #[async_generic]
     pub fn get_ocsp_status(&self, context: &Context) -> Option<String> {
         let claim = self
@@ -217,6 +218,10 @@ impl Store {
     ///
     /// # Returns
     /// A `Result` containing tuples of manifest labels and their associated ocsp response
+    #[allow(
+        deprecated,
+        reason = "Retain OCSP response DER collection through the legacy SDK result."
+    )]
     #[async_generic(async_signature(
         &self,
         manifest_labels: Vec<String>,
