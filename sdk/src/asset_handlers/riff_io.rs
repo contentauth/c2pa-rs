@@ -398,6 +398,75 @@ impl AssetIO for RiffIO {
     }
 }
 
+/// All the names this handler is registered under for AVI.
+fn is_avi(format: &str) -> bool {
+    matches!(
+        format,
+        "avi" | "video/avi" | "video/msvideo" | "video/x-msvideo" | "application/x-troff-msvideo"
+    )
+}
+
+/// Copies the additional `RIFF`/`AVIX` chunks that follow the first chunk of a large
+/// (OpenDML, over 1 GB) AVI file.
+fn copy_avix_chunks(
+    input_stream: &mut dyn ReadSeek,
+    output_stream: &mut dyn ReadWriteSeek,
+    first_chunk_size: u32,
+) -> Result<()> {
+    // Ensure input_stream is positioned right after the first chunk
+    // Position = 8 bytes (chunk ID + size) + chunk data size
+    let position_after_first_chunk = 8 + first_chunk_size as u64;
+    input_stream.seek(SeekFrom::Start(position_after_first_chunk))?;
+
+    loop {
+        // Check if we're at EOF
+        let current_pos = input_stream.stream_position()?;
+        let file_size = input_stream.seek(SeekFrom::End(0))?;
+        input_stream.seek(SeekFrom::Start(current_pos))?;
+
+        if current_pos >= file_size {
+            break;
+        }
+
+        // Manually read chunk header (8 bytes: 4-byte ID + 4-byte size)
+        let mut chunk_header = [0u8; 8];
+        if input_stream.read_exact(&mut chunk_header).is_err() {
+            break; // EOF
+        }
+
+        let chunk_id = ChunkId {
+            value: chunk_header[0..4]
+                .try_into()
+                .map_err(|_e| Error::EmbeddingError)?,
+        };
+        let chunk_size = u32::from_le_bytes(
+            chunk_header[4..8]
+                .try_into()
+                .map_err(|_e| Error::EmbeddingError)?,
+        ) as u64;
+
+        if chunk_id != RIFF_ID && chunk_id != AVIX_ID {
+            break;
+        }
+
+        // Write the chunk header
+        output_stream.write_all(&chunk_id.value)?;
+        output_stream.write_all(&(chunk_size as u32).to_le_bytes())?;
+
+        // Copy the chunk data in 1MB chunks
+        let mut remaining = chunk_size;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        while remaining > 0 {
+            let to_read = remaining.min(buffer.len() as u64) as usize;
+            input_stream.read_exact(&mut buffer[..to_read])?;
+            output_stream.write_all(&buffer[..to_read])?;
+            remaining -= to_read as u64;
+        }
+    }
+
+    Ok(())
+}
+
 impl C2paWriter for RiffIO {
     fn write_c2pa(
         &self,
@@ -429,57 +498,8 @@ impl C2paWriter for RiffIO {
             .map_err(|_e| Error::EmbeddingError)?;
 
         // Copy additional RIFF/AVIX chunks for large AVI files
-        if self.riff_format == "avi" || self.riff_format == "video/avi" {
-            // Ensure input_stream is positioned right after the first chunk
-            // Position = 8 bytes (chunk ID + size) + chunk data size
-            let position_after_first_chunk = 8 + first_chunk_size as u64;
-            input_stream.seek(SeekFrom::Start(position_after_first_chunk))?;
-
-            loop {
-                // Check if we're at EOF
-                let current_pos = input_stream.stream_position()?;
-                let file_size = input_stream.seek(SeekFrom::End(0))?;
-                input_stream.seek(SeekFrom::Start(current_pos))?;
-
-                if current_pos >= file_size {
-                    break;
-                }
-
-                // Manually read chunk header (8 bytes: 4-byte ID + 4-byte size)
-                let mut chunk_header = [0u8; 8];
-                if input_stream.read_exact(&mut chunk_header).is_err() {
-                    break; // EOF
-                }
-
-                let chunk_id = ChunkId {
-                    value: chunk_header[0..4]
-                        .try_into()
-                        .map_err(|_e| Error::EmbeddingError)?,
-                };
-                let chunk_size = u32::from_le_bytes(
-                    chunk_header[4..8]
-                        .try_into()
-                        .map_err(|_e| Error::EmbeddingError)?,
-                ) as u64;
-
-                if chunk_id != RIFF_ID && chunk_id != AVIX_ID {
-                    break;
-                }
-
-                // Write the chunk header
-                output_stream.write_all(&chunk_id.value)?;
-                output_stream.write_all(&(chunk_size as u32).to_le_bytes())?;
-
-                // Copy the chunk data in 1MB chunks
-                let mut remaining = chunk_size;
-                let mut buffer = vec![0u8; 1024 * 1024];
-                while remaining > 0 {
-                    let to_read = remaining.min(buffer.len() as u64) as usize;
-                    input_stream.read_exact(&mut buffer[..to_read])?;
-                    output_stream.write_all(&buffer[..to_read])?;
-                    remaining -= to_read as u64;
-                }
-            }
+        if is_avi(&self.riff_format) {
+            copy_avix_chunks(input_stream, output_stream, first_chunk_size)?;
         }
 
         Ok(())
@@ -574,6 +594,8 @@ impl WriteXmp for RiffIO {
             return Err(Error::InvalidAsset("Invalid RIFF format".to_string()));
         }
 
+        let first_chunk_size = top_level_chunks.len();
+
         // replace/add manifest in memory
         let new_contents = inject_c2pa(
             &top_level_chunks,
@@ -588,6 +610,11 @@ impl WriteXmp for RiffIO {
         new_contents
             .write(&mut output_stream)
             .map_err(|_e| Error::EmbeddingError)?;
+
+        // Keep the additional RIFF/AVIX chunks of large AVI files, as write_c2pa does
+        if is_avi(&self.riff_format) {
+            copy_avix_chunks(input_stream, output_stream, first_chunk_size)?;
+        }
         Ok(())
     }
 }
@@ -935,6 +962,51 @@ pub mod tests {
             riff_io.read_c2pa(&mut f),
             Err(Error::JumbfNotFound)
         ));
+    }
+
+    #[test]
+    fn test_avix_chunks_survive_write_c2pa_and_write_xmp_for_every_avi_alias() {
+        let mut payload = b"AVIX-PAYLOAD".repeat(64);
+        let mut avix = b"AVIX".to_vec();
+        avix.extend(b"LIST");
+        avix.extend(((payload.len() + 12) as u32).to_le_bytes());
+        avix.extend(b"movi");
+        avix.extend(b"00dc");
+        avix.extend((payload.len() as u32).to_le_bytes());
+        avix.append(&mut payload);
+        let mut tail = b"RIFF".to_vec();
+        tail.extend((avix.len() as u32).to_le_bytes());
+        tail.extend(&avix);
+
+        let mut source = std::fs::read(fixture_path("test.avi")).unwrap();
+        source.extend(&tail);
+
+        for alias in [
+            "avi",
+            "video/avi",
+            "video/msvideo",
+            "video/x-msvideo",
+            "application/x-troff-msvideo",
+        ] {
+            let riff_io = RiffIO::new(alias);
+            let mut out = std::io::Cursor::new(Vec::new());
+            riff_io
+                .write_c2pa(&mut std::io::Cursor::new(&source), &mut out, b"store")
+                .unwrap();
+            assert!(
+                out.get_ref().ends_with(&tail),
+                "{alias}: write_c2pa dropped the AVIX chunk"
+            );
+
+            let mut out = std::io::Cursor::new(Vec::new());
+            riff_io
+                .write_xmp(&mut std::io::Cursor::new(&source), &mut out, "<x:xmpmeta/>")
+                .unwrap();
+            assert!(
+                out.get_ref().ends_with(&tail),
+                "{alias}: write_xmp dropped the AVIX chunk"
+            );
+        }
     }
 
     #[test]
