@@ -300,12 +300,11 @@ impl<'a> CrJsonExporter<'a> {
         Ok(CrJsonClaim {
             instance_id: claim.instance_id().to_string(),
             // crJSON reports the claim as stored, so a relative or wrong signature reference stays
-            // visible. A claim not yet signed has no reference, so use the one it will get.
-            signature: if claim.signature_ref().is_empty() {
-                claim.signature_uri()
-            } else {
-                claim.signature_ref().to_string()
-            },
+            // visible. An unbuilt local claim has no reference, so use the one it will get.
+            signature: claim
+                .signature_ref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| claim.signature_uri()),
             claim_generator_info,
             alg: Some(claim.alg().to_string()),
             alg_soft: claim.alg_soft().map(|s| s.to_string()),
@@ -1368,6 +1367,29 @@ mod tests {
             has_icon,
             "claim_generator_info should include icon as hashedUriMap (url, hash)"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_claim_signature_reference_empty_and_unsigned() -> Result<()> {
+        let reader = Reader::default();
+        let exporter = CrJsonExporter::new(&reader);
+
+        for version in [1, 2] {
+            let mut unsigned = Claim::new("test", None, version);
+            unsigned.add_claim_generator_info(crate::ClaimGeneratorInfo::new("test"));
+
+            assert_eq!(
+                exporter.build_claim(&unsigned)?.signature,
+                unsigned.signature_uri()
+            );
+
+            let stored = Claim::from_data(unsigned.label(), &unsigned.data()?)?;
+
+            assert_eq!(stored.signature_ref(), Some(""));
+            assert_eq!(exporter.build_claim(&stored)?.signature, "");
+        }
 
         Ok(())
     }

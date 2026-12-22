@@ -897,9 +897,13 @@ impl Claim {
     /// Return the claim's `signature` field as stored: the URI reference to its signature box.
     ///
     /// Unlike [`Self::signature_uri`], this may be relative (`self#jumbf=c2pa.signature`) or name
-    /// another box. It is empty for a claim that has not been signed.
-    pub(crate) fn signature_ref(&self) -> &str {
-        &self.signature
+    /// another box, or be empty. Returns `None` only for an unbuilt, locally constructed claim.
+    pub(crate) fn signature_ref(&self) -> Option<&str> {
+        if self.signature.is_empty() && self.original_bytes.is_none() {
+            None
+        } else {
+            Some(&self.signature)
+        }
     }
 
     // Add link to the signature box for this claim.
