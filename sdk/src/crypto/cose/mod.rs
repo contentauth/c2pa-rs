@@ -43,12 +43,14 @@ pub(crate) use deprecated::timestamptoken_from_timestamprsp;
 pub use deprecated::{
     cert_chain_from_sign1, check_certificate_profile, check_end_entity_certificate_profile,
     check_ocsp_status, check_ocsp_status_async, get_ocsp_der, parse_cose_sign1,
-    signing_alg_from_sign1, signing_time_from_sign1, signing_time_from_sign1_async,
+    signing_alg_from_sign1, signing_time_from_sign1, signing_time_from_sign1_async, CoseError,
+    Verifier,
 };
 
-mod error;
-pub use error::CoseError;
-
+#[allow(
+    deprecated,
+    reason = "Preserve legacy COSE errors in SDK OCSP processing."
+)]
 mod ocsp;
 pub use ocsp::OcspFetchPolicy;
 pub(crate) use ocsp::{
@@ -57,10 +59,15 @@ pub(crate) use ocsp::{
     fetch_and_check_ocsp_response_async,
 };
 
+#[allow(deprecated, reason = "Preserve legacy COSE errors in SDK signing.")]
 mod sign;
 pub use sign::CosePayload;
 pub(crate) use sign::{cose_reserve_size, sign, sign_async};
 
+#[allow(
+    deprecated,
+    reason = "Preserve legacy COSE errors in SDK signature parsing."
+)]
 mod sign1;
 pub(crate) use sign1::{
     certificate_chain_from_sign1_for_sdk, parse_cose_sign1 as parse_cose_sign1_for_sdk,
@@ -69,6 +76,10 @@ pub(crate) use sign1::{
     signing_time_from_sign1_async as signing_time_from_sign1_for_sdk_async,
 };
 
+#[allow(
+    deprecated,
+    reason = "Preserve legacy COSE errors in SDK timestamp validation."
+)]
 mod sigtst;
 pub(crate) use sigtst::{
     get_cose_tst_info, timestamp_token_bytes_from_sign1, timestamp_token_from_response,
@@ -79,6 +90,3 @@ pub(crate) use sigtst::{request_signing_timestamp, request_signing_timestamp_asy
 
 mod time_stamp_storage;
 pub use time_stamp_storage::TimeStampStorage;
-
-mod verifier;
-pub use verifier::Verifier;

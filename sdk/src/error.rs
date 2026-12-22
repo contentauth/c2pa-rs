@@ -15,6 +15,10 @@
 
 use thiserror::Error;
 
+#[allow(
+    deprecated,
+    reason = "Retain the legacy COSE error conversion boundary."
+)]
 use crate::{
     crypto::{cose::CoseError, time_stamp::TimeStampError},
     http::HttpResolverError,
@@ -352,6 +356,14 @@ impl From<TimeStampError> for Error {
     }
 }
 
+/// Deprecated since 0.93.0; scheduled for removal in 0.94.0 (mid-March 2027).
+///
+/// Keep the typed COSE error at the verification boundary, or explicitly map
+/// failures to the host's error/reporting model. This compatibility conversion
+/// loses COSE error details. Rust cannot emit deprecation warnings for `From`
+/// or `Into` calls to a trait implementation.
+/// References to the deprecated `CoseError` type warn independently.
+#[allow(deprecated, reason = "Preserve the deprecated COSE error conversion.")]
 impl From<CoseError> for Error {
     fn from(err: CoseError) -> Self {
         match err {
@@ -373,6 +385,15 @@ impl From<CoseError> for Error {
     }
 }
 
+/// Deprecated since 0.93.0; scheduled for removal in 0.94.0 (mid-March 2027).
+///
+/// Keep SDK errors at the SDK boundary rather than converting unrelated failures
+/// to COSE errors. Where a bridge is required, explicitly map the relevant
+/// variants and preserve diagnostics in the host's error/reporting model.
+/// Rust cannot emit deprecation warnings for `From` or `Into` calls to a trait
+/// implementation. The existing mappings remain unchanged during the transition.
+/// References to the deprecated `CoseError` type warn independently.
+#[allow(deprecated, reason = "Preserve the deprecated COSE error conversion.")]
 impl From<Error> for CoseError {
     fn from(err: Error) -> Self {
         match err {

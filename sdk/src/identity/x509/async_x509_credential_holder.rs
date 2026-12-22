@@ -186,6 +186,7 @@ impl AsyncCredentialHolder for AsyncX509CredentialHolder {
 mod tests {
     #![allow(clippy::panic)]
     #![allow(clippy::unwrap_used)]
+    #![allow(deprecated, reason = "Exercise the retained CAWG X.509 verifier.")]
 
     use std::io::{Cursor, Seek};
 

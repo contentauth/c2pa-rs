@@ -16,6 +16,7 @@ use std::fmt::Debug;
 use async_trait::async_trait;
 use serde::Serialize;
 
+#[allow(deprecated, reason = "Retain the built-in CAWG X.509 verifier.")]
 use crate::{
     crypto::cose::CoseError,
     identity::{
@@ -36,6 +37,10 @@ pub struct BuiltInSignatureVerifier<'a> {
     pub ica_verifier: IcaSignatureVerifier<'a>,
 
     /// Configuration to use when an X.509 credential is presented.
+    #[allow(
+        deprecated,
+        reason = "Preserve the existing X.509 verifier configuration."
+    )]
     pub x509_verifier: X509SignatureVerifier<'a>,
 }
 
@@ -159,6 +164,7 @@ impl Serialize for BuiltInCredentialSummary {
 
 #[non_exhaustive]
 #[derive(Debug)]
+#[allow(deprecated, reason = "Preserve the existing CAWG X.509 error payload.")]
 pub enum BuiltInSignatureError {
     IcaValidationError(IcaValidationError),
     X509CoseValidationError(CoseError),
@@ -170,6 +176,7 @@ impl From<IcaValidationError> for BuiltInSignatureError {
     }
 }
 
+#[allow(deprecated, reason = "Preserve the existing CAWG X.509 error mapping.")]
 impl From<CoseError> for BuiltInSignatureError {
     fn from(e: CoseError) -> Self {
         Self::X509CoseValidationError(e)

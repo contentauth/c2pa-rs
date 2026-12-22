@@ -11,6 +11,11 @@
 // specific language governing permissions and limitations under
 // each license.
 
+#![allow(
+    deprecated,
+    reason = "Retain legacy COSE verification for CAWG timestamp policy."
+)]
+
 use asn1_rs::FromDer;
 use async_generic::async_generic;
 use contentauth_pki::x509::eku::Eku;

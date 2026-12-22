@@ -19,6 +19,10 @@ use std::{
 use async_generic::async_generic;
 
 use super::store_core::MAX_INGREDIENT_DEPTH;
+#[allow(
+    deprecated,
+    reason = "Retain COSE verification before reusing CAWG timestamps."
+)]
 use crate::{
     assertion::AssertionBase,
     assertions::{CertificateStatus, Ingredient, Relationship, TimeStamp},
@@ -60,6 +64,10 @@ pub(crate) struct StoreValidationInfo<'a> {
 }
 
 impl Store {
+    #[allow(
+        deprecated,
+        reason = "Verify the claim signature before reusing its timestamp."
+    )]
     pub(crate) fn trusted_cawg_timestamp_for_assertion(
         &self,
         claim: &Claim,

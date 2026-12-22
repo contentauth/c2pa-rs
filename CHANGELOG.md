@@ -19,6 +19,21 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ### Deprecated
 
+* `crypto::cose::Verifier`, `crypto::cose::CoseError`, and
+  `identity::x509::X509SignatureVerifier` are
+  deprecated in 0.93.0 for removal in 0.94.0 (scheduled for mid-March 2027).
+  Their behavior and public paths remain unchanged. Independent COSE mechanics
+  are available in `contentauth-pki`, but require explicit host policy and
+  reporting; neither verifier has a drop-in replacement. See the
+  [migration guidance](contentauth-pki/README.md#cose-verification-boundary).
+* The two conversions between `crypto::cose::CoseError` and `c2pa::Error`
+  are documentation-deprecated on the same schedule. Rust cannot emit
+  deprecation warnings for `From`/`Into` trait implementations. Preserve typed
+  errors at their boundaries or explicitly map failures to host errors and
+  reporting. Conversion behavior is unchanged. `CoseError` is also deprecated;
+  independent COSE consumers should use operation-specific `contentauth-pki`
+  errors with explicit host error/reporting mapping rather than this combined
+  SDK error type.
 * SDK APIs exposing `coset` types, including the legacy COSE parsing, metadata,
   timestamp, and OCSP helpers and `X509SignatureInfo::cose_sign1`, are deprecated
   in 0.93.0 for removal in 0.94.0 (scheduled for mid-March 2027). Existing

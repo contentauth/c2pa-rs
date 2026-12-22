@@ -543,6 +543,10 @@ fn pad_cose_sig(
 mod tests {
     #![allow(clippy::unwrap_used)]
     #![allow(clippy::panic)]
+    #![allow(
+        deprecated,
+        reason = "Verify signatures with the retained SDK verifier."
+    )]
 
     use c2pa_raw_crypto::SigningAlg;
     use contentauth_pki::cose::SigningHeader;

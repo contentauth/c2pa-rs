@@ -15,6 +15,10 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(
+    deprecated,
+    reason = "Exercise retained public CAWG verifier compatibility."
+)]
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
