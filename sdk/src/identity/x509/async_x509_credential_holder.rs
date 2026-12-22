@@ -312,8 +312,8 @@ mod tests {
                     sign, AsyncCoseSigner, CertificateTrustPolicy, RawSignerCoseSigner,
                     TimeStampStorage, TrustAnchorType,
                 },
+                tests::time_stamp::response_der,
                 time_stamp::{
-                    response_der,
                     verify::{
                         message_imprint_regression::build_token_at,
                         tsa_signer_certificate_from_token,

@@ -320,13 +320,9 @@ pub(crate) enum OcspError {
     CertificateStatusUnknown,
 }
 
-pub(crate) mod asn1;
 mod fetch;
 
 pub(crate) use fetch::{fetch_ocsp_response_with_budget, fetch_ocsp_response_with_budget_async};
-
-#[cfg(test)]
-pub(crate) mod test_responder;
 
 #[cfg(test)]
 mod tests {
@@ -348,19 +344,17 @@ mod tests {
     use x509_parser::prelude::{FromDer, X509Certificate};
 
     #[cfg(feature = "openssl")]
-    use super::asn1::{CrlReason, RevokedInfo};
-    use super::{
-        asn1::{BasicOcspResponse, CertStatus, ResponderId, Response},
-        test_responder::IssuerResponder,
-    };
+    use crate::crypto::tests::ocsp::asn1::{CrlReason, RevokedInfo};
     use crate::{
         crypto::{
             internal,
-            ocsp::{
+            ocsp::OcspResponse,
+            tests::ocsp::{
+                asn1::{BasicOcspResponse, CertStatus, ResponderId, Response},
                 test_responder::{
                     encode_response, good_basic_response as basic_response, ocsp_time,
+                    IssuerResponder,
                 },
-                OcspResponse,
             },
         },
         status_tracker::{LogKind, StatusTracker},
@@ -730,9 +724,10 @@ mod tests {
             "../../../tests/fixtures/crypto/ocsp/response_good.der"
         ))
         .unwrap();
-        response.response_status = super::asn1::OcspResponseStatus::Unauthorized;
+        response.response_status =
+            crate::crypto::tests::ocsp::asn1::OcspResponseStatus::Unauthorized;
         responses.push(response.to_der().unwrap());
-        response.response_status = super::asn1::OcspResponseStatus::Successful;
+        response.response_status = crate::crypto::tests::ocsp::asn1::OcspResponseStatus::Successful;
         response.response_bytes.as_mut().unwrap().response =
             OctetString::new(vec![0xde, 0xad]).unwrap();
         responses.push(response.to_der().unwrap());
@@ -778,7 +773,7 @@ mod tests {
 
     #[test]
     fn invalid_issuer_is_a_typed_error_without_status_diagnostics() {
-        let responder = crate::crypto::ocsp::test_responder::IssuerResponder::new();
+        let responder = crate::crypto::tests::ocsp::test_responder::IssuerResponder::new();
         let der = responder.sign(responder.basic_response(false));
         let mut log = StatusTracker::default();
 
@@ -798,7 +793,7 @@ mod tests {
 
     #[test]
     fn embedded_issuer_signature_does_not_authenticate_an_unissued_leaf() {
-        let responder = crate::crypto::ocsp::test_responder::IssuerResponder::new();
+        let responder = crate::crypto::tests::ocsp::test_responder::IssuerResponder::new();
         let mut basic = responder.basic_response(false);
         basic.certs = Some(vec![Any::from_der(&responder.chain[1]).unwrap()]);
         let der = responder.sign(basic);
@@ -1161,7 +1156,7 @@ mod tests {
 
     #[test]
     fn issuance_authentication_rejects_malformed_and_unsupported_certificates() {
-        let responder = crate::crypto::ocsp::test_responder::IssuerResponder::new();
+        let responder = crate::crypto::tests::ocsp::test_responder::IssuerResponder::new();
         let [leaf_der, issuer_der] = responder.chain.as_slice() else {
             panic!("test chain must contain the leaf and its issuer");
         };
@@ -1317,7 +1312,10 @@ mod tests {
         assert!(log.logged_items().is_empty());
     }
 
-    pub(crate) fn cert_id_matches_signer(cert_id: &super::asn1::CertId, chain: &[Vec<u8>]) -> bool {
+    pub(crate) fn cert_id_matches_signer(
+        cert_id: &crate::crypto::tests::ocsp::asn1::CertId,
+        chain: &[Vec<u8>],
+    ) -> bool {
         let responder = IssuerResponder::new();
         let mut basic = responder.basic_response(false);
         basic.tbs_response_data.responses[0].cert_id = cert_id.clone();
@@ -1402,7 +1400,7 @@ mod tests {
     // rather than stopping at signature verification.
     #[cfg(feature = "openssl")]
     fn sign_response(basic: BasicOcspResponse) -> Vec<u8> {
-        crate::crypto::ocsp::test_responder::TestResponder::new().sign(basic)
+        crate::crypto::tests::ocsp::test_responder::TestResponder::new().sign(basic)
     }
 
     #[cfg(feature = "openssl")]

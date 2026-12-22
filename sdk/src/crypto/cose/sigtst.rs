@@ -15,8 +15,6 @@ use async_generic::async_generic;
 use contentauth_pki::{
     cose::headers::TimestampContainer, sdk_compat::cose::countersignature_input,
 };
-#[cfg(test)]
-use coset::HeaderBuilder;
 use coset::{cbor::value::Value, Label, ProtectedHeader};
 use serde_bytes::ByteBuf;
 
@@ -173,57 +171,6 @@ pub(crate) fn parse_and_validate_sigtst(
     }
 }
 
-/// Given a COSE [`ProtectedHeader`] and an arbitrary block of data, use the
-/// provided [`TimeStampProvider`] or [`AsyncTimeStampProvider`] to request a
-/// timestamp for that block of data.
-///
-/// [`TimeStampProvider`]: crate::crypto::time_stamp::TimeStampProvider
-/// [`AsyncTimeStampProvider`]: crate::crypto::time_stamp::AsyncTimeStampProvider
-#[cfg(test)]
-#[async_generic(
-    async_signature(
-        ts_provider: &dyn AsyncCoseSigner,
-        data: &[u8],
-        p_header: &ProtectedHeader,
-        header_builder: HeaderBuilder,
-        tss: TimeStampStorage,
-        context: &crate::Context,
-    ))]
-pub(crate) fn add_sigtst_header(
-    ts_provider: &dyn CoseSigner,
-    data: &[u8],
-    p_header: &ProtectedHeader,
-    header_builder: HeaderBuilder,
-    tss: TimeStampStorage,
-    context: &crate::Context,
-) -> Result<HeaderBuilder, CoseError> {
-    let sd = countersignature_input(p_header, data);
-
-    let timestamp = if _sync {
-        request_signing_timestamp(ts_provider, &sd, tss, context)?
-    } else {
-        request_signing_timestamp_async(ts_provider, &sd, tss, context).await?
-    };
-
-    let Some(container) = timestamp else {
-        return Ok(header_builder);
-    };
-
-    let bytes = container
-        .to_cbor()
-        .map_err(|error| CoseError::CborGenerationError(error.to_string()))?;
-
-    let value = coset::cbor::from_reader(bytes.as_slice())
-        .map_err(|error| CoseError::CborGenerationError(error.to_string()))?;
-
-    let label = match tss {
-        TimeStampStorage::V1_sigTst => "sigTst",
-        TimeStampStorage::V2_sigTst2_CTT => "sigTst2",
-    };
-
-    Ok(header_builder.text_value(label.into(), value))
-}
-
 /// Invoke the timestamp provider with an already encoded CounterSignature input.
 #[async_generic(async_signature(
     ts_provider: &dyn AsyncCoseSigner,
@@ -277,11 +224,15 @@ pub(crate) fn timestamp_token_from_response(ts: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use coset::HeaderBuilder;
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
-    use crate::crypto::cose::cose_signer::tests::TestSigner;
+    use crate::crypto::{
+        cose::cose_signer::tests::TestSigner,
+        tests::cose::{add_sigtst_header, add_sigtst_header_async},
+    };
 
     fn timestamp_value(tokens: &[&[u8]]) -> Value {
         Value::Map(vec![(
@@ -484,7 +435,10 @@ mod tests {
                 MessageDigest::sha256(),
                 &countersignature_input(&protected, data),
             );
-            signer.timestamp = Some(crate::crypto::time_stamp::response_der(0, Some(&token)));
+            signer.timestamp = Some(crate::crypto::tests::time_stamp::response_der(
+                0,
+                Some(&token),
+            ));
             assert_eq!(
                 timestamp_token_from_response(signer.timestamp.as_ref().unwrap()).unwrap(),
                 token

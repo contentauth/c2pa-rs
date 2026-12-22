@@ -713,14 +713,14 @@ mod ocsp_reporting_tests {
     #[cfg(feature = "openssl")]
     use crate::crypto::internal;
     #[cfg(feature = "openssl")]
-    use crate::crypto::ocsp::test_responder::{ocsp_time, TestResponder};
+    use crate::crypto::tests::ocsp::test_responder::{ocsp_time, TestResponder};
     use crate::{
         assertions::DataHash,
         cose_validator::{check_ocsp_status, check_ocsp_status_async, get_signing_cert_serial_num},
         crypto::{
             asn1::{rfc3161::MessageImprint, AlgorithmIdentifier, GeneralizedTime},
             cert_chain_pem_to_der,
-            ocsp::test_responder::{encode_response, good_basic_response},
+            tests::ocsp::test_responder::{encode_response, good_basic_response},
         },
         settings::Settings,
         utils::test::create_test_claim,

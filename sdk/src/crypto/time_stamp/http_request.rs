@@ -362,7 +362,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        crypto::time_stamp::{default_timestamp_request_body, response_der},
+        crypto::{tests::time_stamp::response_der, time_stamp::default_timestamp_request_body},
         http::{AsyncHttpResolver, SyncHttpResolver},
     };
 

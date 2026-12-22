@@ -35,3 +35,11 @@ and P-384.
 | `ps512` | OpenSSL | `rsa` |
 
 (*) Applies to all supported platforms except WASM
+
+## Compatibility test infrastructure
+
+`crypto::tests` contains the independent OCSP fixture codecs and response
+builders, RFC 3161 response encoder, and legacy COSE timestamp-header helper.
+The module is compiled only for tests; its helpers are shared by source-local
+unit tests, which remain alongside the production code they exercise.
+Deprecated public compatibility APIs remain in the production modules.
