@@ -11,6 +11,11 @@
 // specific language governing permissions and limitations under
 // each license.
 
+#![allow(
+    deprecated,
+    reason = "Retain the SDK's legacy COSE policy and reporting during the transition."
+)]
+
 use std::borrow::Cow;
 
 use async_generic::async_generic;

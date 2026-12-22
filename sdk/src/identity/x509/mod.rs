@@ -26,6 +26,7 @@ mod x509_credential_holder;
 pub use x509_credential_holder::X509CredentialHolder;
 
 mod x509_signature_verifier;
+#[allow(deprecated, reason = "Preserve the deprecated verifier's public path.")]
 pub use x509_signature_verifier::{X509SignatureInfo, X509SignatureReport, X509SignatureVerifier};
 
 mod x509_status_remap;

@@ -352,6 +352,12 @@ impl From<TimeStampError> for Error {
     }
 }
 
+/// Deprecated since 0.93.0; scheduled for removal in 0.94.0 (mid-March 2027).
+///
+/// Keep the typed COSE error at the verification boundary, or explicitly map
+/// failures to the host's error/reporting model. This compatibility conversion
+/// loses COSE error details. Rust cannot emit deprecation warnings for `From`
+/// or `Into` calls to a trait implementation.
 impl From<CoseError> for Error {
     fn from(err: CoseError) -> Self {
         match err {
@@ -373,6 +379,13 @@ impl From<CoseError> for Error {
     }
 }
 
+/// Deprecated since 0.93.0; scheduled for removal in 0.94.0 (mid-March 2027).
+///
+/// Keep SDK errors at the SDK boundary rather than converting unrelated failures
+/// to COSE errors. Where a bridge is required, explicitly map the relevant
+/// variants and preserve diagnostics in the host's error/reporting model.
+/// Rust cannot emit deprecation warnings for `From` or `Into` calls to a trait
+/// implementation. The existing mappings remain unchanged during the transition.
 impl From<Error> for CoseError {
     fn from(err: Error) -> Self {
         match err {

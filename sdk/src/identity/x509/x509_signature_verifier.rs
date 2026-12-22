@@ -11,6 +11,11 @@
 // specific language governing permissions and limitations under
 // each license.
 
+#![allow(
+    deprecated,
+    reason = "Implement and test the retained CAWG X.509 verifier."
+)]
+
 use std::borrow::Cow;
 
 use async_generic::async_generic;
@@ -45,8 +50,18 @@ use crate::{
 /// [`TrustAnchorType::CAWG`]; [`Verifier::VerifyTrustPolicy`] checks manifest
 /// signers instead.
 ///
+/// For independent COSE mechanics, use [`contentauth_pki::cose::ParsedSign1`]
+/// and [`contentauth_pki::cose::ParsedSign1::verify_signature`] with explicit host-managed
+/// CAWG role, profile, trust, timestamp, revocation, and reporting policy.
+/// These do not implement [`SignatureVerifier`] or CAWG acceptance; there is
+/// no drop-in replacement for this verifier.
+///
 /// [`SignatureVerifier`]: crate::identity::SignatureVerifier
 /// [§8.2, X.509 certificates and COSE signatures]: https://cawg.io/identity/1.3/#_x_509_certificates_and_cose_signatures
+#[deprecated(
+    since = "0.93.0",
+    note = "Use contentauth_pki::cose for independent mechanics with explicit host-managed CAWG policy/reporting; there is no drop-in replacement. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
 #[derive(Debug)]
 pub struct X509SignatureVerifier<'a> {
     /// Describes the verification policy to use for COSE signatures.

@@ -985,6 +985,10 @@ pub mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[c2pa_macros::c2pa_test_async]
+    #[allow(
+        deprecated,
+        reason = "Verify the existing CAWG remote signer round trip."
+    )]
     async fn test_cawg_remote_signer_round_trip() {
         use std::io::{Cursor, Seek};
 

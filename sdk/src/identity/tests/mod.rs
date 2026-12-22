@@ -14,6 +14,7 @@
 #![allow(clippy::expect_used)]
 #![allow(clippy::panic)]
 #![allow(clippy::unwrap_used)]
+#![allow(deprecated, reason = "Exercise retained CAWG verifier compatibility.")]
 
 mod claim_aggregation;
 #[cfg(not(target_arch = "wasm32"))]

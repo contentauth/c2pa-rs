@@ -22,6 +22,10 @@ use c2pa_raw_crypto::RawSignatureValidationError;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
+#[allow(
+    deprecated,
+    reason = "Retain legacy COSE verification for identity assertions."
+)]
 use crate::{
     context::Context,
     crypto::cose::{
@@ -353,6 +357,7 @@ impl IdentityAssertion {
 
             // The identity signer must chain to a CAWG anchor; a C2PA manifest
             // anchor does not make it trusted.
+            #[allow(deprecated, reason = "Preserve CAWG role and trust policy checks.")]
             let cose_verifier =
                 Verifier::VerifyTrustPolicyFor(Cow::Owned(ctp), TrustAnchorType::CAWG);
 

@@ -39,15 +39,13 @@ pub use contentauth_pki::x509::profile::CertificateProfileError;
 mod deprecated;
 #[allow(deprecated, unused_imports)]
 pub(crate) use deprecated::timestamptoken_from_timestamprsp;
+pub use deprecated::CoseError;
 #[allow(deprecated)]
 pub use deprecated::{
     cert_chain_from_sign1, check_certificate_profile, check_end_entity_certificate_profile,
     check_ocsp_status, check_ocsp_status_async, get_ocsp_der, parse_cose_sign1,
-    signing_alg_from_sign1, signing_time_from_sign1, signing_time_from_sign1_async,
+    signing_alg_from_sign1, signing_time_from_sign1, signing_time_from_sign1_async, Verifier,
 };
-
-mod error;
-pub use error::CoseError;
 
 mod ocsp;
 pub use ocsp::OcspFetchPolicy;
@@ -77,6 +75,3 @@ pub(crate) use sigtst::{
 
 mod time_stamp_storage;
 pub use time_stamp_storage::TimeStampStorage;
-
-mod verifier;
-pub use verifier::Verifier;
