@@ -178,7 +178,7 @@ where
         if let Some(xmp) = xmp_data {
             if is_riff_chunk && !xmp.is_empty() {
                 // if this is a webp doc we must also update VP8X
-                if format == "webp" {
+                if matches!(format, "webp" | "image/webp") {
                     // if already present we can patch otherwise add
                     if let Some(ChunkContents::Data(_id, chunk_data)) =
                         children_contents.iter_mut().find(|c| match c {
@@ -851,6 +851,22 @@ pub mod tests {
             }
         }
         assert!(success)
+    }
+
+    #[test]
+    fn test_write_xmp_sets_vp8x_flag_for_every_webp_alias() {
+        let source = std::fs::read(fixture_path("test.webp")).unwrap();
+        for alias in ["webp", "image/webp"] {
+            let riff_io = RiffIO::new(alias);
+            let mut out = std::io::Cursor::new(Vec::new());
+            riff_io
+                .write_xmp(&mut std::io::Cursor::new(&source), &mut out, "<x:xmpmeta/>")
+                .unwrap();
+            let out = out.into_inner();
+            let at = out.windows(4).position(|w| w == b"VP8X").unwrap();
+            let flags = u32::from_le_bytes(out[at + 8..at + 12].try_into().unwrap());
+            assert_eq!(flags & XMP_FLAG, XMP_FLAG, "{alias}: VP8X XMP flag not set");
+        }
     }
 
     #[test]
