@@ -11,29 +11,28 @@
 // specific language governing permissions and limitations under
 // each license.
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use der::{asn1::Any, Decode, Encode};
+//! RFC 3161 response fixture encoding.
 
-    #[allow(clippy::unwrap_used)]
-    pub(crate) fn response_der(status: u8, token: Option<&[u8]>) -> Vec<u8> {
-        #[derive(der::Sequence)]
-        struct Status {
-            status: u8,
-        }
+use der::{asn1::Any, Decode, Encode};
 
-        #[derive(der::Sequence)]
-        struct Response {
-            status: Status,
-            token: Option<Any>,
-        }
-
-        Response {
-            status: Status { status },
-
-            token: token.map(|token| Any::from_der(token).unwrap()),
-        }
-        .to_der()
-        .unwrap()
+#[allow(clippy::unwrap_used)]
+pub(crate) fn response_der(status: u8, token: Option<&[u8]>) -> Vec<u8> {
+    #[derive(der::Sequence)]
+    struct Status {
+        status: u8,
     }
+
+    #[derive(der::Sequence)]
+    struct Response {
+        status: Status,
+        token: Option<Any>,
+    }
+
+    Response {
+        status: Status { status },
+
+        token: token.map(|token| Any::from_der(token).unwrap()),
+    }
+    .to_der()
+    .unwrap()
 }

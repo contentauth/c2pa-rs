@@ -946,7 +946,7 @@ mod tests {
     use super::check_ocsp_status_async;
     use super::{check_ocsp_status, ocsp_signing_chain, OcspFetchPolicy, *};
     #[cfg(feature = "openssl")]
-    use crate::crypto::ocsp::test_responder::TestResponder;
+    use crate::crypto::tests::ocsp::test_responder::TestResponder;
     use crate::{
         context::Context,
         crypto::{
@@ -956,11 +956,9 @@ mod tests {
                 parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateTrustPolicy,
                 TrustAnchorType,
             },
-            ocsp::{
-                test_responder::{
-                    encode_response, good_basic_response, ocsp_time, IssuerResponder,
-                },
-                OcspResponse,
+            ocsp::OcspResponse,
+            tests::ocsp::test_responder::{
+                encode_response, good_basic_response, ocsp_time, IssuerResponder,
             },
         },
         http::{AsyncHttpResolver, HttpResolverError, SyncHttpResolver},
@@ -2679,7 +2677,7 @@ mod tests {
     }
 
     /// The fixture's "good" response data, re-dated to be valid at the current time.
-    fn fresh_basic_response() -> crate::crypto::ocsp::asn1::BasicOcspResponse {
+    fn fresh_basic_response() -> crate::crypto::tests::ocsp::asn1::BasicOcspResponse {
         let now =
             time::OffsetDateTime::from_unix_timestamp(internal::time::utc_now().unix_timestamp())
                 .unwrap();
@@ -2692,7 +2690,7 @@ mod tests {
     }
 
     fn issuer_response_fixture() -> (
-        crate::crypto::ocsp::test_responder::IssuerResponder,
+        crate::crypto::tests::ocsp::test_responder::IssuerResponder,
         CertificateTrustPolicy,
         Vec<u8>,
     ) {
@@ -2732,7 +2730,7 @@ mod tests {
         delegated: bool,
         revoked: bool,
     ) -> Vec<u8> {
-        use crate::crypto::ocsp::asn1::{CertStatus, RevokedInfo};
+        use crate::crypto::tests::ocsp::asn1::{CertStatus, RevokedInfo};
 
         let fresh = fresh_basic_response();
         let mut basic = issuer.basic_response(false);
@@ -3025,8 +3023,8 @@ mod tests {
                     .unwrap();
 
             let der = ocsp_response(&sign1).unwrap();
-            let outer = crate::crypto::ocsp::asn1::Response::from_der(der).unwrap();
-            let basic = crate::crypto::ocsp::asn1::BasicOcspResponse::from_der(
+            let outer = crate::crypto::tests::ocsp::asn1::Response::from_der(der).unwrap();
+            let basic = crate::crypto::tests::ocsp::asn1::BasicOcspResponse::from_der(
                 outer.response_bytes.unwrap().response.as_bytes(),
             )
             .unwrap();
@@ -3039,7 +3037,7 @@ mod tests {
             let chain = certificate_chain_from_sign1_for_sdk(&sign1).unwrap();
             assert!(matches!(
                 basic.tbs_response_data.responder_id,
-                crate::crypto::ocsp::asn1::ResponderId::ByKey(_)
+                crate::crypto::tests::ocsp::asn1::ResponderId::ByKey(_)
             ));
 
             let mut ctp = CertificateTrustPolicy::new();
@@ -3189,8 +3187,8 @@ mod tests {
     #[test]
     fn delegated_response_requires_issuing_ca_or_explicit_responder_trust() {
         let (responder, ctp, der) = issuer_response_fixture();
-        let outer = crate::crypto::ocsp::asn1::Response::from_der(&der).unwrap();
-        let basic = crate::crypto::ocsp::asn1::BasicOcspResponse::from_der(
+        let outer = crate::crypto::tests::ocsp::asn1::Response::from_der(&der).unwrap();
+        let basic = crate::crypto::tests::ocsp::asn1::BasicOcspResponse::from_der(
             outer.response_bytes.unwrap().response.as_bytes(),
         )
         .unwrap();
@@ -3616,14 +3614,15 @@ mod tests {
     }
 
     fn response_without_responder_extensions() -> Vec<u8> {
-        let mut outer = crate::crypto::ocsp::asn1::Response::from_der(include_bytes!(
+        let mut outer = crate::crypto::tests::ocsp::asn1::Response::from_der(include_bytes!(
             "../../../tests/fixtures/crypto/ocsp/response_good.der"
         ))
         .unwrap();
         let bytes = outer.response_bytes.as_mut().unwrap();
-        let mut basic =
-            crate::crypto::ocsp::asn1::BasicOcspResponse::from_der(bytes.response.as_bytes())
-                .unwrap();
+        let mut basic = crate::crypto::tests::ocsp::asn1::BasicOcspResponse::from_der(
+            bytes.response.as_bytes(),
+        )
+        .unwrap();
         // The responder certificate is outside ResponseData: changing its
         // profile leaves the OCSP signature and certificate binding intact.
         let cert = &mut basic.certs.as_mut().unwrap()[0];

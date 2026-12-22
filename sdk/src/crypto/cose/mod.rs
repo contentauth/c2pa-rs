@@ -74,6 +74,8 @@ pub(crate) use sigtst::{
     get_cose_tst_info, timestamp_token_bytes_from_sign1, timestamp_token_from_response,
     validate_cose_tst_info, validate_cose_tst_info_async,
 };
+#[cfg(test)]
+pub(crate) use sigtst::{request_signing_timestamp, request_signing_timestamp_async};
 
 mod time_stamp_storage;
 pub use time_stamp_storage::TimeStampStorage;

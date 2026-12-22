@@ -337,7 +337,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        crypto::{cert_chain_pem_to_der, ocsp::asn1::OcspRequest},
+        crypto::{cert_chain_pem_to_der, tests::ocsp::asn1::OcspRequest},
         http::{HttpResolverError, SyncHttpResolver},
     };
 
@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn request_encodes_subject_serial_issuer_hashes_and_null_sha1_parameters() {
         let certs = ca_chain();
-        let responder = crate::crypto::ocsp::test_responder::IssuerResponder::new();
+        let responder = crate::crypto::tests::ocsp::test_responder::IssuerResponder::new();
 
         for index in [0, 1] {
             let requests = process_ocsp_responders(&certs, index).unwrap();

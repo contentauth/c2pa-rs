@@ -32,12 +32,14 @@ use x509_cert::{
     Certificate,
 };
 
-use crate::crypto::ocsp::asn1::{BasicOcspResponse, ResponderId, Response};
+use crate::crypto::tests::ocsp::asn1::{
+    BasicOcspResponse, OcspGeneralizedTime, ResponderId, Response,
+};
 
 const GOOD_RESPONSE: &[u8] =
-    include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+    include_bytes!("../../../../tests/fixtures/crypto/ocsp/response_good.der");
 
-pub(crate) fn ocsp_time(datetime: time::OffsetDateTime) -> super::asn1::OcspGeneralizedTime {
+pub(crate) fn ocsp_time(datetime: time::OffsetDateTime) -> OcspGeneralizedTime {
     let datetime = datetime.to_offset(time::UtcOffset::UTC);
     let mut value = datetime
         .format(time::macros::format_description!(
@@ -51,7 +53,7 @@ pub(crate) fn ocsp_time(datetime: time::OffsetDateTime) -> super::asn1::OcspGene
 
     value.push('Z');
 
-    super::asn1::OcspGeneralizedTime::from_der(
+    OcspGeneralizedTime::from_der(
         &Any::new(der::Tag::GeneralizedTime, value.as_bytes())
             .unwrap()
             .to_der()
@@ -88,7 +90,7 @@ impl IssuerResponder {
     pub(crate) fn with_seed(seed: [u8; 32]) -> Self {
         let key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let mut chain: Vec<Certificate> = pem::parse_many(include_bytes!(
-            "../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem"
+            "../../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem"
         ))
         .unwrap()
         .into_iter()

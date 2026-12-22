@@ -21,6 +21,9 @@ pub(crate) mod internal;
 pub mod ocsp;
 pub mod time_stamp;
 
+#[cfg(test)]
+pub(crate) mod tests;
+
 /// Parse a PEM certificate chain into DER-encoded certificates, end-entity
 /// first.
 ///

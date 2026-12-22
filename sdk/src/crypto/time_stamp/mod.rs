@@ -26,10 +26,6 @@ pub(crate) use provider::default_timestamp_request_body;
 #[allow(deprecated)]
 pub use provider::{default_rfc3161_message, AsyncTimeStampProvider, TimeStampProvider};
 
-mod response;
-#[cfg(test)]
-pub(crate) use response::tests::response_der;
-
 pub(crate) mod verify;
 pub(crate) use verify::tsa_signer_certificate_from_token;
 #[allow(deprecated)]
