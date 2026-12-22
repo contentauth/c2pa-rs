@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, Write},
+    str::FromStr,
     sync::Arc,
 };
 
@@ -202,14 +203,21 @@ fn default_format() -> String {
     "application/octet-stream".to_owned()
 }
 
-// TryFrom implementations for ManifestDefinition
+/// Parses a manifest definition from a JSON string.
+impl FromStr for ManifestDefinition {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        serde_json::from_str(value).map_err(Error::JsonError)
+    }
+}
 
 /// Implement TryFrom for &str (JSON string).
 impl TryFrom<&str> for ManifestDefinition {
     type Error = Error;
 
     fn try_from(value: &str) -> Result<Self> {
-        serde_json::from_str(value).map_err(Error::JsonError)
+        value.parse()
     }
 }
 
@@ -4646,6 +4654,41 @@ mod tests {
     }
 
     #[test]
+    fn test_manifest_definition_from_str() {
+        let json = manifest_json();
+        let definitions = [
+            json.parse::<ManifestDefinition>(),
+            ManifestDefinition::try_from(json.as_str()),
+            ManifestDefinition::try_from(json.clone()),
+            ManifestDefinition::try_from(&json),
+        ];
+
+        for definition in definitions {
+            let definition = definition.unwrap();
+            assert_eq!(definition.title.as_deref(), Some("Test_Manifest"));
+            assert_eq!(definition.format, "image/jpeg");
+            assert_eq!(definition.instance_id, "1234");
+        }
+    }
+
+    #[test]
+    fn test_manifest_definition_from_str_invalid_json() {
+        for json in ["not JSON", r#"{"title": 42}"#] {
+            let owned = json.to_owned();
+            let definitions = [
+                json.parse::<ManifestDefinition>(),
+                ManifestDefinition::try_from(json),
+                ManifestDefinition::try_from(owned.clone()),
+                ManifestDefinition::try_from(&owned),
+            ];
+
+            for definition in definitions {
+                assert!(matches!(definition, Err(Error::JsonError(_))));
+            }
+        }
+    }
+
+    #[test]
     fn test_omitted_claim_generator_info_is_empty_vec() {
         let json = json!({
             "title": "Test_Manifest",
@@ -4888,6 +4931,104 @@ mod tests {
             .find_assertion("c2pa.soft-binding")
             .unwrap();
         assert_eq!(sb.blocks[0].value, payload);
+    }
+
+    /// A `cawg.metadata` assertion that `Metadata` can't parse (JSON-LD `@context` as an
+    /// array, or no `@context`) is reported as stored, and doesn't stop the manifest
+    /// from loading. Each is reported with the content type it was stored with.
+    #[test]
+    fn test_unparseable_metadata_assertion_still_reads() {
+        let cases = [
+            (
+                serde_json::json!({
+                    "@context": ["https://schema.org/", { "dc": "http://purl.org/dc/elements/1.1/" }],
+                    "dc:title": "Hills",
+                }),
+                true,
+            ),
+            (serde_json::json!({ "dc:title": "Hills" }), true),
+            (
+                serde_json::json!({
+                    "@context": { "dc": "http://purl.org/dc/elements/1.1/" },
+                    "dc:title": "Hills",
+                }),
+                false,
+            ),
+        ];
+        for (metadata, as_json) in cases {
+            let mut builder = Builder::default();
+            builder.set_intent(BuilderIntent::Create(DigitalSourceType::DigitalCapture));
+            if as_json {
+                builder
+                    .add_assertion_json("cawg.metadata", &metadata)
+                    .unwrap();
+            } else {
+                builder.add_assertion("cawg.metadata", &metadata).unwrap();
+            }
+            let mut source = Cursor::new(TEST_IMAGE_CLEAN);
+            let mut dest = Cursor::new(Vec::new());
+            let signer = test_signer(SigningAlg::Ps256);
+            builder
+                .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
+                .unwrap();
+
+            dest.set_position(0);
+            let reader = Reader::default()
+                .with_stream("image/jpeg", &mut dest)
+                .unwrap();
+            let assertion = reader
+                .active_manifest()
+                .unwrap()
+                .assertions()
+                .iter()
+                .find(|a| a.label() == "cawg.metadata")
+                .unwrap();
+            assert_eq!(assertion.value().unwrap(), &metadata);
+            let expected_kind = if as_json {
+                ManifestAssertionKind::Json
+            } else {
+                ManifestAssertionKind::Cbor
+            };
+            assert_eq!(assertion.kind(), &expected_kind);
+        }
+    }
+
+    /// A metadata assertion other than `c2pa.metadata` that isn't a JSON object is
+    /// reported as `assertion.json.invalid`; the manifest still loads.
+    #[test]
+    fn test_metadata_assertion_not_an_object() {
+        // Verifying after signing would reject the asset this test needs to write.
+        let context = Context::new()
+            .with_settings(r#"{"verify": {"verify_after_sign": false}}"#)
+            .unwrap();
+        let mut builder = Builder::from_context(context);
+        builder.set_intent(BuilderIntent::Create(DigitalSourceType::DigitalCapture));
+        builder
+            .add_assertion_json("cawg.metadata", &serde_json::json!(["not", "a", "map"]))
+            .unwrap();
+        let mut source = Cursor::new(TEST_IMAGE_CLEAN);
+        let mut dest = Cursor::new(Vec::new());
+        let signer = test_signer(SigningAlg::Ps256);
+        builder
+            .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
+            .unwrap();
+
+        dest.set_position(0);
+        let reader = Reader::default()
+            .with_stream("image/jpeg", &mut dest)
+            .unwrap();
+        let failures = reader
+            .validation_results()
+            .unwrap()
+            .active_manifest()
+            .unwrap()
+            .failure();
+        assert!(
+            failures.iter().any(|s| s.code() == "assertion.json.invalid"
+                && s.url()
+                    .is_some_and(|u| u.ends_with("/c2pa.assertions/cawg.metadata"))),
+            "{failures:?}"
+        );
     }
 
     #[test]

@@ -108,12 +108,9 @@ fn get_cai_segments(jpeg: &img_parts::jpeg::Jpeg) -> Result<Vec<usize>> {
                 cai_segs.push(i);
             } else {
                 // check if this is a CAI JUMBF block
-                let jumb_type = &raw_vec
-                    .as_mut_slice()
-                    .get(24..28)
-                    .ok_or(Error::InvalidAsset(
-                        "Invalid JPEG CAI JUMBF block".to_string(),
-                    ))?;
+                let jumb_type = &raw_vec.get(24..28).ok_or(Error::InvalidAsset(
+                    "Invalid JPEG CAI JUMBF block".to_string(),
+                ))?;
 
                 let is_cai = vec_compare(&C2PA_MARKER, jumb_type);
                 if is_cai {
@@ -790,7 +787,6 @@ fn make_box_maps(input_stream: &mut dyn ReadSeek) -> Result<(Vec<BoxMap>, AppSeg
                     } else {
                         // check if this is a CAI JUMBF block
                         let jumb_type = raw_vec
-                            .as_mut_slice()
                             .get(24..28)
                             .ok_or(Error::InvalidAsset(
                                 "Invalid JPEG CAI JUMBF block".to_string(),
