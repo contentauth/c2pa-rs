@@ -11,7 +11,7 @@
 // specific language governing permissions and limitations under
 // each license.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use c2pa_raw_crypto::{signer_from_private_key, RawSigner, RawSignerError, SigningAlg};
 use http::Request;
@@ -21,23 +21,22 @@ use crate::{
     create_signer,
     crypto::cert_chain_pem_to_der,
     dynamic_assertion::DynamicAssertion,
-    http::{SyncGenericResolver, SyncHttpResolver},
+    http::{RequestTimeout, SyncGenericResolver, SyncHttpResolver},
     identity::{
         builder::{CredentialHolder, IdentityAssertionBuilder, IdentityBuilderError},
         x509::X509CredentialHolder,
         SignerPayload,
     },
-    settings::{Settings, SettingsValidate},
+    settings::{SettingsValidate, DEFAULT_HTTP_REQUEST_TIMEOUT_IN_MS},
     signer::OwnedSignerWrapper,
     BoxedSigner, Error, Result, Signer,
 };
 
 /// Settings for configuring a local or remote [`Signer`].
 ///
-/// A [`Signer`] can be obtained by calling the [`signer()`] function.
+/// A [`Signer`] can be created with [`SignerSettings::c2pa_signer`].
 ///
 /// [`Signer`]: crate::Signer
-/// [`signer()`]: crate::settings::Settings::signer
 #[cfg_attr(feature = "json_schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,44 +77,14 @@ pub enum SignerSettings {
 }
 
 impl SignerSettings {
-    // TODO: add async signer
-    /// Returns the constructed signer from the thread-local `signer` settings field.
+    /// Returns a c2pa signer using the provided signer settings.
     ///
-    /// If the signer settings aren't specified, this function will return [Error::MissingSignerSettings].
-    ///
-    /// Configure the signer via a [`Context`](crate::Context) passed explicitly to
-    /// [`Builder::from_context`](crate::Builder::from_context) instead.
-    #[deprecated(
-        note = "Configure the signer via `Context` and pass it to `Builder::from_context` instead of using thread-local signer settings. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-    )]
-    pub fn signer() -> Result<BoxedSigner> {
-        let signer_info = match Settings::get_thread_local_value::<Option<SignerSettings>>("signer")
-        {
-            Ok(Some(signer_info)) => signer_info,
-            #[cfg(test)]
-            _ => {
-                return Ok(crate::utils::test_signer::test_signer(SigningAlg::Ps256));
-            }
-            #[cfg(not(test))]
-            _ => {
-                return Err(Error::MissingSignerSettings);
-            }
-        };
-
-        let c2pa_signer = Self::c2pa_signer(signer_info)?;
-
-        // TO DISCUSS: What if get_value returns an Err(...)?
-        if let Ok(Some(cawg_x509_settings)) =
-            Settings::get_thread_local_value::<Option<SignerSettings>>("cawg_x509_signer")
-        {
-            cawg_x509_settings.cawg_signer(c2pa_signer)
-        } else {
-            Ok(c2pa_signer)
-        }
+    /// Remote signing requests use the default 10-second HTTP request limit.
+    pub fn c2pa_signer(self) -> Result<BoxedSigner> {
+        self.c2pa_signer_with_timeout(Duration::from_millis(DEFAULT_HTTP_REQUEST_TIMEOUT_IN_MS))
     }
 
-    /// Returns a c2pa signer using the provided signer settings.
-    pub fn c2pa_signer(self) -> Result<BoxedSigner> {
+    pub(crate) fn c2pa_signer_with_timeout(self, timeout: Duration) -> Result<BoxedSigner> {
         match self {
             SignerSettings::Local {
                 alg,
@@ -143,13 +112,27 @@ impl SignerSettings {
                     reserve_size,
                     certs,
                     tsa_url,
+                    timeout,
                 }))
             }
         }
     }
 
     /// Returns a CAWG X.509 identity signer that wraps the provided c2pa signer.
+    ///
+    /// Remote signing requests use the default 10-second HTTP request limit.
     pub fn cawg_signer(self, c2pa_signer: BoxedSigner) -> Result<BoxedSigner> {
+        self.cawg_signer_with_timeout(
+            c2pa_signer,
+            Duration::from_millis(DEFAULT_HTTP_REQUEST_TIMEOUT_IN_MS),
+        )
+    }
+
+    pub(crate) fn cawg_signer_with_timeout(
+        self,
+        c2pa_signer: BoxedSigner,
+        timeout: Duration,
+    ) -> Result<BoxedSigner> {
         match self {
             SignerSettings::Local {
                 alg: cawg_alg,
@@ -190,6 +173,7 @@ impl SignerSettings {
                     cawg_sign_cert.as_bytes(),
                     cawg_referenced_assertions.unwrap_or_default(),
                     cawg_roles.unwrap_or_default(),
+                    timeout,
                 )?;
                 Ok(Box::new(signer))
             }
@@ -261,6 +245,7 @@ impl CawgX509IdentitySigner {
         sign_cert: &[u8],
         referenced_assertions: Vec<String>,
         roles: Vec<String>,
+        timeout: Duration,
     ) -> Result<Self> {
         let identity_cert_chain = cert_chain_pem_to_der(sign_cert)?;
 
@@ -276,6 +261,7 @@ impl CawgX509IdentitySigner {
                 url,
                 alg,
                 max_signature_size,
+                timeout,
             }),
             identity_cert_chain,
             referenced_assertions,
@@ -333,12 +319,20 @@ impl Signer for CawgX509IdentitySigner {
         self.c2pa_signer.timestamp_request_body(message)
     }
 
-    fn send_timestamp_request(&self, message: &[u8]) -> Option<Result<Vec<u8>>> {
-        self.c2pa_signer.send_timestamp_request(message)
+    fn send_timestamp_request(
+        &self,
+        message: &[u8],
+        context: &crate::Context,
+    ) -> Option<Result<Vec<u8>>> {
+        self.c2pa_signer.send_timestamp_request(message, context)
     }
 
     fn ocsp_val(&self) -> Option<Vec<u8>> {
         self.c2pa_signer.ocsp_val()
+    }
+
+    fn ocsp_vals(&self) -> Vec<Vec<u8>> {
+        self.c2pa_signer.ocsp_vals()
     }
 
     fn direct_cose_handling(&self) -> bool {
@@ -457,12 +451,20 @@ impl Signer for CawgIdentitySigner {
         self.c2pa_signer.timestamp_request_body(message)
     }
 
-    fn send_timestamp_request(&self, message: &[u8]) -> Option<Result<Vec<u8>>> {
-        self.c2pa_signer.send_timestamp_request(message)
+    fn send_timestamp_request(
+        &self,
+        message: &[u8],
+        context: &crate::Context,
+    ) -> Option<Result<Vec<u8>>> {
+        self.c2pa_signer.send_timestamp_request(message, context)
     }
 
     fn ocsp_val(&self) -> Option<Vec<u8>> {
         self.c2pa_signer.ocsp_val()
+    }
+
+    fn ocsp_vals(&self) -> Vec<Vec<u8>> {
+        self.c2pa_signer.ocsp_vals()
     }
 
     fn direct_cose_handling(&self) -> bool {
@@ -502,13 +504,16 @@ pub(crate) struct RemoteSigner {
     certs: Vec<Vec<u8>>,
     reserve_size: usize,
     tsa_url: Option<String>,
+    timeout: Duration,
 }
 
 impl Signer for RemoteSigner {
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>> {
         use std::io::Read;
 
-        let request = Request::post(&self.url).body(data.to_vec())?;
+        let request = Request::post(&self.url)
+            .extension(RequestTimeout(self.timeout))
+            .body(data.to_vec())?;
         let response = SyncGenericResolver::with_redirects()
             .unwrap_or_default()
             .http_resolve(request)
@@ -551,6 +556,7 @@ struct RemoteRawSigner {
     url: String,
     alg: SigningAlg,
     max_signature_size: usize,
+    timeout: Duration,
 }
 
 impl RawSigner for RemoteRawSigner {
@@ -558,6 +564,7 @@ impl RawSigner for RemoteRawSigner {
         use std::io::Read;
 
         let request = Request::post(&self.url)
+            .extension(RequestTimeout(self.timeout))
             .body(data.to_vec())
             .map_err(|e| RawSignerError::InternalError(e.to_string()))?;
         let response = SyncGenericResolver::with_redirects()
@@ -622,13 +629,6 @@ pub mod tests {
                     .into()
             });
         })
-    }
-
-    /// Legacy test verifying the deprecated thread-local signer API still works.
-    #[test]
-    #[allow(deprecated)]
-    fn test_thread_local_signer() {
-        assert!(Settings::signer().is_ok());
     }
 
     #[test]
@@ -734,6 +734,52 @@ pub mod tests {
 
         // dynamic_assertions still returns one builder even with empty refs/roles.
         assert_eq!(combined.dynamic_assertions().len(), 1);
+    }
+
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(feature = "http_ureq", feature = "http_reqwest_blocking")
+    ))]
+    #[test]
+    fn test_remote_signers_apply_request_timeout() {
+        use std::time::{Duration, Instant};
+
+        use c2pa_raw_crypto::RawSigner;
+
+        use super::RemoteRawSigner;
+
+        let alg = SigningAlg::Ps384;
+        let (sign_cert, _) = test_signer::cert_chain_and_private_key_for_alg(alg);
+        let timeout = Duration::from_millis(100);
+
+        let (url, server) = crate::http::tests::slow_server(false);
+        let settings = super::SignerSettings::Remote {
+            url,
+            alg,
+            sign_cert: String::from_utf8(sign_cert.to_vec()).unwrap(),
+            tsa_url: None,
+            referenced_assertions: None,
+            roles: None,
+        };
+        let signer = settings.c2pa_signer_with_timeout(timeout).unwrap();
+        let started = Instant::now();
+        assert!(signer.sign(&[1, 2, 3]).is_err());
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+
+        let (url, server) = crate::http::tests::slow_server(false);
+        let raw_signer = RemoteRawSigner {
+            url,
+            alg,
+            max_signature_size: 10_000,
+            timeout,
+        };
+        let started = Instant::now();
+        assert!(raw_signer.sign(&[1, 2, 3]).is_err());
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
