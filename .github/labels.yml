@@ -2,8 +2,8 @@
 # crazy-max/ghaction-github-labeler. Add long-lasting labels here rather
 # than creating them by hand in the GitHub UI.
 #
-# NOTE: This file intentionally lists only the labels the release process
-# depends on. Per-line backport labels (backport-v0.<N>) can be created
+# NOTE: This file lists long-lasting repository labels.
+# Per-line backport labels (backport-v0.<N>) can be created
 # manually on demand in the rare event that a security or other backport is
 # created for a release train that is considered retired.
 
@@ -18,6 +18,14 @@
 - name: awaiting-cla-signature
   color: "d93f0b"
   description: "Third-party PR is blocked until the author signs the Adobe CLA"
+
+- name: awaiting-asset-io-refactor
+  color: "d93f0b"
+  description: "On hold pending the foundational asset-I/O refactor"
+
+- name: awaiting-pki-refactor
+  color: "d93f0b"
+  description: "On hold pending the foundational PKI refactor"
 
 - name: check-release
   color: "1d76db"
