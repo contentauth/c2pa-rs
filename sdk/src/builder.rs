@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, Write},
+    str::FromStr,
     sync::Arc,
 };
 
@@ -202,14 +203,21 @@ fn default_format() -> String {
     "application/octet-stream".to_owned()
 }
 
-// TryFrom implementations for ManifestDefinition
+/// Parses a manifest definition from a JSON string.
+impl FromStr for ManifestDefinition {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        serde_json::from_str(value).map_err(Error::JsonError)
+    }
+}
 
 /// Implement TryFrom for &str (JSON string).
 impl TryFrom<&str> for ManifestDefinition {
     type Error = Error;
 
     fn try_from(value: &str) -> Result<Self> {
-        serde_json::from_str(value).map_err(Error::JsonError)
+        value.parse()
     }
 }
 
@@ -4643,6 +4651,41 @@ mod tests {
         // convert back to json and compare to original
         let builder_json = serde_json::to_string(&builder.definition).unwrap();
         assert_eq!(builder_json, stripped_json);
+    }
+
+    #[test]
+    fn test_manifest_definition_from_str() {
+        let json = manifest_json();
+        let definitions = [
+            json.parse::<ManifestDefinition>(),
+            ManifestDefinition::try_from(json.as_str()),
+            ManifestDefinition::try_from(json.clone()),
+            ManifestDefinition::try_from(&json),
+        ];
+
+        for definition in definitions {
+            let definition = definition.unwrap();
+            assert_eq!(definition.title.as_deref(), Some("Test_Manifest"));
+            assert_eq!(definition.format, "image/jpeg");
+            assert_eq!(definition.instance_id, "1234");
+        }
+    }
+
+    #[test]
+    fn test_manifest_definition_from_str_invalid_json() {
+        for json in ["not JSON", r#"{"title": 42}"#] {
+            let owned = json.to_owned();
+            let definitions = [
+                json.parse::<ManifestDefinition>(),
+                ManifestDefinition::try_from(json),
+                ManifestDefinition::try_from(owned.clone()),
+                ManifestDefinition::try_from(&owned),
+            ];
+
+            for definition in definitions {
+                assert!(matches!(definition, Err(Error::JsonError(_))));
+            }
+        }
     }
 
     #[test]
