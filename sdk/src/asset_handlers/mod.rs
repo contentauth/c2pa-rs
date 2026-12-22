@@ -32,6 +32,8 @@ mod asset_io_riff_test;
 pub mod bmff_io;
 #[cfg(any(not(feature = "unstable_asset_io"), test))]
 pub mod c2pa_io;
+// Self-contained (asset_io traits only); asset-io has no .facti support, so it is built in both modes.
+pub mod facti_io;
 #[cfg(any(not(feature = "unstable_asset_io"), test))]
 pub mod flac_io;
 #[cfg(any(not(feature = "unstable_asset_io"), test))]
