@@ -22,13 +22,11 @@ use c2pa_raw_crypto::{RawSignerError, SigningAlg};
 use crate::{
     claim::Claim,
     cose_validator::verify_cose,
-    crypto::{
-        cose::{
-            sign, sign_async, AsyncCoseSigner, CertificateRole, CertificateTrustPolicy, CoseSigner,
-            TimeStampStorage,
-        },
-        time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
+    crypto::cose::{
+        sign, sign_async, AsyncCoseSigner, CertificateRole, CertificateTrustPolicy, CoseSigner,
+        TimeStampStorage,
     },
+    pki::time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
     settings::Settings,
     status_tracker::{ErrorBehavior, StatusTracker},
     AsyncSigner, Context, Error, Result, Signer,
@@ -367,7 +365,7 @@ mod tests {
 
         fn timestamp_request_body(&self, message: &[u8]) -> Result<Vec<u8>> {
             *self.1.lock().unwrap() += 1;
-            crate::crypto::time_stamp::default_timestamp_request_body(message).map_err(Into::into)
+            crate::pki::time_stamp::default_timestamp_request_body(message).map_err(Into::into)
         }
     }
 
@@ -557,7 +555,7 @@ mod tests {
 
     #[c2pa_test_async]
     async fn timestamp_overrides_keep_dispatch_and_context() {
-        use crate::crypto::time_stamp::{AsyncTimeStampProvider, TimeStampProvider};
+        use crate::pki::time_stamp::{AsyncTimeStampProvider, TimeStampProvider};
         let resolver = TimestampResolver::default();
         let context = timestamp_context(resolver.clone(), 2, 37);
         assert_eq!(

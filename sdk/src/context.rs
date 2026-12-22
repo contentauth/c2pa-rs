@@ -2124,7 +2124,7 @@ mod tests {
 
     #[test]
     fn test_cancelled_requests_convert_to_operation_cancelled() {
-        use crate::{crypto::time_stamp::TimeStampError, http::HttpResolverError};
+        use crate::{http::HttpResolverError, pki::time_stamp::TimeStampError};
 
         assert!(matches!(
             Error::from(HttpResolverError::Cancelled),

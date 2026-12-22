@@ -19,6 +19,16 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ### Deprecated
 
+* The public `crypto::time_stamp` items are deprecated in 0.93.0 for removal
+  in 0.94.0 (scheduled for mid-March 2027). Replace that namespace with
+  `pki::time_stamp`; the old paths directly reexport the same SDK types,
+  traits, and functions. Private helpers have moved without compatibility
+  aliases. SDK context, retries, trust policy, reporting, and provider
+  behavior are unchanged. The previously deprecated `default_rfc3161_message`
+  and `tsa_signer_cert_der_from_token` helpers retain their existing
+  deprecations at the new paths. Rust warns for imports of the deprecated
+  module, but currently does not propagate reexport deprecations to direct
+  item imports.
 * `crypto::cose::Verifier`, `crypto::cose::CoseError`, and
   `identity::x509::X509SignatureVerifier` are
   deprecated in 0.93.0 for removal in 0.94.0 (scheduled for mid-March 2027).

@@ -27,15 +27,13 @@ use std::sync::{
 
 use async_trait::async_trait;
 use c2pa::{
-    crypto::{
-        cose::{AsyncCoseSigner, Verifier},
-        time_stamp::{AsyncTimeStampProvider, TimeStampError},
-    },
+    crypto::cose::{AsyncCoseSigner, Verifier},
     identity::{
         builder::{AsyncCredentialHolder, IdentityBuilderError},
         x509::{AsyncX509CredentialHolder, X509SignatureVerifier},
         SignatureVerifier, SignerPayload,
     },
+    pki::time_stamp::{AsyncTimeStampProvider, TimeStampError},
     status_tracker::StatusTracker,
     Context, RawSigner, RawSignerError, SigningAlg,
 };

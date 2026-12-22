@@ -314,17 +314,14 @@ mod tests {
                     TimeStampStorage, TrustAnchorType,
                 },
                 tests::time_stamp::response_der,
-                time_stamp::{
-                    verify::{
-                        message_imprint_regression::build_token_at,
-                        tsa_signer_certificate_from_token,
-                    },
-                    AsyncTimeStampProvider, TimeStampError,
-                },
             },
             identity::{
                 builder::{AsyncCredentialHolder, IdentityBuilderError},
                 SignatureVerifier, SignerPayload,
+            },
+            pki::time_stamp::{
+                message_imprint_regression::build_token_at, tsa_signer_certificate_from_token,
+                AsyncTimeStampProvider, TimeStampError,
             },
             Context, RawSigner, RawSignerError,
         };

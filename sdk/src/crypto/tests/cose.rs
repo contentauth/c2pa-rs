@@ -34,8 +34,8 @@ use crate::{
 /// provided [`TimeStampProvider`] or [`AsyncTimeStampProvider`] to request a
 /// timestamp for that block of data.
 ///
-/// [`TimeStampProvider`]: crate::crypto::time_stamp::TimeStampProvider
-/// [`AsyncTimeStampProvider`]: crate::crypto::time_stamp::AsyncTimeStampProvider
+/// [`TimeStampProvider`]: crate::pki::time_stamp::TimeStampProvider
+/// [`AsyncTimeStampProvider`]: crate::pki::time_stamp::AsyncTimeStampProvider
 #[async_generic(
     async_signature(
         ts_provider: &dyn AsyncCoseSigner,

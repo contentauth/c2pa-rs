@@ -20,10 +20,8 @@ use thiserror::Error;
     reason = "Retain the legacy COSE error conversion boundary."
 )]
 use crate::{
-    crypto::{cose::CoseError, time_stamp::TimeStampError},
-    http::HttpResolverError,
-    store::InvalidClaimError,
-    ValidationResults,
+    crypto::cose::CoseError, http::HttpResolverError, pki::time_stamp::TimeStampError,
+    store::InvalidClaimError, ValidationResults,
 };
 
 /// `Error` enumerates errors returned by most C2PA toolkit operations.
@@ -293,7 +291,7 @@ pub enum Error {
     InsufficientMemory,
 
     #[error(transparent)]
-    TimeStampError(crate::crypto::time_stamp::TimeStampError),
+    TimeStampError(crate::pki::time_stamp::TimeStampError),
 
     #[error(transparent)]
     RawSignatureValidationError(#[from] c2pa_raw_crypto::RawSignatureValidationError),

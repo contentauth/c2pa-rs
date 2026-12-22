@@ -31,9 +31,9 @@ use crate::{
             CertificateTrustError, CertificateTrustPolicy, CoseError, TimeStampStorage, Verifier,
         },
         internal,
-        time_stamp::{verify_time_stamp, TimeStampError},
     },
     log_item,
+    pki::time_stamp::{verify_time_stamp, TimeStampError},
     status_tracker::StatusTracker,
     validation_status,
 };
@@ -381,11 +381,10 @@ mod tests {
     use crate::{
         assertions::{DataHash, TimeStamp, UserCbor},
         claim::Claim,
-        crypto::{
-            cose::TrustAnchorType, time_stamp::verify::message_imprint_regression::build_token_at,
-        },
+        crypto::cose::TrustAnchorType,
         identity::{IdentityAssertion, SignerPayload},
         manifest::StoreOptions,
+        pki::time_stamp::message_imprint_regression::build_token_at,
         settings::{Settings, TrustAnchor, TrustListKind},
         store::Store,
         Context, Manifest,
@@ -754,7 +753,7 @@ mod tests {
         let data =
             contentauth_pki::sdk_compat::cose::countersignature_input(&sign1.protected, &bytes);
         let token = build_token_at(&data, time);
-        let cert = crate::crypto::time_stamp::tsa_signer_certificate_from_token(&token)
+        let cert = crate::pki::time_stamp::tsa_signer_certificate_from_token(&token)
             .unwrap()
             .unwrap();
         sign1.unprotected.rest.push((
@@ -1053,7 +1052,7 @@ mod tests {
                 b"20270331235959Z",
             );
 
-            let cert = crate::crypto::time_stamp::tsa_signer_certificate_from_token(&token)
+            let cert = crate::pki::time_stamp::tsa_signer_certificate_from_token(&token)
                 .unwrap()
                 .unwrap();
 

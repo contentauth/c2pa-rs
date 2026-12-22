@@ -11,22 +11,65 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Functions for working with [RFC 3161] time stamp service providers.
+//! Deprecated timestamp paths retained for compatibility.
 //!
-//! [RFC 3161]: https://www.ietf.org/rfc/rfc3161.txt
+//! Use [`crate::pki::time_stamp`] instead. These reexports preserve the original
+//! types, traits, functions, and conversions without an additional adapter.
+//!
+//! Rust warns when importing this deprecated module, but currently does not
+//! propagate deprecation annotations on reexports to direct item imports.
+//! The aliases remain deprecated even where the compiler emits no warning.
 
-mod error;
-pub use error::TimeStampError;
-
-mod http_request;
-pub use http_request::{default_rfc3161_request, default_rfc3161_request_async};
-
-mod provider;
-pub(crate) use provider::default_timestamp_request_body;
-#[allow(deprecated)]
-pub use provider::{default_rfc3161_message, AsyncTimeStampProvider, TimeStampProvider};
-
-pub(crate) mod verify;
-pub(crate) use verify::tsa_signer_certificate_from_token;
-#[allow(deprecated)]
-pub use verify::{tsa_signer_cert_der_from_token, verify_time_stamp, verify_time_stamp_async};
+#[allow(
+    deprecated,
+    reason = "Reexport the independently deprecated request helper."
+)]
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp; the request-message helper remains deprecated there. Use contentauth_pki::timestamp::acquisition::request_body with a fresh host-supplied nonce instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::default_rfc3161_message;
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp. Use c2pa::pki::time_stamp::default_rfc3161_request instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::default_rfc3161_request;
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp. Use c2pa::pki::time_stamp::default_rfc3161_request_async instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::default_rfc3161_request_async;
+#[allow(
+    deprecated,
+    reason = "Reexport the independently deprecated certificate helper."
+)]
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp; the certificate-lookup helper remains deprecated there. Use contentauth_pki::timestamp::verification::signer_certificate_from_token instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::tsa_signer_cert_der_from_token;
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp. Use c2pa::pki::time_stamp::verify_time_stamp instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::verify_time_stamp;
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp. Use c2pa::pki::time_stamp::verify_time_stamp_async instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::verify_time_stamp_async;
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp. Use c2pa::pki::time_stamp::AsyncTimeStampProvider instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::AsyncTimeStampProvider;
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp. Use c2pa::pki::time_stamp::TimeStampError instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::TimeStampError;
+#[deprecated(
+    since = "0.93.0",
+    note = "Timestamp APIs have moved to c2pa::pki::time_stamp. Use c2pa::pki::time_stamp::TimeStampProvider instead. Scheduled for removal in 0.94.0 (mid-March 2027)."
+)]
+pub use crate::pki::time_stamp::TimeStampProvider;

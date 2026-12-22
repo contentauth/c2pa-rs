@@ -222,6 +222,8 @@ pub mod identity;
 /// The `jumbf_io` module contains the definitions for the JUMBF data in assets.
 pub mod jumbf_io;
 
+pub mod pki;
+
 /// The settings module provides a way to configure the C2PA SDK.
 pub mod settings;
 
