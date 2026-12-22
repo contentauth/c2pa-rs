@@ -14,7 +14,6 @@
 //! Legacy COSE compatibility APIs and their shared error type.
 //!
 //! Deprecated APIs remain operational until their scheduled removal in SDK 0.94.0.
-//! `CoseError` itself is not deprecated.
 
 #![allow(
     deprecated,
@@ -406,6 +405,17 @@ mod tests {
 /// signatures.
 ///
 /// [COSE]: https://datatracker.ietf.org/doc/rfc9052/
+///
+/// Use operation-specific errors from [`contentauth_pki::cose::VerificationError`]
+/// or [`contentauth_pki::cose::SigningError`] for independent COSE mechanics.
+/// Keep high-level SDK errors at the SDK boundary and explicitly map failures
+/// into host errors/reporting. There is no drop-in replacement for this combined
+/// SDK error type; its variants and conversions remain unchanged during the
+/// transition.
+#[deprecated(
+    since = "0.93.0",
+    note = "Use operation-specific contentauth_pki::cose errors with explicit host error/reporting mapping; there is no drop-in replacement. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CoseError {

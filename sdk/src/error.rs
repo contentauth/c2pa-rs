@@ -15,6 +15,10 @@
 
 use thiserror::Error;
 
+#[allow(
+    deprecated,
+    reason = "Retain the legacy COSE error conversion boundary."
+)]
 use crate::{
     crypto::{cose::CoseError, time_stamp::TimeStampError},
     http::HttpResolverError,
@@ -358,6 +362,8 @@ impl From<TimeStampError> for Error {
 /// failures to the host's error/reporting model. This compatibility conversion
 /// loses COSE error details. Rust cannot emit deprecation warnings for `From`
 /// or `Into` calls to a trait implementation.
+/// References to the deprecated `CoseError` type warn independently.
+#[allow(deprecated, reason = "Preserve the deprecated COSE error conversion.")]
 impl From<CoseError> for Error {
     fn from(err: CoseError) -> Self {
         match err {
@@ -386,6 +392,8 @@ impl From<CoseError> for Error {
 /// variants and preserve diagnostics in the host's error/reporting model.
 /// Rust cannot emit deprecation warnings for `From` or `Into` calls to a trait
 /// implementation. The existing mappings remain unchanged during the transition.
+/// References to the deprecated `CoseError` type warn independently.
+#[allow(deprecated, reason = "Preserve the deprecated COSE error conversion.")]
 impl From<Error> for CoseError {
     fn from(err: Error) -> Self {
         match err {

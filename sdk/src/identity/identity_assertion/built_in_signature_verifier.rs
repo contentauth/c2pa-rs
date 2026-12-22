@@ -164,6 +164,7 @@ impl Serialize for BuiltInCredentialSummary {
 
 #[non_exhaustive]
 #[derive(Debug)]
+#[allow(deprecated, reason = "Preserve the existing CAWG X.509 error payload.")]
 pub enum BuiltInSignatureError {
     IcaValidationError(IcaValidationError),
     X509CoseValidationError(CoseError),
@@ -175,6 +176,7 @@ impl From<IcaValidationError> for BuiltInSignatureError {
     }
 }
 
+#[allow(deprecated, reason = "Preserve the existing CAWG X.509 error mapping.")]
 impl From<CoseError> for BuiltInSignatureError {
     fn from(e: CoseError) -> Self {
         Self::X509CoseValidationError(e)

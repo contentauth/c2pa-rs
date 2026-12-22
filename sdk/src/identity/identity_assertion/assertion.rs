@@ -366,6 +366,7 @@ impl IdentityAssertion {
                 ValidationError::InternalError("CBOR serialization error".to_string())
             })?;
 
+            #[allow(deprecated, reason = "Preserve CAWG COSE error reporting.")]
             let signature_result = {
                 let mut remap_guard = X509StatusRemapGuard::new(status_tracker);
                 let status_tracker = remap_guard.status_tracker();

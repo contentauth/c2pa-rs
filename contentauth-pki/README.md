@@ -653,7 +653,8 @@ primitives; no browser executor or clock is introduced.
 
 ## COSE verification boundary
 
-`crypto::cose::Verifier` and `identity::x509::X509SignatureVerifier` are
+`crypto::cose::Verifier`, `crypto::cose::CoseError`, and
+`identity::x509::X509SignatureVerifier` are
 deprecated since SDK 0.93.0 for removal in 0.94.0 (scheduled for mid-March 2027).
 This is a leading edge of public API retirement, using the pre-1.0 policy's
 best-effort exception: there is no drop-in replacement for their configurable
@@ -666,15 +667,20 @@ Signature verification alone is not equivalent to either SDK verifier.
 
 The `From<CoseError> for c2pa::Error` and `From<c2pa::Error> for CoseError`
 conversions are documentation-deprecated on the same schedule. Rust cannot
-mark trait implementations so that downstream `From`/`Into` calls warn; their
+mark trait implementations so that downstream `From`/`Into` calls independently warn;
+references to the deprecated `CoseError` type do warn. The conversion
 mappings remain unchanged. Keep errors typed at the COSE or SDK boundary, or
 explicitly map the relevant variants into host errors/reporting rather than
 relying on these lossy compatibility conversions.
 
 `Verifier`, its implementation and tests, and the shared `CoseError` type now
 live in the private SDK `crypto/cose/deprecated.rs` module with the other legacy
-shims, without duplicate types or extra public re-export hops. `CoseError` itself
-is **not** deprecated, and no other identity API is deprecated by this change.
+shims, without duplicate types or extra public re-export hops. `CoseError` is
+also deprecated: independent COSE consumers should use operation-specific
+`cose::VerificationError` or `cose::SigningError` and explicitly map failures
+into host errors/reporting. These are not drop-in replacements for the combined
+SDK error type. Existing variants and conversions remain unchanged, and no
+other identity API is deprecated by this change.
 
 SDK validation preserves existing acceptance and reporting, but direct users of
 the SDK's codec-exposing APIs have an explicit deprecation transition described
