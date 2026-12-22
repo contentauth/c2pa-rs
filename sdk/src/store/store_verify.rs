@@ -433,6 +433,10 @@ impl Store {
         Ok(())
     }
 
+    #[allow(
+        deprecated,
+        reason = "Collect legacy OCSP response evidence without changing validation policy."
+    )]
     fn get_store_validation_info<'a>(
         &'a self,
         claim: &'a Claim,
@@ -813,6 +817,7 @@ mod ocsp_reporting_tests {
         }
     }
 
+    #[allow(deprecated, reason = "Test retained SDK OCSP response evaluation.")]
     #[async_generic]
     fn evaluate(
         store: &Store,

@@ -27,6 +27,16 @@ const DEFAULT_RESPONSE_VALIDITY_SECONDS: i64 = 24 * 60 * 60;
 
 /// OcspResponse - struct to contain the OCSPResponse DER and the time
 /// for the next OCSP check
+///
+/// Use [`crate::Reader`] for high-level C2PA manifest validation. For independent
+/// OCSP mechanics, use [`contentauth_pki::ocsp::ParsedOcspResponse`] with explicit
+/// host freshness, responder authorization, trust, and reporting policy. There
+/// is no drop-in replacement for this SDK policy-bearing result; its public
+/// fields and behavior remain unchanged during the transition.
+#[deprecated(
+    since = "0.93.0",
+    note = "Use high-level SDK validation or contentauth_pki::ocsp with explicit host policy/reporting; there is no drop-in replacement. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
 pub struct OcspResponse {
     /// Original OCSP DER response.
     pub ocsp_der: Vec<u8>,
@@ -45,6 +55,7 @@ pub struct OcspResponse {
     pub certificate_serial_num: String,
 }
 
+#[allow(deprecated, reason = "Preserve the legacy OCSP response defaults.")]
 impl Default for OcspResponse {
     fn default() -> Self {
         Self {
@@ -57,6 +68,10 @@ impl Default for OcspResponse {
     }
 }
 
+#[allow(
+    deprecated,
+    reason = "Retain SDK OCSP evaluation through the legacy response type."
+)]
 impl OcspResponse {
     /// Convert an OCSP response in DER format to `OcspResponse`.
     /// The correct usage when there is no attested signing time
@@ -326,6 +341,10 @@ pub(crate) use fetch::{fetch_ocsp_response_with_budget, fetch_ocsp_response_with
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        deprecated,
+        reason = "Test the retained legacy OCSP response behavior."
+    )]
     #![allow(clippy::expect_used)]
     #![allow(clippy::panic)]
     #![allow(clippy::unwrap_used)]

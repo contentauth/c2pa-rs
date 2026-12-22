@@ -49,7 +49,7 @@ pub use deprecated::{
 
 #[allow(
     deprecated,
-    reason = "Preserve legacy COSE errors in SDK OCSP processing."
+    reason = "Preserve legacy COSE errors and OCSP responses in SDK OCSP processing."
 )]
 mod ocsp;
 pub use ocsp::OcspFetchPolicy;
