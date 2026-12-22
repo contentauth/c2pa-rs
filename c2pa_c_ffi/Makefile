@@ -27,8 +27,9 @@ IPHONEOS_DEPLOYMENT_TARGET ?= 15.0
 
 # Workaround for cross installation issue with static-mut-refs warning
 # See: https://github.com/cross-rs/cross/issues/1561
-# This clears RUSTFLAGS to prevent -D warnings from failing the cross installation
-CROSS_INSTALL_RUSTFLAGS = RUSTFLAGS=""
+# This clears RUSTFLAGS and relaxes CARGO_BUILD_WARNINGS to prevent denied
+# warnings from failing the cross installation
+CROSS_INSTALL_RUSTFLAGS = RUSTFLAGS="" CARGO_BUILD_WARNINGS=warn
 
 # Android 16KB page size alignment requirement
 ANDROID_LINKER_FLAGS = -C link-arg=-Wl,-z,max-page-size=16384
@@ -205,6 +206,8 @@ release-android-x86_64:
 
 release-emscripten:
 	rustup toolchain install $(EMSCRIPTEN_TOOLCHAIN) --profile minimal --component rust-src --target wasm32-unknown-emscripten
+	# Prebuild side-module support so cache INFO output is not a linker warning.
+	embuilder --pic build crtbegin-mt libclang_rt.builtins-mt
 	EMCC_CFLAGS="-fwasm-exceptions -pthread" \
 	RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals" \
 	C2PA_HEADER_DIR="$(abspath $(TARGET_DIR)/wasm32-unknown-emscripten/release)" \

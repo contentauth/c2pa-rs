@@ -24,8 +24,8 @@ use crate::{
     cose_validator::verify_cose,
     crypto::{
         cose::{
-            check_end_entity_certificate_profile, sign, sign_async, AsyncCoseSigner,
-            CertificateTrustPolicy, CoseSigner, TimeStampStorage,
+            sign, sign_async, AsyncCoseSigner, CertificateRole, CertificateTrustPolicy, CoseSigner,
+            TimeStampStorage,
         },
         time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
     },
@@ -169,7 +169,7 @@ fn signing_cert_valid(signing_cert: &[u8], settings: &Settings) -> Result<()> {
         passthrough_cap.add_valid_ekus(&trust_config);
     }
 
-    Ok(check_end_entity_certificate_profile(
+    Ok(CertificateRole::ClaimSigner.check_profile(
         signing_cert,
         &passthrough_cap,
         &mut cose_log,
@@ -250,8 +250,12 @@ impl AsyncCoseSigner for AsyncSignerWrapper<'_> {
             .map_err(|e| RawSignerError::InternalError(e.to_string()))
     }
 
-    async fn ocsp_responses(&self) -> Vec<Vec<u8>> {
-        self.0.ocsp_vals().await
+    fn reserve_size(&self) -> usize {
+        self.0.reserve_size()
+    }
+
+    async fn ocsp_responses(&self) -> std::result::Result<Vec<Vec<u8>>, RawSignerError> {
+        Ok(self.0.ocsp_vals().await)
     }
 }
 
