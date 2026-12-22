@@ -37,7 +37,7 @@
 //!
 //! # fn main() -> Result<()> {
 //! let stream = std::fs::File::open("tests/fixtures/C.jpg")?;
-//! let reader = Reader::from_stream("image/jpeg", stream)?;
+//! let reader = Reader::default().with_stream("image/jpeg", stream)?;
 //! println!("{}", reader.json());
 //!
 //! if let Some(manifest) = reader.active_manifest() {
@@ -53,7 +53,7 @@
 //! ## Reading a manifest using Context, Settings, and trust list
 //!
 //! Download the official [C2PA trust list](https://opensource.contentauthenticity.org/docs/conformance/trust-lists) PEM and
-//! point `trust.trust_anchors` to its contents.
+//! add its contents to `trust.anchors`.
 //!
 //! ```no_run
 //! use c2pa::{settings::Settings, Context, Reader, Result};
@@ -65,7 +65,10 @@
 //!     let trust_pem = std::fs::read_to_string("path/to/C2PA-TRUST-LIST.pem")?;
 //!
 //!     // Build Settings enabling certificate trust verification against the C2PA trust anchors.
-//!     let settings = Settings::new().with_value("trust.trust_anchors", trust_pem)?;
+//!     let settings = Settings::new().with_value(
+//!         "trust.anchors",
+//!         serde_json::json!([{ "trust_anchors": trust_pem, "trust_kind": "manifest" }]),
+//!     )?;
 //!
 //!     // Create a Context with these settings and read an asset.
 //!     let context = Context::new().with_settings(settings)?;
@@ -265,6 +268,9 @@ pub(crate) enum SigningAlgSchema {
     Ps512,
     Ed25519,
 }
+#[cfg(feature = "unstable_asset_io")]
+#[doc(inline)]
+pub use asset_io::HandlerRegistry;
 pub use error::{Error, Result};
 #[doc(hidden)]
 pub use external_manifest::ManifestPatchCallback;
@@ -312,6 +318,8 @@ pub(crate) mod reader;
 pub(crate) mod resource_store;
 pub(crate) mod salt;
 pub(crate) mod signer;
+#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
+mod spawn_blocking;
 pub(crate) mod spec_versions;
 pub(crate) mod store;
 
