@@ -13,6 +13,11 @@
 
 //! Legacy COSE timestamp-header fixture construction.
 
+#![allow(
+    deprecated,
+    reason = "Exercise retained legacy COSE timestamp-header behavior."
+)]
+
 use async_generic::async_generic;
 use contentauth_pki::sdk_compat::cose::countersignature_input;
 use coset::{HeaderBuilder, ProtectedHeader};
