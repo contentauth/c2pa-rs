@@ -959,3 +959,229 @@ fn signs_and_validates() {
         );
     }
 }
+
+/// `builder.prefer_box_hash` picks a box hash for every container that can name its
+/// boxes, and the result validates; other containers keep the data hash.
+#[test]
+fn prefer_box_hash_applies_to_every_named_box_container() {
+    use crate::{
+        utils::{test::test_context, test_signer::test_signer},
+        Builder, Reader, SigningAlg,
+    };
+    let signer = test_signer(SigningAlg::Ed25519);
+    let mut cases = vec![
+        ("CA.jpg", "image/jpeg", true),
+        ("sample1.png", "image/png", true),
+        ("sample1.gif", "image/gif", true),
+        ("sample1.svg", "image/svg+xml", false),
+        ("sample1.webp", "image/webp", true),
+        ("sample1.wav", "audio/wav", true),
+        ("test.avi", "video/avi", true),
+        ("sample1.mp3", "audio/mpeg", false),
+        ("TUSCANY.TIF", "image/tiff", false),
+    ];
+    if cfg!(feature = "pdf") {
+        cases.push(("basic.pdf", "application/pdf", false));
+    }
+    for (file, mime, boxes) in cases {
+        let src = fs::read(crate::utils::test::fixture_path(file)).unwrap();
+        let context = test_context()
+            .with_settings_value("builder.prefer_box_hash", true)
+            .unwrap();
+        let mut builder = Builder::from_context(context)
+            .with_definition(
+                r#"{"title": "t", "claim_generator_info": [{"name": "t", "version": "1"}]}"#,
+            )
+            .unwrap();
+        let mut out = Cursor::new(Vec::new());
+        builder
+            .sign(signer.as_ref(), mime, &mut Cursor::new(&src), &mut out)
+            .expect("sign");
+        out.set_position(0);
+        let reader = Reader::from_context(test_context())
+            .with_stream(mime, &mut out)
+            .expect("read");
+        assert_eq!(reader.json().contains("c2pa.hash.boxes"), boxes, "{file}");
+        assert_ne!(
+            reader.validation_state(),
+            crate::ValidationState::Invalid,
+            "{file}: {:?}",
+            reader.validation_status()
+        );
+    }
+}
+
+/// A manifest in a stream with several Flate filters reads as it does with the
+/// legacy PDF parser.
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_manifest_with_repeated_flate_filters_is_read() {
+    use lopdf::Object;
+
+    use crate::asset_handlers::pdf::tests::{flate_manifest_stream, pdf_with_manifest_stream};
+
+    let manifest = b"\0\0\0\x08jumb";
+    let inner = flate_manifest_stream(manifest);
+    let mut outer = flate_manifest_stream(&inner.content);
+    outer.dict.set(
+        "Filter",
+        vec![
+            Object::Name(b"FlateDecode".to_vec()),
+            Object::Name(b"FlateDecode".to_vec()),
+        ],
+    );
+    outer
+        .dict
+        .set("DecodeParms", vec![Object::Null, Object::Null]);
+    let bytes = pdf_with_manifest_stream(outer);
+    let adapter = AssetIoAdapter::new("pdf");
+    assert_eq!(
+        adapter
+            .get_reader()
+            .read_c2pa(&mut Cursor::new(&bytes))
+            .unwrap(),
+        manifest
+    );
+}
+
+/// A manifest the container decompresses is held to
+/// `core.max_decompressed_manifest_size_in_mb`.
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_manifest_decompression_honors_the_size_setting() {
+    use crate::{
+        asset_handlers::pdf::tests::{flate_manifest_stream, pdf_with_manifest_stream},
+        store::Store,
+        Context,
+    };
+
+    let bytes = pdf_with_manifest_stream(flate_manifest_stream(&vec![1u8; 2 * 1024 * 1024]));
+    let load = |limit_mb: usize| {
+        let context = Context::new()
+            .with_settings_value("core.max_decompressed_manifest_size_in_mb", limit_mb)
+            .unwrap();
+        let mut stream = Cursor::new(&bytes);
+        let structure = crate::store::open_structure(
+            context.io().container_handler("pdf").unwrap(),
+            &mut stream,
+        )
+        .unwrap();
+        Store::load_jumbf_from_structure(&mut stream, &structure, &context)
+    };
+    assert!(matches!(load(1), Err(Error::InvalidAsset(_))));
+    assert!(load(3).is_ok());
+}
+
+/// A PDF with a populated approval signature is signed in a new revision, which
+/// leaves the signed bytes alone.
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_with_a_populated_signature_is_signed_and_validates() {
+    use crate::{
+        asset_handlers::pdf::tests::pdf_with_populated_signature,
+        utils::{test::test_context, test_signer::test_signer},
+        Builder, Reader, SigningAlg,
+    };
+
+    let source = pdf_with_populated_signature();
+    let mut builder = Builder::from_context(test_context())
+        .with_definition(
+            r#"{"title": "t", "claim_generator_info": [{"name": "t", "version": "1"}]}"#,
+        )
+        .unwrap();
+    let signer = test_signer(SigningAlg::Ed25519);
+    let mut out = Cursor::new(Vec::new());
+    builder
+        .sign(
+            signer.as_ref(),
+            "application/pdf",
+            &mut Cursor::new(&source),
+            &mut out,
+        )
+        .expect("sign a PDF with a populated signature");
+    assert!(out.get_ref().starts_with(&source));
+    out.set_position(0);
+    let reader = Reader::from_context(test_context())
+        .with_stream("application/pdf", &mut out)
+        .unwrap();
+    assert_ne!(
+        reader.validation_state(),
+        crate::ValidationState::Invalid,
+        "{:?}",
+        reader.validation_status()
+    );
+}
+
+/// An ID3v2.3 tag with unsynchronisation is rewritten without it, keeping its frames.
+#[test]
+fn mp3_with_an_unsynchronised_id3_tag_is_signed_and_validates() {
+    use crate::{
+        asset_handlers::id3_helper::ID3V2Header,
+        utils::{test::test_context, test_signer::test_signer},
+        Builder, Reader, SigningAlg,
+    };
+
+    let sample = fs::read(crate::utils::test::fixture_path("sample1.mp3")).unwrap();
+    let audio = match ID3V2Header::parse_from_bytes(&sample[..10]).unwrap() {
+        Some(header) => &sample[header.get_size() as usize..],
+        None => &sample[..],
+    };
+    // A frame holding bytes that unsynchronisation changes (FF E0 is stored FF 00 E0).
+    let value = b"title\xff\xe0end"; // ISO 8859-1
+    let mut frame = b"TXXX".to_vec();
+    let body = [b"\x00".as_slice(), b"d\x00".as_slice(), value.as_slice()].concat();
+    frame.extend((body.len() as u32).to_be_bytes());
+    frame.extend([0, 0]);
+    frame.extend(&body);
+    let mut unsynchronised = Vec::new();
+    for (i, &b) in frame.iter().enumerate() {
+        unsynchronised.push(b);
+        if b == 0xff && frame.get(i + 1).is_none_or(|&n| n == 0 || n >= 0xe0) {
+            unsynchronised.push(0);
+        }
+    }
+    let mut source = b"ID3\x03\x00\x80".to_vec();
+    let size = unsynchronised.len() as u32;
+    source.extend([
+        (size >> 21) as u8 & 0x7f,
+        (size >> 14) as u8 & 0x7f,
+        (size >> 7) as u8 & 0x7f,
+        size as u8 & 0x7f,
+    ]);
+    source.extend(&unsynchronised);
+    source.extend(audio);
+    assert!(unsynchronised.windows(3).any(|w| w == [0xff, 0x00, 0xe0]));
+
+    let mut builder = Builder::from_context(test_context())
+        .with_definition(
+            r#"{"title": "t", "claim_generator_info": [{"name": "t", "version": "1"}]}"#,
+        )
+        .unwrap();
+    let signer = test_signer(SigningAlg::Ed25519);
+    let mut out = Cursor::new(Vec::new());
+    builder
+        .sign(
+            signer.as_ref(),
+            "audio/mpeg",
+            &mut Cursor::new(&source),
+            &mut out,
+        )
+        .expect("sign an MP3 with an unsynchronised ID3 tag");
+    out.set_position(0);
+    let tag = id3::Tag::read_from2(&mut out).unwrap();
+    let extended = tag
+        .extended_texts()
+        .find(|t| t.description == "d")
+        .expect("the frame is kept");
+    assert_eq!(extended.value, "title\u{ff}\u{e0}end");
+    out.set_position(0);
+    let reader = Reader::from_context(test_context())
+        .with_stream("audio/mpeg", &mut out)
+        .unwrap();
+    assert_ne!(
+        reader.validation_state(),
+        crate::ValidationState::Invalid,
+        "{:?}",
+        reader.validation_status()
+    );
+}

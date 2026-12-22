@@ -519,7 +519,7 @@ impl Pdf {
             .ok()?
             .as_dict()
             .ok()?
-            .get(b"EF")
+            .get_deref(b"EF", &self.document)
             .ok()?
             .as_dict()
             .ok()?
@@ -779,6 +779,32 @@ pub(crate) mod tests {
             dictionary! { "Filter" => "FlateDecode" },
             encoder.finish().unwrap(),
         )
+    }
+
+    /// `basic.pdf` with an AcroForm holding a populated signature field.
+    #[cfg(feature = "unstable_asset_io")]
+    pub(crate) fn pdf_with_populated_signature() -> Vec<u8> {
+        let mut pdf = Pdf::from_bytes(include_bytes!("../../tests/fixtures/basic.pdf")).unwrap();
+        let signature = pdf.document.add_object(dictionary! {
+            "Type" => "Sig",
+            "Filter" => "Adobe.PPKLite",
+            "Contents" => Object::string_literal(vec![0u8; 8]),
+        });
+        let field = pdf.document.add_object(dictionary! {
+            "FT" => "Sig",
+            "T" => Object::string_literal("Signature1"),
+            "V" => Object::Reference(signature),
+        });
+        pdf.document.catalog_mut().unwrap().set(
+            "AcroForm",
+            dictionary! {
+                "Fields" => vec![Object::Reference(field)],
+                "SigFlags" => 3,
+            },
+        );
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        bytes
     }
 
     #[test]

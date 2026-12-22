@@ -561,6 +561,76 @@ pub mod tests {
         assert_eq!(found, manifest_bytes.as_slice());
     }
 
+    // An indirect `/EF` dictionary must resolve to the manifest stream, not the
+    // EOF placeholder for a missing manifest. Build inline and indirect variants
+    // in memory and verify their located ranges contain the embedded payload.
+    #[test]
+    fn test_get_object_locations_resolves_indirect_ef_dictionary() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let manifest = b"\0\0\0\x08jumb";
+        for indirect in [false, true] {
+            let mut doc = Document::with_version("1.7");
+            let stream_id = doc.add_object(
+                Stream::new(
+                    dictionary! {
+                        "Type" => "EmbeddedFile",
+                        "Subtype" => "application/c2pa",
+                    },
+                    manifest.to_vec(),
+                )
+                .with_compression(false),
+            );
+            let ef = dictionary! { "F" => Object::Reference(stream_id) };
+            let ef = if indirect {
+                Object::Reference(doc.add_object(ef))
+            } else {
+                Object::Dictionary(ef)
+            };
+            let file_spec_id = doc.add_object(dictionary! {
+                "Type" => "Filespec",
+                "F" => Object::string_literal("c2pa.manifest"),
+                "AFRelationship" => "C2PA_Manifest",
+                "EF" => ef,
+            });
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "AF" => vec![Object::Reference(file_spec_id)],
+            });
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut source = Vec::new();
+            doc.save_to(&mut source).unwrap();
+            let expected_start = source
+                .windows(manifest.len())
+                .position(|bytes| bytes == manifest)
+                .unwrap();
+
+            let pdf_io = PdfIO::new("pdf");
+            let writer = pdf_io.get_writer("pdf").unwrap();
+            let mut input = Cursor::new(&source);
+            assert_eq!(pdf_io.read_c2pa(&mut input).unwrap(), manifest);
+            let locations = writer.get_object_locations(&mut input).unwrap();
+            let location = locations
+                .iter()
+                .find(|location| location.htype == crate::asset_io::ObjectType::C2pa)
+                .unwrap();
+
+            assert_eq!(
+                location.offset, expected_start as u64,
+                "indirect={indirect}"
+            );
+            assert_eq!(
+                location.length,
+                manifest.len() as u64,
+                "indirect={indirect}"
+            );
+            assert_eq!(
+                &source[location.offset as usize..(location.offset + location.length) as usize],
+                manifest
+            );
+        }
+    }
+
     // `find_stream_content_start` trusts the first `stream` keyword it finds; a
     // dict value containing that literal text followed by an EOL is a decoy. The
     // scan must stay bounded rather than searching the rest of the file.

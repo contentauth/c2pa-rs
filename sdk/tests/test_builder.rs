@@ -801,14 +801,15 @@ fn test_metadata_formats_json_manifest() -> Result<()> {
 
     for assertion in reader.active_manifest().unwrap().assertions() {
         match assertion.label() {
-            "c2pa.assertion.metadata" => {
+            "c2pa.assertion.metadata" | "org.myorg.metadata" => {
                 assert_eq!(
                     assertion.kind(),
                     &ManifestAssertionKind::Cbor,
-                    "c2pa.assertion.metadata should be CBOR"
+                    "{} should retain its stored CBOR format",
+                    assertion.label()
                 );
             }
-            "c2pa.metadata" | "cawg.metadata" | "org.myorg.metadata" => {
+            "c2pa.metadata" | "cawg.metadata" => {
                 assert_eq!(
                     assertion.kind(),
                     &ManifestAssertionKind::Json,

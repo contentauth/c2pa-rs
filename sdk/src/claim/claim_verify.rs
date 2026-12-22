@@ -398,6 +398,29 @@ impl Claim {
             return Ok(()); // no further checks for v1 claims
         }
 
+        // An actions assertion that cannot be decoded cannot be checked against the
+        // rules below. If its CBOR is not well-formed, it has already been reported as
+        // assertion.cbor.invalid; otherwise report it as a malformed actions assertion.
+        for actions_assertion in all_actions.iter() {
+            let assertion = actions_assertion.assertion();
+            if Actions::from_assertion(assertion).is_ok()
+                || c2pa_cbor::from_slice::<c2pa_cbor::Value>(assertion.data()).is_err()
+            {
+                continue;
+            }
+            let label = to_assertion_uri(claim.label(), &actions_assertion.label());
+            log_item!(
+                label,
+                "actions assertion could not be decoded",
+                "verify_actions"
+            )
+            .validation_status(validation_status::ASSERTION_ACTION_MALFORMED)
+            .failure(
+                validation_log,
+                Error::ValidationRule("actions assertion could not be decoded".into()),
+            )?;
+        }
+
         // 1. make sure every action has an actions array that is not empty
         if let Some(bad_assertion) = all_actions.iter().find(|a| {
             if let Ok(actions) = Actions::from_assertion(a.assertion()) {
@@ -424,12 +447,17 @@ impl Claim {
         }
 
         let mut first_actions_assertion = None;
+        let mut first_actions_undecodable = false;
 
         // check created actions then gathered actions if not found in created actions
         // starting with 2.4 these assertion can only be in created assertions
         for actions in [&created_actions, &gathered_actions] {
             if let Some(assertion) = actions.first() {
-                let first_actions = Actions::from_assertion(assertion.assertion())?;
+                let Ok(first_actions) = Actions::from_assertion(assertion.assertion()) else {
+                    // already reported above
+                    first_actions_undecodable = true;
+                    continue;
+                };
                 let first_actions_first_action = &first_actions.actions().first();
 
                 if let Some(first_actions_first_action) = first_actions_first_action {
@@ -476,7 +504,10 @@ impl Claim {
         }
 
         // 2.a first actions assertion must start with an open or created action, do not apply to update manifests
-        if first_actions_assertion.is_none() && !claim.update_manifest() {
+        if first_actions_assertion.is_none()
+            && !first_actions_undecodable
+            && !claim.update_manifest()
+        {
             log_item!(
                 claim_label,
                 "first action must be created or opened",
@@ -491,7 +522,9 @@ impl Claim {
 
         // perform all actions checks
         for actions_assertion in all_actions.iter() {
-            let actions = Actions::from_assertion(actions_assertion.assertion())?;
+            let Ok(actions) = Actions::from_assertion(actions_assertion.assertion()) else {
+                continue; // already reported above
+            };
             let label = to_assertion_uri(claim.label(), &actions_assertion.label());
 
             // 1. Actions must have actions array
@@ -760,8 +793,11 @@ impl Claim {
                     }
                 }
 
-                // 2.b.v c2pa.created must have a digitalSourceType
-                if action.action() == c2pa_action::CREATED && action.source_type().is_none() {
+                // 2.b.v c2pa.created must have a digitalSourceType, which may come from a
+                // template
+                if action.action() == c2pa_action::CREATED
+                    && actions.effective_source_type(action).is_none()
+                {
                     log_item!(
                         label.clone(),
                         "c2pa.created action must have a digitalSourceType",
@@ -1893,7 +1929,10 @@ impl Claim {
         if claim.update_manifest() {
             // must be one of the allowed actions
             for aa in claim.action_assertions() {
-                let actions = Actions::from_assertion(aa.assertion())?;
+                // an undecodable actions assertion has already been reported
+                let Ok(actions) = Actions::from_assertion(aa.assertion()) else {
+                    continue;
+                };
                 for action in actions.actions() {
                     if !ALLOWED_UPDATE_MANIFEST_ACTIONS
                         .iter()
@@ -2373,9 +2412,29 @@ impl Claim {
 
     // Perform metadata validation check.
     // Check the structure only.  C2PA 2.4 no longer requires checking against allowed fields.
-    fn verify_metadata(claim: &Claim, _validation_log: &mut StatusTracker) -> Result<()> {
+    //
+    // `Metadata` models `c2pa.metadata`, whose `@context` maps prefixes to IRIs. Other
+    // metadata assertions (such as `cawg.metadata`) aren't subject to its rules and may use
+    // any JSON-LD, such as an `@context` array; one that isn't a JSON object at all is
+    // reported against that assertion rather than failing the whole claim.
+    fn verify_metadata(claim: &Claim, validation_log: &mut StatusTracker) -> Result<()> {
         for metadata_assertion in claim.metadata_assertions() {
-            Metadata::from_assertion(metadata_assertion.assertion())?;
+            let assertion = metadata_assertion.assertion();
+            if assertion.label() == labels::METADATA {
+                Metadata::from_assertion(assertion)?;
+            } else if !assertion.as_json_object().is_ok_and(|v| v.is_object()) {
+                let label = to_assertion_uri(claim.label(), &metadata_assertion.label());
+                log_item!(
+                    label,
+                    "metadata assertion is not a JSON object",
+                    "verify_metadata"
+                )
+                .validation_status(validation_status::ASSERTION_JSON_INVALID)
+                .failure_no_throw(
+                    validation_log,
+                    Error::ClaimDecoding(metadata_assertion.label()),
+                );
+            }
         }
         Ok(())
     }
@@ -2383,8 +2442,46 @@ impl Claim {
 
 #[cfg(test)]
 mod tests {
-    use super::data_hash_exclusions_match_manifest;
-    use crate::utils::hash_utils::HashRange;
+    use super::*;
+    use crate::{assertions::User, utils::hash_utils::HashRange};
+
+    #[test]
+    fn test_metadata_assertion_second_standard_instance_is_strict() -> Result<()> {
+        let mut claim = Claim::new("metadata test", None, 2);
+        claim.add_assertion(&User::new(
+            labels::METADATA,
+            r#"{"@context":{"dc":"http://purl.org/dc/elements/1.1/"},"dc:title":"First"}"#,
+        ))?;
+        claim.add_assertion(&User::new(labels::METADATA, r#"{"dc:title":"Second"}"#))?;
+
+        assert_eq!(claim.metadata_assertions()[1].label(), "c2pa.metadata__1");
+
+        let mut validation_log = StatusTracker::default();
+        assert!(matches!(
+            Claim::verify_metadata(&claim, &mut validation_log),
+            Err(Error::AssertionDecoding(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_metadata_assertion_second_cawg_instance_is_tolerant() -> Result<()> {
+        let mut claim = Claim::new("metadata test", None, 2);
+        claim.add_assertion(&User::new(
+            labels::CAWG_METADATA,
+            r#"{"@context":["https://schema.org/"],"name":"First"}"#,
+        ))?;
+        claim.add_assertion(&User::new(labels::CAWG_METADATA, r#"{"name":"Second"}"#))?;
+
+        assert_eq!(claim.metadata_assertions()[1].label(), "cawg.metadata__1");
+
+        let mut validation_log = StatusTracker::default();
+        Claim::verify_metadata(&claim, &mut validation_log)?;
+        assert!(validation_log.logged_items().is_empty());
+
+        Ok(())
+    }
 
     #[test]
     fn data_hash_exclusions_must_match_a_located_manifest() {
