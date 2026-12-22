@@ -58,6 +58,14 @@ _01 December 2026_
 
 ## [Unreleased]
 
+## [0.92.11](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.10...c2pa-v0.92.11)
+_22 December 2026_
+
+### Fixed
+
+* Address Rust 1.101 Clippy warnings (backport #3248) ([#3249](https://github.com/contentauth/c2pa-rs/pull/3249))
+* Report the validator specification version in crJSON (backport #3051) ([#3247](https://github.com/contentauth/c2pa-rs/pull/3247))
+
 ## [0.92.10](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.9...c2pa-v0.92.10)
 _21 December 2026_
 
