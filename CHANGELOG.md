@@ -19,6 +19,14 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ### Deprecated
 
+* `crypto::cose::{CertificateTrustPolicy, TrustAnchorType, CertificateTrustError,
+  InvalidCertificateError, CertificateProfileError}` are deprecated in 0.93.0
+  for removal in 0.94.0 (scheduled for mid-March 2027). Use the same names in
+  `pki::x509` instead. The canonical SDK policy and error types are nondeprecated;
+  the old paths directly reexport them without changing identity or behavior.
+  `pki::x509::TrustAnchor` names the existing type returned by policy getters.
+  Rust currently does not reliably emit downstream warnings for direct reexport
+  deprecations. See the [migration guidance](contentauth-pki/README.md#x509-boundary).
 * `crypto::cose::{AsyncCoseSigner, CertificateInfo}` are deprecated in 0.93.0
   for removal in 0.94.0 (scheduled for mid-March 2027). Use
   `pki::cose::AsyncCoseSigner` and `pki::x509::CertificateInfo` instead. These canonical SDK APIs

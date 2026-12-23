@@ -11,8 +11,17 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! SDK signing certificate and validation information.
+//! SDK certificate policy, signing certificate and validation information.
 
+mod certificate_profile;
+pub(crate) use certificate_profile::{CertificateInput, CertificateRole};
+pub use contentauth_pki::x509::profile::CertificateProfileError;
+
+mod certificate_trust_policy;
+pub use certificate_trust_policy::{
+    CertificateTrustError, CertificateTrustPolicy, InvalidCertificateError, TrustAnchor,
+    TrustAnchorType,
+};
 use time::OffsetDateTime;
 use x509_parser::num_bigint::BigUint;
 

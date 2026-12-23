@@ -30,7 +30,7 @@ use crate::{
         check_ocsp_status, check_ocsp_status_async, get_signing_cert_serial_num, verify_cose,
         verify_cose_async,
     },
-    crypto::cose::{parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateTrustPolicy},
+    crypto::cose::parse_cose_sign1_for_sdk as parse_cose_sign1,
     error::{Error, Result},
     jumbf,
     jumbf::labels::{
@@ -38,7 +38,7 @@ use crate::{
         to_absolute_uri, to_assertion_uri, to_manifest_uri, to_signature_uri,
     },
     log_item,
-    pki::x509::CertificateInfo,
+    pki::x509::{CertificateInfo, CertificateTrustPolicy},
     read_seek::ReadSeek,
     resource_store::UriOrResource,
     settings::Settings,

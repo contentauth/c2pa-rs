@@ -27,14 +27,14 @@ use crate::{
         asn1::rfc3161::TstInfo,
         cose::{
             certificate_chain_from_sign1_for_sdk, get_cose_tst_info,
-            parse_cose_sign1_for_sdk as parse_cose_sign1, validate_cose_tst_info,
-            CertificateTrustError, CertificateTrustPolicy, CoseError, TimeStampStorage, Verifier,
+            parse_cose_sign1_for_sdk as parse_cose_sign1, validate_cose_tst_info, CoseError,
+            TimeStampStorage, Verifier,
         },
     },
     log_item,
     pki::{
         time_stamp::{verify_time_stamp, TimeStampError},
-        x509::CertificateInfo,
+        x509::{CertificateInfo, CertificateTrustError, CertificateTrustPolicy},
     },
     status_tracker::StatusTracker,
     utils, validation_status,
@@ -280,7 +280,7 @@ impl Verifier<'_> {
 
         let info = if _sync {
             self.verify_signature_for_role(
-                crate::crypto::cose::CertificateRole::CawgIdentity,
+                crate::pki::x509::CertificateRole::CawgIdentity,
                 signature,
                 data,
                 &[],
@@ -289,7 +289,7 @@ impl Verifier<'_> {
             )?
         } else {
             self.verify_signature_for_role_async(
-                crate::crypto::cose::CertificateRole::CawgIdentity,
+                crate::pki::x509::CertificateRole::CawgIdentity,
                 signature,
                 data,
                 &[],
@@ -380,10 +380,11 @@ mod tests {
 
     use super::*;
     #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
+    use crate::pki::x509::TrustAnchorType;
+    #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
     use crate::{
         assertions::{DataHash, TimeStamp, UserCbor},
         claim::Claim,
-        crypto::cose::TrustAnchorType,
         identity::{IdentityAssertion, SignerPayload},
         manifest::StoreOptions,
         pki::time_stamp::message_imprint_regression::build_token_at,

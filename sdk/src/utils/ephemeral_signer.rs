@@ -144,8 +144,8 @@ mod tests {
         cose_validator::verify_cose,
         crypto::cose::{
             certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
-            CertificateTrustPolicy,
         },
+        pki::x509::CertificateTrustPolicy,
         settings::Settings,
         status_tracker::StatusTracker,
         Signer,

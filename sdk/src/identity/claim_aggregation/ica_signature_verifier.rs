@@ -20,7 +20,7 @@ use crate::{
     context::Context,
     crypto::{
         asn1::rfc3161::TstInfo,
-        cose::{validate_cose_tst_info, validate_cose_tst_info_async, CertificateTrustPolicy},
+        cose::{validate_cose_tst_info, validate_cose_tst_info_async},
     },
     identity::{
         claim_aggregation::{
@@ -34,6 +34,7 @@ use crate::{
         SignatureVerifier, SignerPayload, ValidationError,
     },
     log_current_item,
+    pki::x509::CertificateTrustPolicy,
     settings::TrustListKind,
     status_tracker::StatusTracker,
     utils,

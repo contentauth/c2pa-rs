@@ -25,16 +25,13 @@ use coset::CoseSign1;
 use serde::Serialize;
 
 use crate::{
-    crypto::cose::{
-        parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateTrustPolicy, CoseError,
-        TrustAnchorType, Verifier,
-    },
+    crypto::cose::{parse_cose_sign1_for_sdk as parse_cose_sign1, CoseError, Verifier},
     identity::{
         identity_assertion::signature_verifier::ToCredentialSummary, SignatureVerifier,
         SignerPayload, ValidationError,
     },
     log_current_item,
-    pki::x509::CertificateInfo,
+    pki::x509::{CertificateInfo, CertificateTrustPolicy, TrustAnchorType},
     status_tracker::StatusTracker,
     utils,
     validation_status::{CAWG_X509_SIGNATURE_MISMATCH, CAWG_X509_SIGNATURE_VALIDATED},
@@ -294,7 +291,7 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use crate::{
-        crypto::cose::{CertificateTrustPolicy, TrustAnchorType, Verifier},
+        crypto::cose::Verifier,
         identity::{
             builder::{IdentityAssertionBuilder, IdentityAssertionSigner},
             tests::{
@@ -304,6 +301,7 @@ mod tests {
             x509::{X509CredentialHolder, X509SignatureVerifier},
             IdentityAssertion, SignatureVerifier, ValidationError,
         },
+        pki::x509::{CertificateTrustPolicy, TrustAnchorType},
         status_tracker::{LogKind, StatusTracker},
         validation_status::{
             CAWG_X509_CREDENTIAL_TRUSTED, CAWG_X509_CREDENTIAL_UNTRUSTED,

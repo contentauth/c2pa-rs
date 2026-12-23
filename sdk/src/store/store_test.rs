@@ -59,13 +59,13 @@ use crate::{
     asset_io::ReadWriteSeek,
     claim::{AssertionStoreJsonFormat, Claim, ClaimAssertion, ClaimAssetData},
     context::Context,
-    crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
     dynamic_assertion::{
         AsyncDynamicAssertion, DynamicAssertion, DynamicAssertionContent, PartialClaim,
     },
     error::{Error, Result},
     jumbf::{boxes::C2PA_REDACTION_UUID, labels::to_assertion_uri},
     jumbf_io::load_jumbf_from_stream,
+    pki::x509::{CertificateTrustPolicy, TrustAnchorType},
     settings::{Settings, SettingsValidate, TrustAnchor, TrustListKind},
     status_tracker::{ErrorBehavior, LogItem, StatusTracker},
     store::{InvalidClaimError, Store, StoreValidationInfo},
@@ -2460,8 +2460,10 @@ fn test_v1_timestamp_rejects_sha1_message_imprint() {
     use openssl::hash::MessageDigest;
 
     use crate::{
-        crypto::cose::CertificateTrustPolicy,
-        pki::time_stamp::message_imprint_regression::{build_token, OID_SHA1, OID_SHA256},
+        pki::{
+            time_stamp::message_imprint_regression::{build_token, OID_SHA1, OID_SHA256},
+            x509::CertificateTrustPolicy,
+        },
         utils::test::create_test_store_v1,
     };
 

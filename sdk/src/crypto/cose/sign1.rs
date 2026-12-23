@@ -20,10 +20,9 @@ use contentauth_pki::{
 use coset::{CoseSign1, TaggedCborSerializable};
 
 use crate::{
-    crypto::cose::{
-        validate_cose_tst_info, validate_cose_tst_info_async, CertificateTrustPolicy, CoseError,
-    },
+    crypto::cose::{validate_cose_tst_info, validate_cose_tst_info_async, CoseError},
     log_item,
+    pki::x509::CertificateTrustPolicy,
     status_tracker::StatusTracker,
     validation_results::validation_codes::CLAIM_SIGNATURE_MISMATCH,
 };

@@ -52,13 +52,11 @@ use thiserror::Error;
 
 use crate::{
     context::Context,
-    crypto::{
-        asn1::rfc3161::{TimeStampReq, TstInfo},
-        cose::{CertificateInput, CertificateRole, CertificateTrustPolicy, TrustAnchorType},
-    },
+    crypto::asn1::rfc3161::{TimeStampReq, TstInfo},
     http::{HttpResolverError, MaxResponseBodySize, RequestTimeout},
     log_item,
     maybe_send_sync::MaybeSync,
+    pki::x509::{CertificateInput, CertificateRole, CertificateTrustPolicy, TrustAnchorType},
     status_tracker::StatusTracker,
     validation_status::{
         TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH, TIMESTAMP_OUTSIDE_VALIDITY, TIMESTAMP_TRUSTED,
@@ -2592,8 +2590,10 @@ pub(crate) mod message_imprint_regression {
         generalized_time_to_datetime, tsa_signer_certificate_from_token, verify_time_stamp,
     };
     use crate::{
-        crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
-        pki::time_stamp::TimeStampError,
+        pki::{
+            time_stamp::TimeStampError,
+            x509::{CertificateTrustPolicy, TrustAnchorType},
+        },
         status_tracker::StatusTracker,
         validation_status::{
             SIGNING_CREDENTIAL_INVALID, TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH,
@@ -3679,9 +3679,9 @@ pub(crate) mod message_imprint_regression {
         use crate::{
             crypto::cose::{
                 parse_cose_sign1_for_sdk as parse_cose_sign1, sign, trusted_cawg_timestamp,
-                TimeStampStorage, TrustAnchorType,
+                TimeStampStorage,
             },
-            pki::cose::RawSignerCoseSigner,
+            pki::{cose::RawSignerCoseSigner, x509::TrustAnchorType},
             utils::{
                 test::{create_test_store, create_test_streams},
                 test_signer::test_signer,

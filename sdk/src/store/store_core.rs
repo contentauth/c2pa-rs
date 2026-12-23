@@ -27,7 +27,6 @@ use crate::{
     },
     claim::{Claim, ClaimAssertion},
     context::{Context, ProgressPhase},
-    crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
     dynamic_assertion::{
         AsyncDynamicAssertion, DynamicAssertion, DynamicAssertionContent, PartialClaim,
     },
@@ -45,6 +44,7 @@ use crate::{
     },
     log_item,
     manifest_store_report::ManifestStoreReport,
+    pki::x509::{CertificateTrustPolicy, TrustAnchorType},
     settings::{TrustListKind, MAX_ASSERTIONS},
     status_tracker::{ErrorBehavior, StatusTracker},
     store::{InvalidClaimError, StoreValidationInfo},

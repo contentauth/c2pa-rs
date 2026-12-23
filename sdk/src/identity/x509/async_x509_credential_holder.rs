@@ -314,7 +314,7 @@ mod tests {
         use super::*;
         use crate::{
             crypto::{
-                cose::{sign, CertificateTrustPolicy, TimeStampStorage, TrustAnchorType},
+                cose::{sign, TimeStampStorage},
                 tests::time_stamp::response_der,
             },
             identity::{
@@ -327,6 +327,7 @@ mod tests {
                     message_imprint_regression::build_token_at, tsa_signer_certificate_from_token,
                     AsyncTimeStampProvider, TimeStampError,
                 },
+                x509::{CertificateTrustPolicy, TrustAnchorType},
             },
             Context, RawSigner, RawSignerError,
         };

@@ -1834,7 +1834,7 @@ fn test_claim_signature_not_validated_after_credential_rejected() {
 
 #[test]
 fn test_profile_rejection_is_not_signature_mismatch() {
-    use crate::{crypto::cose::CertificateProfileError, jumbf::labels::to_signature_uri, log_item};
+    use crate::{jumbf::labels::to_signature_uri, log_item, pki::x509::CertificateProfileError};
 
     let claim = create_test_claim().expect("create test claim");
     let signature_uri = to_signature_uri(claim.label());
