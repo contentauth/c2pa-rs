@@ -11,7 +11,7 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Signature validation info.
+//! SDK signing certificate and validation information.
 
 use time::OffsetDateTime;
 use x509_parser::num_bigint::BigUint;

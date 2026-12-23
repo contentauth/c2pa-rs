@@ -27,13 +27,16 @@ use std::sync::{
 
 use async_trait::async_trait;
 use c2pa::{
-    crypto::cose::{AsyncCoseSigner, Verifier},
+    crypto::cose::Verifier,
     identity::{
         builder::{AsyncCredentialHolder, IdentityBuilderError},
         x509::{AsyncX509CredentialHolder, X509SignatureVerifier},
         SignatureVerifier, SignerPayload,
     },
-    pki::time_stamp::{AsyncTimeStampProvider, TimeStampError},
+    pki::{
+        time_stamp::{AsyncTimeStampProvider, TimeStampError},
+        AsyncCoseSigner, CertificateInfo,
+    },
     status_tracker::StatusTracker,
     Context, RawSigner, RawSignerError, SigningAlg,
 };
@@ -123,6 +126,7 @@ impl AsyncTimeStampProvider for RemoteSigner {
     }
 }
 
+#[deny(deprecated)]
 #[async_trait]
 impl AsyncCoseSigner for RemoteSigner {
     async fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, RawSignerError> {
@@ -223,6 +227,92 @@ async fn verify(holder: &AsyncX509CredentialHolder, expected: &[Vec<u8>]) -> Cos
         .is_err());
 
     sign1
+}
+
+#[test]
+#[deny(deprecated)]
+fn certificate_info_paths_preserve_identity_and_public_fields() {
+    #[allow(deprecated)]
+    fn legacy_round_trip(info: CertificateInfo) -> CertificateInfo {
+        let legacy: c2pa::crypto::cose::CertificateInfo = info;
+        legacy
+    }
+
+    let info = legacy_round_trip(CertificateInfo {
+        alg: Some(SigningAlg::Es256),
+        date: Some(time::OffsetDateTime::UNIX_EPOCH),
+        cert_serial_number: Some(42u32.into()),
+        issuer_org: Some("issuer".into()),
+        common_name: Some("signer".into()),
+        validated: true,
+        cert_chain: vec![1, 2, 3],
+        revocation_status: Some(false),
+        iat: Some("2026-12-23T00:00:00Z".into()),
+    });
+
+    assert_eq!(info.alg, Some(SigningAlg::Es256));
+    assert_eq!(info.date, Some(time::OffsetDateTime::UNIX_EPOCH));
+    assert_eq!(info.cert_serial_number, Some(42u32.into()));
+    assert_eq!(info.issuer_org.as_deref(), Some("issuer"));
+    assert_eq!(info.common_name.as_deref(), Some("signer"));
+    assert!(info.validated);
+    assert_eq!(info.cert_chain, vec![1, 2, 3]);
+    assert_eq!(info.revocation_status, Some(false));
+    assert_eq!(info.iat.as_deref(), Some("2026-12-23T00:00:00Z"));
+    assert!(!format!("{:?}", CertificateInfo::default()).is_empty());
+}
+
+#[tokio::test]
+#[deny(deprecated)]
+async fn async_cose_signer_paths_preserve_trait_objects_and_send_futures() {
+    #[allow(deprecated)]
+    fn into_legacy(
+        signer: Box<dyn AsyncCoseSigner>,
+    ) -> Box<dyn c2pa::crypto::cose::AsyncCoseSigner> {
+        signer
+    }
+
+    #[allow(deprecated)]
+    fn into_canonical(
+        signer: Box<dyn c2pa::crypto::cose::AsyncCoseSigner>,
+    ) -> Box<dyn AsyncCoseSigner> {
+        signer
+    }
+
+    fn require_send<T: Send>(value: T) -> T {
+        value
+    }
+
+    fn require_send_sync<T: Send + Sync + ?Sized>(_: &T) {}
+
+    let context = Arc::new(Context::new());
+    let remote = RemoteSigner::new(SigningAlg::Es256, context.clone());
+    let certs = remote.certs.clone();
+    let reserve = remote.reserve;
+    let calls = remote.calls.clone();
+    let signer = into_canonical(into_legacy(Box::new(remote)));
+
+    require_send_sync(signer.as_ref());
+    assert_eq!(signer.alg(), SigningAlg::Es256);
+    assert_eq!(signer.cert_chain().unwrap(), certs);
+    assert_eq!(signer.reserve_size(), reserve);
+    assert!(!require_send(signer.sign(b"payload".to_vec()))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(require_send(signer.ocsp_responses())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        require_send(signer.send_time_stamp_request(b"payload", &context))
+            .await
+            .is_none()
+    );
+
+    let holder = AsyncX509CredentialHolder::from_async_cose_signer(signer, context);
+    verify(&holder, &certs).await;
 }
 
 #[tokio::test]

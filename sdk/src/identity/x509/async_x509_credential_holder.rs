@@ -17,13 +17,12 @@ use async_trait::async_trait;
 use c2pa_raw_crypto::RawSigner;
 
 use crate::{
-    crypto::cose::{
-        cose_reserve_size, sign, sign_async, AsyncCoseSigner, RawSignerCoseSigner, TimeStampStorage,
-    },
+    crypto::cose::{cose_reserve_size, sign, sign_async, RawSignerCoseSigner, TimeStampStorage},
     identity::{
         builder::{AsyncCredentialHolder, IdentityBuilderError},
         SignerPayload,
     },
+    pki::AsyncCoseSigner,
     Context,
 };
 
@@ -310,8 +309,8 @@ mod tests {
         use crate::{
             crypto::{
                 cose::{
-                    sign, AsyncCoseSigner, CertificateTrustPolicy, RawSignerCoseSigner,
-                    TimeStampStorage, TrustAnchorType,
+                    sign, CertificateTrustPolicy, RawSignerCoseSigner, TimeStampStorage,
+                    TrustAnchorType,
                 },
                 tests::time_stamp::response_der,
             },
@@ -319,9 +318,12 @@ mod tests {
                 builder::{AsyncCredentialHolder, IdentityBuilderError},
                 SignatureVerifier, SignerPayload,
             },
-            pki::time_stamp::{
-                message_imprint_regression::build_token_at, tsa_signer_certificate_from_token,
-                AsyncTimeStampProvider, TimeStampError,
+            pki::{
+                time_stamp::{
+                    message_imprint_regression::build_token_at, tsa_signer_certificate_from_token,
+                    AsyncTimeStampProvider, TimeStampError,
+                },
+                AsyncCoseSigner,
             },
             Context, RawSigner, RawSignerError,
         };

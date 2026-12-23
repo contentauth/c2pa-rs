@@ -25,9 +25,12 @@ use coset::{
     RegisteredLabel,
 };
 
-use crate::crypto::cose::{
-    sigtst::{request_signing_timestamp, request_signing_timestamp_async},
-    AsyncCoseSigner, CoseError, CoseSigner, TimeStampStorage,
+use crate::{
+    crypto::cose::{
+        sigtst::{request_signing_timestamp, request_signing_timestamp_async},
+        CoseError, CoseSigner, TimeStampStorage,
+    },
+    pki::AsyncCoseSigner,
 };
 
 /// Given an arbitrary block of data and a [`CoseSigner`] or [`AsyncCoseSigner`]

@@ -23,10 +23,12 @@ use crate::{
     claim::Claim,
     cose_validator::verify_cose,
     crypto::cose::{
-        sign, sign_async, AsyncCoseSigner, CertificateRole, CertificateTrustPolicy, CoseSigner,
-        TimeStampStorage,
+        sign, sign_async, CertificateRole, CertificateTrustPolicy, CoseSigner, TimeStampStorage,
     },
-    pki::time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
+    pki::{
+        time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
+        AsyncCoseSigner,
+    },
     settings::Settings,
     status_tracker::{ErrorBehavior, StatusTracker},
     AsyncSigner, Context, Error, Result, Signer,

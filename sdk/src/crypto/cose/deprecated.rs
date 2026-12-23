@@ -39,8 +39,8 @@ use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{
-            parse_cose_sign1_for_sdk, sign1, sigtst, CertificateInfo, CertificateInput,
-            CertificateRole, CertificateTrustError, CertificateTrustPolicy, TrustAnchorType,
+            parse_cose_sign1_for_sdk, sign1, sigtst, CertificateInput, CertificateRole,
+            CertificateTrustError, CertificateTrustPolicy, TrustAnchorType,
         },
         ocsp::OcspResponse,
     },
@@ -48,6 +48,7 @@ use crate::{
     pki::{
         ocsp::{self, OcspFetchPolicy},
         time_stamp::TimeStampError,
+        CertificateInfo,
     },
     status_tracker::StatusTracker,
     validation_results::validation_codes::{

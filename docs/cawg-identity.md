@@ -42,7 +42,7 @@ The library does not currently support the following optional fields from the CA
 
 ## Asynchronous remote X.509 signing
 
-Implement `c2pa::crypto::cose::AsyncCoseSigner` and
+Implement `c2pa::pki::AsyncCoseSigner` and
 `c2pa::pki::time_stamp::AsyncTimeStampProvider`, then construct
 `AsyncX509CredentialHolder::from_async_cose_signer(Box::new(signer), context)`.
 The holder implements `AsyncCredentialHolder`, so it can sign a `SignerPayload`
