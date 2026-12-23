@@ -141,7 +141,7 @@ pub struct Claim {
 
     // Internal list of assertions for claim.
     // These are serialized manually based on need.
-    pub(super) assertion_store: Vec<ClaimAssertion>,
+    assertion_store: Vec<ClaimAssertion>,
 
     // Internal list of verifiable credentials for claim.
     // These are serialized manually based on need.
@@ -892,6 +892,18 @@ impl Claim {
     /// Return the JUMBF Signature URI for this claim.
     pub fn signature_uri(&self) -> String {
         jumbf::labels::to_signature_uri(self.label())
+    }
+
+    /// Return the claim's `signature` field as stored: the URI reference to its signature box.
+    ///
+    /// Unlike [`Self::signature_uri`], this may be relative (`self#jumbf=c2pa.signature`) or name
+    /// another box, or be empty. Returns `None` only for an unbuilt, locally constructed claim.
+    pub(crate) fn signature_ref(&self) -> Option<&str> {
+        if self.signature.is_empty() && self.original_bytes.is_none() {
+            None
+        } else {
+            Some(&self.signature)
+        }
     }
 
     // Add link to the signature box for this claim.

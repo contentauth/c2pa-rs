@@ -913,13 +913,7 @@ pub mod tests {
             Err(Error::JumbfNotFound)
         ));
         let bad_declaration = r#"<svg xmlns="http://www.w3.org/2000/svg"><g xmlns:xml="urn:bad"><rect/></g><metadata><c2pa:manifest>c29tZQ==</c2pa:manifest></metadata></svg>"#;
-        // asset-io rejects rebinding the reserved `xml` prefix as malformed XML.
-        #[cfg(feature = "unstable_asset_io")]
-        assert!(matches!(
-            svg_io.read_c2pa(&mut Cursor::new(bad_declaration.as_bytes())),
-            Err(Error::InvalidAsset(_))
-        ));
-        #[cfg(not(feature = "unstable_asset_io"))]
+        // Namespace declarations outside the manifest path are not resolved.
         assert_eq!(
             svg_io
                 .read_c2pa(&mut Cursor::new(bad_declaration.as_bytes()))
