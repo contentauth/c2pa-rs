@@ -7096,6 +7096,10 @@ fn test_from_context_without_default_ekus() {
 }
 
 #[test]
+#[allow(
+    deprecated,
+    reason = "Verify SDK Settings/Context trust-policy behavior."
+)]
 fn test_from_context_allowed_list_is_manifest_only() {
     // C2PA 2.5 13.4.3: only the private credential store, a manifest entry's allowed list,
     // trusts a claim signer directly.
@@ -7147,6 +7151,10 @@ fn test_from_context_allowed_list_is_manifest_only() {
 }
 
 #[test]
+#[allow(
+    deprecated,
+    reason = "Verify SDK Settings/Context trust-policy behavior."
+)]
 fn test_from_context_allowed_list_authorizes_ocsp_responder_for_manifest_only() {
     // An allowed-list hit is an explicitly trusted responder (RFC 6960 section 3.2 case 2),
     // which `delegated_response_authorized` checks with an untyped trust check.

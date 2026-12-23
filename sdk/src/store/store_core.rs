@@ -202,6 +202,10 @@ impl Store {
     /// is the URI of the trust list per C2PA specification. The TrustAnchorType
     /// indicates the intended use.  trust_config is an optional byte array containing
     /// the trust configuration data for this trust list.
+    #[allow(
+        deprecated,
+        reason = "Apply Settings/Context trust configuration inside the SDK store."
+    )]
     pub fn add_trust_anchor(
         &mut self,
         trust_vec: &[u8],

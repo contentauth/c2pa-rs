@@ -50,6 +50,13 @@ pub enum TrustAnchorType {
     NoCheck,
 }
 
+/// Retained for SDK 0.93 compatibility, not an intended public configuration API.
+///
+/// Configure trust through [`crate::Settings`] and [`crate::Context`] instead.
+/// This conversion is planned to leave the public SDK contract in 0.94.0
+/// (scheduled for mid-March 2027). Rust cannot effectively deprecate `From`/`Into`
+/// implementations or make an individual trait implementation crate-private;
+/// this notice does not produce a compiler warning.
 impl From<TrustListKind> for TrustAnchorType {
     fn from(kind: TrustListKind) -> Self {
         match kind {
@@ -68,6 +75,10 @@ pub struct TrustAnchor {
     /// URI of the trust list
     pub trust_anchor_uri: String,
     /// Kind of trust list
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
     pub trust_anchor_type: TrustAnchorType,
     /// Optional trust configuration data
     pub trust_config: Option<String>,
@@ -76,6 +87,12 @@ pub struct TrustAnchor {
 /// A `CertificateTrustPolicy` is configured with information about trust
 /// anchors, privately-accepted end-entity certificates, and allowed EKUs. It
 /// can be used to evaluate a signing certificate against those policies.
+///
+/// Low-level trust-policy evaluation, anchor configuration and getters are
+/// retained for 0.93 compatibility, not an intended public SDK use case.
+/// Configure SDK trust through [`crate::Settings`] and [`crate::Context`] and
+/// use high-level manifest validation instead. The deprecated methods are
+/// planned to become crate-private in 0.94.0 (scheduled for mid-March 2027).
 #[derive(Clone, Debug)]
 pub struct CertificateTrustPolicy {
     /// Anchors Map
@@ -110,6 +127,10 @@ impl Default for CertificateTrustPolicy {
         // In testing configs, also add debug/trust anchors.
         #[cfg(test)]
         {
+            #[allow(
+                deprecated,
+                reason = "Load internal test trust anchors during SDK 0.93."
+            )]
             let _ = this.add_trust_anchors(
                 include_bytes!(
                     "../../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
@@ -153,6 +174,14 @@ impl CertificateTrustPolicy {
     }
 
     /// Returns trust anchors whose trust_anchor_type is `Signing`
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal access to the trust-list kind during SDK 0.93."
+    )]
     pub fn signing_trust_anchors(&self) -> Vec<&TrustAnchor> {
         self.trust_anchors
             .iter()
@@ -161,6 +190,14 @@ impl CertificateTrustPolicy {
     }
 
     /// Returns trust anchors whose trust_anchor_type is `TSA'
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal access to the trust-list kind during SDK 0.93."
+    )]
     pub fn tsa_trust_anchors(&self) -> Vec<&TrustAnchor> {
         self.trust_anchors
             .iter()
@@ -169,6 +206,14 @@ impl CertificateTrustPolicy {
     }
 
     /// Returns trust anchors whose trust_anchor_type is `CAWG`
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal access to the trust-list kind during SDK 0.93."
+    )]
     pub fn cawg_trust_anchors(&self) -> Vec<&TrustAnchor> {
         self.trust_anchors
             .iter()
@@ -188,7 +233,15 @@ impl CertificateTrustPolicy {
     /// must be in Unix seconds since the epoch) against the certificate's
     /// period of validity.
     #[allow(unused)] // parameters may be unused in some cases
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context and use high-level validation instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
     #[async_generic]
+    #[allow(
+        deprecated,
+        reason = "Delegate to the retained SDK trust-policy implementation."
+    )]
     pub fn check_certificate_trust(
         &self,
         chain_der: &[Vec<u8>],
@@ -222,6 +275,10 @@ impl CertificateTrustPolicy {
     /// signer to a TSA trust anchor; an anchor on the other list does not make
     /// the certificate trusted.
     #[allow(unused)] // parameters may be unused in some cases
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context and use high-level validation instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
     #[async_generic]
     pub fn check_certificate_trust_for(
         &self,
@@ -277,6 +334,14 @@ impl CertificateTrustPolicy {
     ///  The function can be called multiple times to add multiple trust anchors. For example,
     ///  the C2PA trust anchors and timestamping trust anchors can be added separately.
     /// [§14.4.1, C2PA Signers]: <https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#_c2pa_signers>
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal trust-list metadata during SDK 0.93."
+    )]
     pub fn add_trust_anchors(
         &mut self,
         trust_anchor_pems: &[u8],
@@ -453,6 +518,14 @@ impl CertificateTrustPolicy {
     /// time-stamping authorities; callers validating time-stamps use this to
     /// keep only [`TrustAnchorType::TSA`] anchors so a signer anchor cannot
     /// vouch for a time-stamp.
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal access to the trust-list kind during SDK 0.93."
+    )]
     pub fn retain_trust_anchors(&mut self, kind: TrustAnchorType) {
         self.trust_anchors.retain(|a| a.trust_anchor_type == kind);
     }
@@ -475,6 +548,10 @@ impl CertificateTrustPolicy {
 
     /// Returns the anchor sets of type `anchor_type`, or every anchor set when
     /// it is `None`.
+    #[allow(
+        deprecated,
+        reason = "Select SDK trust lists using retained internal metadata."
+    )]
     pub(crate) fn anchor_sets_of_type(
         &self,
         anchor_type: Option<TrustAnchorType>,
@@ -523,6 +600,10 @@ impl CertificateTrustPolicy {
     }
 
     /// Returns the anchors set by name and type
+    #[allow(
+        deprecated,
+        reason = "Select SDK trust lists using retained internal metadata."
+    )]
     pub(crate) fn get_anchor_set(&self, kind: TrustAnchorType, uri: &str) -> Option<&TrustAnchor> {
         self.trust_anchors
             .iter()
@@ -652,6 +733,7 @@ impl fmt::Display for InvalidCertificateError {
 impl Error for InvalidCertificateError {}
 
 impl CertificateTrustPolicy {
+    #[allow(deprecated, reason = "Report the SDK-selected trust-list association.")]
     pub(super) fn check_chain_trust(
         &self,
         anchor_type: Option<TrustAnchorType>,
@@ -736,6 +818,10 @@ impl From<ChainError> for CertificateTrustError {
 }
 
 #[cfg(test)]
+#[allow(
+    deprecated,
+    reason = "Verify retained low-level trust-policy compatibility during SDK 0.93."
+)]
 mod tests {
     #![allow(clippy::expect_used)]
     #![allow(clippy::panic)]
@@ -2075,6 +2161,10 @@ zGxQnM2hCA==
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+#[allow(
+    deprecated,
+    reason = "Verify retained low-level trust-policy compatibility during SDK 0.93."
+)]
 mod trust_tests {
     use c2pa_raw_crypto::SigningAlg;
     use x509_cert::{

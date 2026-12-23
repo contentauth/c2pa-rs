@@ -306,6 +306,10 @@ impl IdentityAssertion {
     /// The async variant (`validate_partial_claim_async`) handles all known
     /// signature types.
     #[async_generic]
+    #[allow(
+        deprecated,
+        reason = "Apply Settings/Context CAWG trust policy internally."
+    )]
     pub(crate) fn validate_partial_claim(
         &self,
         partial_claim: &PartialClaim,

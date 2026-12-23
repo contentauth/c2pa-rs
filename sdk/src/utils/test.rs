@@ -652,6 +652,10 @@ pub fn temp_signer_file() -> Box<dyn crate::Signer> {
 /// Create a [`CertificateTrustPolicy`] instance that has the test certificate bundles included.
 ///
 /// [`CertificateTrustPolicy`]: crate::pki::x509::CertificateTrustPolicy
+#[allow(
+    deprecated,
+    reason = "Build retained low-level trust-policy test fixtures."
+)]
 pub fn test_certificate_acceptance_policy() -> CertificateTrustPolicy {
     let mut ctp = CertificateTrustPolicy::default();
     ctp.add_trust_anchors(

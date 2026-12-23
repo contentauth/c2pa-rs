@@ -521,13 +521,34 @@ Private profile and trust adapters and their source-local tests move with the
 policy; shared crypto test fixtures remain in place. Legacy `CoseError`,
 `Verifier`, signing, parsing, and timestamp wrappers remain in `crypto::cose`.
 
-`c2pa::pki::x509::CertificateTrustPolicy::check_certificate_trust` and
-`check_certificate_trust_for`, including their async variants, are not replaced
-by the chain APIs below and are not deprecated. They still select eligible
+Low-level trust policy is not an intended public SDK use case. Configure trust
+through `c2pa::Settings`/`c2pa::Context` and use high-level manifest validation.
+`CertificateTrustPolicy::check_certificate_trust` and
+`check_certificate_trust_for` (including both generated async variants),
+`add_trust_anchors`, `retain_trust_anchors`, `signing_trust_anchors`,
+`tsa_trust_anchors`, and `cawg_trust_anchors` are deprecated since 0.93.0,
+with the intention of making them crate-private in 0.94.0 (scheduled for
+mid-March 2027), after the 0.93 release. The public `TrustAnchor::trust_anchor_type`
+field has the same deprecation and intended visibility transition.
+Their current public visibility, behavior, return identities and errors remain
+unchanged during the compatibility period. These canonical method/field
+deprecations are separate from the old namespace-alias deprecations and do
+produce compiler warnings.
+
+The `From<settings::TrustListKind>` conversion into `TrustAnchorType` is retained
+and its intended departure from the public SDK contract in 0.94.0 is documented.
+Rust cannot effectively deprecate `From`/`Into` implementations or make a trait
+implementation crate-private independently, so no compiler warning is claimed
+and the implementation is not removed in this change.
+
+Relocation to `pki::x509` does not endorse these low-level methods as new public
+SDK APIs. Constructors, unlisted methods, canonical types and SDK error
+constituents are not blanket-deprecated by this transition.
+The retained trust methods are not replaced by the chain APIs below: they select eligible
 anchor sets, apply passthrough and private-credential policy, and return SDK
-trust-list associations. Trust-anchor and EKU configuration APIs, `c2pa::pki::x509::CertificateInfo`,
-and `CertificateProfileError` likewise remain SDK contracts, not relocated
-mechanics to replace with a chain result.
+trust-list associations. Application trust, EKU configuration and reporting
+remain SDK-owned, not relocated mechanics to replace with a chain result.
+`c2pa::pki::x509::CertificateInfo` and `CertificateProfileError` are unchanged.
 
 The SDK carries `CertificateInfo` and `AsyncCoseSigner` forward at
 `c2pa::pki::x509::CertificateInfo` and `c2pa::pki::cose::AsyncCoseSigner`.

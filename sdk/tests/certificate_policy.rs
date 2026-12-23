@@ -16,6 +16,10 @@ use c2pa_macros::c2pa_test_async;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 #[test]
+#[allow(
+    deprecated,
+    reason = "Verify low-level policy compatibility during SDK 0.93."
+)]
 fn canonical_policy_getters_expose_the_existing_anchor_type() {
     let mut policy = CertificateTrustPolicy::new();
     let root = include_bytes!("fixtures/crypto/raw_signature/test_cert_root_bundle.pem");
@@ -54,6 +58,10 @@ fn canonical_policy_getters_expose_the_existing_anchor_type() {
 }
 
 #[c2pa_test_async]
+#[allow(
+    deprecated,
+    reason = "Verify low-level policy compatibility during SDK 0.93."
+)]
 async fn canonical_passthrough_preserves_sync_and_async_contracts() {
     let policy = CertificateTrustPolicy::passthrough();
     let expected = Ok((TrustAnchorType::NoCheck, String::new()));
