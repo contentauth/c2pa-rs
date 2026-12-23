@@ -35,7 +35,7 @@ use crate::{
     jumbf,
     jumbf::labels::{
         assertion_label_from_uri, manifest_label_from_uri, manifest_label_to_parts,
-        to_absolute_uri, to_assertion_uri, to_manifest_uri, to_signature_uri,
+        to_absolute_uri, to_assertion_uri, to_manifest_uri, to_relative_uri, to_signature_uri,
     },
     log_item,
     read_seek::ReadSeek,
@@ -365,6 +365,20 @@ impl Claim {
         )
     }
 
+    fn ingredient_reference_label(manifest: &str, url: &str) -> Option<(String, usize)> {
+        let (label, instance) = Self::assertion_label_from_link(url);
+        if labels::parse_label(&label).0 != labels::INGREDIENT {
+            return None;
+        }
+
+        let absolute = to_assertion_uri(manifest, &Self::label_with_instance(&label, instance));
+        if url != absolute && url != to_relative_uri(&absolute) {
+            return None;
+        }
+
+        Some((label, instance))
+    }
+
     // Perform 2.x action validation check, hashed URI references are only checked
     // to be present and to be valild references an actual manifest store object.
     //The hashed uri's hashes are are validated as part of the Claim assertions check.
@@ -384,10 +398,13 @@ impl Claim {
         // c2pa.placed, c2pa.transcoded or c2pa.repackaged may resolve to such a redacted
         // ingredient assertion.
         let is_redacted = |url: &str| {
-            let target = Claim::assertion_label_from_link(url);
+            let Some(target) = Self::ingredient_reference_label(claim.label(), url) else {
+                return false;
+            };
+
             svi.redactions.iter().any(|r| {
                 manifest_label_from_uri(r).is_some_and(|m| m == claim.label())
-                    && Claim::assertion_label_from_link(r) == target
+                    && Self::ingredient_reference_label(claim.label(), r).as_ref() == Some(&target)
             })
         };
 

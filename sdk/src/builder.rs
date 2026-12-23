@@ -8229,9 +8229,10 @@ mod tests {
             .with_stream(format, &mut output)
             .unwrap();
         assert!(
-            !reader
-                .json()
-                .contains(crate::validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            matches!(
+                reader.validation_state(),
+                ValidationState::Trusted | ValidationState::Valid
+            ),
             "{reader}"
         );
     }

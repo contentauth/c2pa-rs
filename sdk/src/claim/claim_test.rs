@@ -1279,6 +1279,85 @@ fn verify_translated_action(translated: Action) -> StatusTracker {
     validation_log
 }
 
+#[test]
+fn test_redacted_action_ingredient_reference_destinations() {
+    use crate::jumbf::labels::{to_assertion_uri, to_relative_uri};
+
+    for action_type in [
+        c2pa_action::OPENED,
+        c2pa_action::PLACED,
+        c2pa_action::TRANSCODED,
+        c2pa_action::REPACKAGED,
+        c2pa_action::REMOVED,
+    ] {
+        let claim = Claim::new("test", Some("test"), 2);
+        let ingredient = to_assertion_uri(claim.label(), "c2pa.ingredient.v3");
+        let instance = to_assertion_uri(claim.label(), "c2pa.ingredient.v3__2");
+        let other = to_assertion_uri("other-manifest", "c2pa.ingredient.v3");
+        let non_ingredient = to_assertion_uri(claim.label(), "c2pa.thumbnail");
+        let cases = [
+            (to_relative_uri(&ingredient), ingredient.clone(), true),
+            (ingredient.clone(), ingredient.clone(), true),
+            (to_relative_uri(&instance), instance.clone(), true),
+            (other.clone(), ingredient.clone(), false),
+            (ingredient.clone(), other, false),
+            (instance, ingredient.clone(), false),
+            (non_ingredient.clone(), non_ingredient, false),
+            (format!("{ingredient}/extra"), ingredient.clone(), false),
+            (
+                to_assertion_uri(claim.label(), "c2pa.ingredient.v3__bad"),
+                ingredient.clone(),
+                false,
+            ),
+            (
+                ingredient.replace("c2pa.assertions", "c2pa.databoxes"),
+                ingredient,
+                false,
+            ),
+        ];
+
+        for (reference, redaction, valid) in cases {
+            for singular in [false, true] {
+                let mut claim = claim.clone();
+                let reference = HashedUri::new(reference.clone(), None, &[1, 2, 3]);
+                let action = if singular {
+                    Action::new(action_type).set_parameter("ingredient", &reference)
+                } else {
+                    Action::new(action_type).set_parameter("ingredients", vec![reference.clone()])
+                }
+                .unwrap();
+
+                let actions = if action_type == c2pa_action::OPENED {
+                    Actions::new()
+                } else {
+                    Actions::new().add_action(
+                        Action::new(c2pa_action::CREATED)
+                            .set_source_type(DigitalSourceType::AlgorithmicMedia),
+                    )
+                }
+                .add_action(action);
+
+                claim.add_assertion(&actions).unwrap();
+
+                let svi = StoreValidationInfo {
+                    redactions: vec![redaction.clone()],
+                    ..Default::default()
+                };
+                let mut log =
+                    StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+
+                Claim::verify_actions(&claim, &svi, &mut log, &Settings::default()).unwrap();
+
+                assert_eq!(
+                    log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                    !valid || action_type == c2pa_action::REMOVED,
+                    "{action_type}, {reference:?}, singular={singular}: {log:?}"
+                );
+            }
+        }
+    }
+}
+
 // Regression: per C2PA spec 18.15.4.7, a c2pa.translated action's parameters
 // must contain sourceLanguage and targetLanguage. An action with empty
 // parameters must be reported as assertion.action.malformed.
