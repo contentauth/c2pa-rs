@@ -43,7 +43,9 @@ use contentauth_pki::{
     },
     MAX_RESPONSE_BYTES,
 };
-use contentauth_sans_io_core::{CoroutineWorkflow, ProtocolError, Request, Step, Workflow};
+use contentauth_sans_io_core::{
+    CoroutineWorkflow, Host, Nested, ProtocolError, Request, Step, Workflow,
+};
 use http::header;
 use rand::RngExt;
 use thiserror::Error;
@@ -353,7 +355,8 @@ pub fn default_rfc3161_request(
 /// The number of attempts and the pause between them come from the context's settings
 /// ([`Core::time_stamp_request_attempts`], [`Core::time_stamp_retry_delay_in_ms`]). Only the
 /// blocking path retries on native and WASI targets. The workflow yields delays to
-/// this host, which sleeps; async and browser WASM requests remain single-attempt.
+/// this host, which sleeps, and exposes acquisition's HTTP requests through the
+/// same workflow. Async and browser WASM requests remain single-attempt.
 ///
 /// [`Core::time_stamp_request_attempts`]: crate::settings::Core::time_stamp_request_attempts
 /// [`Core::time_stamp_retry_delay_in_ms`]: crate::settings::Core::time_stamp_retry_delay_in_ms
@@ -374,63 +377,40 @@ fn time_stamp_request_http_with_retries(
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     let delay = Duration::ZERO;
 
-    let mut workflow = retry_workflow(attempts, delay);
-
-    loop {
-        match workflow.advance().map_err(retry_protocol_error)? {
-            Step::Complete => return workflow.finish().map_err(retry_protocol_error)?,
-            Step::AwaitHost => {}
-
-            _ => {
-                return Err(TimeStampError::InternalError(
-                    "unexpected timestamp retry workflow step".into(),
-                ))
-            }
-        }
-
-        let operation = workflow.outstanding_requests().first().ok_or_else(|| {
-            TimeStampError::InternalError("timestamp retry workflow has no request".into())
-        })?;
-
-        let id = operation.id;
-
-        let reply = match operation.kind {
-            RetryRequest::Acquire => RetryReply::Acquired(time_stamp_request_http(
-                url,
-                headers.clone(),
-                timestamp_request,
-                context,
-            )),
-
-            RetryRequest::Delay(delay) => {
-                if cfg!(all(target_arch = "wasm32", not(target_os = "wasi"))) {
-                    return Err(TimeStampError::InternalError(format!(
-                        "timestamp retry delay {delay:?} is unsupported in browser WASM"
-                    )));
-                }
-
-                #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
-                std::thread::sleep(delay);
-
-                RetryReply::Delayed
-            }
-        };
-
-        workflow.fulfill(id, reply).map_err(retry_protocol_error)?;
-    }
+    drive_timestamp(
+        retry_workflow(
+            attempts,
+            delay,
+            timestamp_http_request(url, headers, timestamp_request)?,
+        ),
+        context,
+    )
 }
 
-/// SDK retry policy, separate from PKI acquisition and host HTTP/timer effects.
-#[derive(Clone, Copy, Debug)]
+/// SDK retry policy composed with PKI acquisition, exposing only host effects.
+#[derive(Clone, Debug)]
 enum RetryRequest {
-    Acquire,
+    Http(AcquisitionRequest),
     Delay(Duration),
 }
 
-#[derive(Debug)]
 enum RetryReply {
-    Acquired(Result<Vec<u8>, TimeStampError>),
+    Http(Result<http::Response<Vec<u8>>, TimeStampError>),
     Delayed,
+}
+
+impl std::fmt::Debug for RetryReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(Ok(response)) => formatter
+                .debug_struct("HttpResponse")
+                .field("status", &response.status())
+                .field("body_len", &response.body().len())
+                .finish_non_exhaustive(),
+            Self::Http(Err(_)) => formatter.write_str("HttpFailure { .. }"),
+            Self::Delayed => formatter.write_str("Delayed"),
+        }
+    }
 }
 
 impl Request for RetryRequest {
@@ -438,7 +418,7 @@ impl Request for RetryRequest {
 
     fn expected_reply(&self) -> &'static str {
         match self {
-            Self::Acquire => "timestamp acquisition result",
+            Self::Http(request) => request.expected_reply(),
             Self::Delay(_) => "elapsed timestamp retry delay",
         }
     }
@@ -446,7 +426,7 @@ impl Request for RetryRequest {
     fn accepts(&self, reply: &Self::Reply) -> bool {
         matches!(
             (self, reply),
-            (Self::Acquire, RetryReply::Acquired(_)) | (Self::Delay(_), RetryReply::Delayed)
+            (Self::Http(_), RetryReply::Http(_)) | (Self::Delay(_), RetryReply::Delayed)
         )
     }
 }
@@ -462,6 +442,7 @@ fn retry_protocol_error(error: ProtocolError) -> TimeStampError {
 fn retry_workflow(
     attempts: u32,
     mut delay: Duration,
+    request: http::Request<Vec<u8>>,
 ) -> CoroutineWorkflow<RetryRequest, Result<Vec<u8>, TimeStampError>, ProtocolError> {
     CoroutineWorkflow::new(move |host| async move {
         let attempts = attempts.max(1);
@@ -470,16 +451,7 @@ fn retry_workflow(
         loop {
             host.set_phase("Timestamp acquisition");
 
-            let result = host
-                .ask(RetryRequest::Acquire, |id, reply| match reply {
-                    RetryReply::Acquired(result) => Ok(result),
-
-                    _ => Err(ProtocolError::ReplyMismatch {
-                        id,
-                        expected: "timestamp acquisition result",
-                    }),
-                })
-                .await?;
+            let result = acquire_timestamp(&host, &request).await;
 
             match result {
                 Err(error) if attempt < attempts && is_transient(&error) => {
@@ -507,6 +479,40 @@ fn retry_workflow(
     })
 }
 
+async fn acquire_timestamp(
+    host: &Host<RetryRequest>,
+    request: &http::Request<Vec<u8>>,
+) -> Result<Vec<u8>, TimeStampError> {
+    let mut acquisition: Nested<_, RetryRequest> = Nested::new(acquire_with_body(
+        request.uri().clone(),
+        request.headers().clone(),
+        request.body(),
+    )?);
+
+    while let Some(operation) = acquisition.next().await? {
+        host.set_phase(acquisition.phase());
+
+        // Keep SDK resolver/read errors typed instead of converting them to the
+        // acquisition vocabulary's textual transport failure.
+        let response = host
+            .ask(
+                RetryRequest::Http(operation.kind),
+                |id, reply| match reply {
+                    RetryReply::Http(result) => result,
+                    _ => Err(retry_protocol_error(ProtocolError::ReplyMismatch {
+                        id,
+                        expected: "HTTP response or transport failure",
+                    })),
+                },
+            )
+            .await?;
+
+        acquisition.fulfill(operation.id, AcquisitionReply::Http(Ok(response)))?;
+    }
+
+    Ok(acquisition.finish()?.into_der())
+}
+
 /// Whether another attempt of a time-stamp request may succeed: no answer, a timeout, or an
 /// HTTP status that asks to try again later.
 fn is_transient(err: &TimeStampError) -> bool {
@@ -523,15 +529,11 @@ fn is_transient(err: &TimeStampError) -> bool {
     }
 }
 
-#[async_generic]
-fn time_stamp_request_http(
+fn timestamp_http_request(
     url: &str,
     headers: Option<Vec<(String, String)>>,
     timestamp_request: &TimeStampReq,
-    context: &Context,
-) -> Result<Vec<u8>, TimeStampError> {
-    use std::io::Read;
-
+) -> Result<http::Request<Vec<u8>>, TimeStampError> {
     let mut body = Vec::new();
 
     timestamp_request
@@ -544,16 +546,51 @@ fn time_stamp_request_http(
         request = request.header(name, value);
     }
 
-    let (parts, ()) = request
-        .body(())
-        .map_err(HttpResolverError::Http)?
-        .into_parts();
+    Ok(request.body(body).map_err(HttpResolverError::Http)?)
+}
 
-    let mut workflow = acquire_with_body(parts.uri, parts.headers, &body)?;
+#[cfg(test)]
+fn time_stamp_request_http(
+    url: &str,
+    headers: Option<Vec<(String, String)>>,
+    timestamp_request: &TimeStampReq,
+    context: &Context,
+) -> Result<Vec<u8>, TimeStampError> {
+    drive_timestamp(
+        retry_workflow(
+            1,
+            Duration::ZERO,
+            timestamp_http_request(url, headers, timestamp_request)?,
+        ),
+        context,
+    )
+}
 
+async fn time_stamp_request_http_async(
+    url: &str,
+    headers: Option<Vec<(String, String)>>,
+    timestamp_request: &TimeStampReq,
+    context: &Context,
+) -> Result<Vec<u8>, TimeStampError> {
+    drive_timestamp_async(
+        retry_workflow(
+            1,
+            Duration::ZERO,
+            timestamp_http_request(url, headers, timestamp_request)?,
+        ),
+        context,
+    )
+    .await
+}
+
+#[async_generic]
+fn drive_timestamp(
+    mut workflow: CoroutineWorkflow<RetryRequest, Result<Vec<u8>, TimeStampError>, ProtocolError>,
+    context: &Context,
+) -> Result<Vec<u8>, TimeStampError> {
     loop {
-        match workflow.advance()? {
-            Step::Complete => return Ok(workflow.finish()?.into_der()),
+        match workflow.advance().map_err(retry_protocol_error)? {
+            Step::Complete => return workflow.finish().map_err(retry_protocol_error)?,
             Step::AwaitHost => {}
 
             _ => {
@@ -568,48 +605,83 @@ fn time_stamp_request_http(
         })?;
 
         let id = operation.id;
-        let AcquisitionRequest::HttpPost(request) = &operation.kind;
-        let mut request = request.clone();
+        let reply = match &operation.kind {
+            RetryRequest::Http(AcquisitionRequest::HttpPost(request)) => {
+                let response = if _sync {
+                    resolve_timestamp_http(request.clone(), context)
+                } else {
+                    resolve_timestamp_http_async(request.clone(), context).await
+                };
 
-        // Let acquisition distinguish an exact-limit body from one-byte overflow,
-        // while bounding buffering in the host's optional request scheduler.
-        request
-            .extensions_mut()
-            .insert(MaxResponseBodySize(MAX_RESPONSE_BYTES as u64 + 1));
+                RetryReply::Http(response)
+            }
 
-        request
-            .extensions_mut()
-            .insert(RequestTimeout(Duration::from_millis(
-                context.settings().core.time_stamp_request_timeout_in_ms,
-            )));
+            RetryRequest::Delay(delay) => {
+                if _sync {
+                    if cfg!(all(target_arch = "wasm32", not(target_os = "wasi"))) {
+                        return Err(TimeStampError::InternalError(format!(
+                            "timestamp retry delay {delay:?} is unsupported in browser WASM"
+                        )));
+                    }
 
-        let response = if _sync {
-            context.resolver().http_resolve(request)?
-        } else {
-            context.resolver_async().http_resolve_async(request).await?
+                    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+                    std::thread::sleep(*delay);
+
+                    RetryReply::Delayed
+                } else {
+                    return Err(TimeStampError::InternalError(format!(
+                        "timestamp retry delay {delay:?} is unsupported for the async host"
+                    )));
+                }
+            }
         };
 
-        let (parts, body) = response.into_parts();
-
-        let content_type = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok());
-
-        let mut bytes = Vec::new();
-
-        // Preserve HTTP-error precedence without reading an error body. Never
-        // reserve from Content-Length; one extra byte detects an oversized reply.
-        if parts.status == 200 && content_type == Some("application/timestamp-reply") {
-            body.take(MAX_RESPONSE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-        }
-
-        workflow.fulfill(
-            id,
-            AcquisitionReply::Http(Ok(http::Response::from_parts(parts, bytes))),
-        )?;
+        workflow.fulfill(id, reply).map_err(retry_protocol_error)?;
     }
+}
+
+#[async_generic]
+fn resolve_timestamp_http(
+    mut request: http::Request<Vec<u8>>,
+    context: &Context,
+) -> Result<http::Response<Vec<u8>>, TimeStampError> {
+    use std::io::Read;
+
+    // Let acquisition distinguish an exact-limit body from one-byte overflow,
+    // while bounding buffering in the host's optional request scheduler.
+    request
+        .extensions_mut()
+        .insert(MaxResponseBodySize(MAX_RESPONSE_BYTES as u64 + 1));
+
+    request
+        .extensions_mut()
+        .insert(RequestTimeout(Duration::from_millis(
+            context.settings().core.time_stamp_request_timeout_in_ms,
+        )));
+
+    let response = if _sync {
+        context.resolver().http_resolve(request)?
+    } else {
+        context.resolver_async().http_resolve_async(request).await?
+    };
+
+    let (parts, body) = response.into_parts();
+
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+
+    let mut bytes = Vec::new();
+
+    // Preserve HTTP-error precedence without reading an error body. Never
+    // reserve from Content-Length; one extra byte detects an oversized reply.
+    if parts.status == 200 && content_type == Some("application/timestamp-reply") {
+        body.take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+    }
+
+    Ok(http::Response::from_parts(parts, bytes))
 }
 
 #[cfg(all(test, feature = "openssl", not(target_arch = "wasm32")))]
@@ -1229,6 +1301,34 @@ mod request_tests {
         Some(vec![("x-test".into(), "characterization".into())])
     }
 
+    fn timestamp_workflow(
+        attempts: u32,
+        delay: Duration,
+    ) -> CoroutineWorkflow<RetryRequest, Result<Vec<u8>, TimeStampError>, ProtocolError> {
+        let body = contentauth_pki::timestamp::acquisition::request_body(
+            b"data",
+            contentauth_pki::timestamp::acquisition::Nonce::new(42),
+        )
+        .unwrap();
+        let request =
+            Constructed::decode(body.as_slice(), bcder::Mode::Der, TimeStampReq::take_from)
+                .unwrap();
+
+        retry_workflow(
+            attempts,
+            delay,
+            timestamp_http_request("https://tsa.example/", headers(), &request).unwrap(),
+        )
+    }
+
+    fn timestamp_reply(status: u16, body: Vec<u8>) -> RetryReply {
+        RetryReply::Http(Ok(Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/timestamp-reply")
+            .body(body)
+            .unwrap()))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[c2pa_macros::c2pa_test_async]
     async fn scheduler_bounds_timestamp_response_and_retains_typed_errors() {
@@ -1500,13 +1600,15 @@ mod request_tests {
         wasm_bindgen_test
     )]
     #[test]
-    fn retry_workflow_yields_correlated_delays_and_replays_deterministically() {
+    fn retry_workflow_yields_correlated_delays_and_replays_deterministically(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // Drive the same host transcript twice, without a clock, network, or sleep.
         let mut traces = Vec::new();
 
         for _ in 0..2 {
-            let mut workflow = retry_workflow(4, Duration::MAX / 2);
+            let mut workflow = timestamp_workflow(4, Duration::MAX / 2);
             let mut trace = Vec::new();
+            let mut bodies = Vec::new();
 
             for delay in [
                 Duration::MAX / 2,
@@ -1515,7 +1617,18 @@ mod request_tests {
             ] {
                 assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
                 let operation = &workflow.outstanding_requests()[0];
-                assert!(matches!(operation.kind, RetryRequest::Acquire));
+                let RetryRequest::Http(AcquisitionRequest::HttpPost(request)) = &operation.kind
+                else {
+                    return Err("expected exposed HTTP request".into());
+                };
+                assert_eq!(request.method(), http::Method::POST);
+                assert_eq!(request.uri(), "https://tsa.example/");
+                assert_eq!(request.headers()["x-test"], "characterization");
+                assert_eq!(
+                    request.headers()[header::CONTENT_TYPE],
+                    "application/timestamp-query"
+                );
+                bodies.push(request.body().clone());
                 let id = operation.id;
                 assert!(!trace.contains(&id));
                 trace.push(id);
@@ -1526,10 +1639,7 @@ mod request_tests {
                 ));
 
                 workflow
-                    .fulfill(
-                        id,
-                        RetryReply::Acquired(Err(TimeStampError::HttpErrorResponse(503, None))),
-                    )
+                    .fulfill(id, timestamp_reply(503, Vec::new()))
                     .unwrap();
 
                 assert!(matches!(
@@ -1546,7 +1656,7 @@ mod request_tests {
 
                 assert!(matches!(
                     workflow
-                        .fulfill(id, RetryReply::Acquired(Ok(Vec::new())))
+                        .fulfill(id, timestamp_reply(200, Vec::new()))
                         .map_err(retry_protocol_error),
                     Err(TimeStampError::InternalError(message))
                         if message.contains(&id.to_string())
@@ -1560,20 +1670,27 @@ mod request_tests {
             }
 
             assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
-            let id = workflow.outstanding_requests()[0].id;
+            let operation = &workflow.outstanding_requests()[0];
+            let RetryRequest::Http(AcquisitionRequest::HttpPost(request)) = &operation.kind else {
+                return Err("expected exposed HTTP request".into());
+            };
+            bodies.push(request.body().clone());
+            let id = operation.id;
             assert!(!trace.contains(&id));
             trace.push(id);
 
             workflow
-                .fulfill(id, RetryReply::Acquired(Ok(vec![1, 2, 3])))
+                .fulfill(id, timestamp_reply(200, response_der(2, None)))
                 .unwrap();
 
             assert_eq!(workflow.advance().unwrap(), Step::Complete);
-            assert_eq!(workflow.finish().unwrap().unwrap(), [1, 2, 3]);
-            traces.push(trace);
+            assert_eq!(workflow.finish().unwrap().unwrap(), response_der(2, None));
+            assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
+            traces.push((trace, bodies));
         }
 
         assert_eq!(traces[0], traces[1]);
+        Ok(())
     }
 
     #[cfg_attr(
@@ -1583,21 +1700,22 @@ mod request_tests {
     #[test]
     fn retry_workflow_clamps_attempts_skips_zero_delay_and_keeps_last_error() {
         for attempts in [0, 1, 3] {
-            let mut workflow = retry_workflow(attempts, Duration::ZERO);
+            let mut workflow = timestamp_workflow(attempts, Duration::ZERO);
 
             for attempt in 0..attempts.max(1) {
                 assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
                 let operation = &workflow.outstanding_requests()[0];
-                assert!(matches!(operation.kind, RetryRequest::Acquire));
+                assert!(matches!(operation.kind, RetryRequest::Http(_)));
                 let id = operation.id;
 
                 workflow
                     .fulfill(
                         id,
-                        RetryReply::Acquired(Err(TimeStampError::HttpErrorResponse(
-                            429,
-                            Some(attempt.to_string()),
-                        ))),
+                        RetryReply::Http(Ok(Response::builder()
+                            .status(429)
+                            .header(header::CONTENT_TYPE, attempt.to_string())
+                            .body(Vec::new())
+                            .unwrap())),
                     )
                     .unwrap();
             }
@@ -1611,15 +1729,12 @@ mod request_tests {
             ));
         }
 
-        let mut workflow = retry_workflow(3, Duration::from_millis(50));
+        let mut workflow = timestamp_workflow(3, Duration::from_millis(50));
         assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
         let id = workflow.outstanding_requests()[0].id;
 
         workflow
-            .fulfill(
-                id,
-                RetryReply::Acquired(Err(TimeStampError::ResponseTooLarge)),
-            )
+            .fulfill(id, timestamp_reply(200, vec![0; MAX_RESPONSE_BYTES + 1]))
             .unwrap();
 
         assert_eq!(workflow.advance().unwrap(), Step::Complete);
@@ -1648,12 +1763,10 @@ mod request_tests {
             ]);
 
         for error in errors {
-            let mut workflow = retry_workflow(2, Duration::from_millis(17));
+            let mut workflow = timestamp_workflow(2, Duration::from_millis(17));
             assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
             let id = workflow.outstanding_requests()[0].id;
-            workflow
-                .fulfill(id, RetryReply::Acquired(Err(error)))
-                .unwrap();
+            workflow.fulfill(id, RetryReply::Http(Err(error))).unwrap();
 
             assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
             let operation = &workflow.outstanding_requests()[0];
@@ -1667,13 +1780,13 @@ mod request_tests {
             workflow.fulfill(id, RetryReply::Delayed).unwrap();
             assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
             let operation = &workflow.outstanding_requests()[0];
-            assert!(matches!(operation.kind, RetryRequest::Acquire));
+            assert!(matches!(operation.kind, RetryRequest::Http(_)));
             let id = operation.id;
 
             workflow
                 .fulfill(
                     id,
-                    RetryReply::Acquired(Err(TimeStampError::IoError(io::Error::new(
+                    RetryReply::Http(Err(TimeStampError::IoError(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         "last attempt",
                     )))),
@@ -1688,6 +1801,72 @@ mod request_tests {
                     if error.kind() == io::ErrorKind::ConnectionReset
                         && error.to_string() == "last attempt"
             ));
+        }
+    }
+
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    #[test]
+    fn retry_workflow_stops_on_acquisition_decode_failure_after_retry() {
+        let mut workflow = timestamp_workflow(3, Duration::ZERO);
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        assert!(matches!(
+            workflow.finish(),
+            Err(ProtocolError::WorkflowNotComplete)
+        ));
+
+        let mut workflow = timestamp_workflow(3, Duration::ZERO);
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        let first = workflow.outstanding_requests()[0].id;
+        workflow
+            .fulfill(first, timestamp_reply(503, Vec::new()))
+            .unwrap();
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        let second = workflow.outstanding_requests()[0].id;
+        assert_ne!(first, second);
+        assert!(matches!(
+            workflow.fulfill(first, timestamp_reply(200, response_der(2, None))),
+            Err(ProtocolError::UnknownRequest(_))
+        ));
+        workflow
+            .fulfill(second, timestamp_reply(200, vec![0]))
+            .unwrap();
+
+        assert_eq!(workflow.advance().unwrap(), Step::Complete);
+        assert!(workflow.outstanding_requests().is_empty());
+        assert!(matches!(
+            workflow.fulfill(second, timestamp_reply(200, response_der(2, None))),
+            Err(ProtocolError::WorkflowComplete)
+        ));
+        assert!(matches!(
+            workflow.finish().unwrap(),
+            Err(TimeStampError::DecodeError(_))
+        ));
+    }
+
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    #[test]
+    fn retry_workflow_diagnostics_omit_http_secrets() {
+        let request = RetryRequest::Http(AcquisitionRequest::HttpPost(
+            Request::post("https://tsa.example/private-secret")
+                .header("authorization", "private-secret")
+                .body(b"private-secret".to_vec())
+                .unwrap(),
+        ));
+        let replies = [
+            timestamp_reply(200, b"private-secret".to_vec()),
+            RetryReply::Http(Err(TimeStampError::HttpConnectionError(
+                "private-secret".into(),
+            ))),
+        ];
+        assert!(!format!("{request:?}").contains("private-secret"));
+        for reply in replies {
+            assert!(!format!("{reply:?}").contains("private-secret"));
         }
     }
 
