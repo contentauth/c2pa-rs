@@ -38,7 +38,7 @@ use crate::{
         ocsp::OcspResponse,
     },
     error::{Error, Result},
-    pki::{ocsp::OcspFetchPolicy, CertificateInfo},
+    pki::{ocsp::OcspFetchPolicy, x509::CertificateInfo},
     settings::Settings,
     status_tracker::StatusTracker,
 };

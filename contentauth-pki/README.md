@@ -505,12 +505,13 @@ in 0.94.0, scheduled for mid-March 2027.
 `check_certificate_trust_for`, including their async variants, are not replaced
 by the chain APIs below and are not deprecated. They still select eligible
 anchor sets, apply passthrough and private-credential policy, and return SDK
-trust-list associations. Trust-anchor and EKU configuration APIs, `c2pa::pki::CertificateInfo`,
+trust-list associations. Trust-anchor and EKU configuration APIs, `c2pa::pki::x509::CertificateInfo`,
 and `CertificateProfileError` likewise remain SDK contracts, not relocated
 mechanics to replace with a chain result.
 
 The SDK carries `CertificateInfo` and `AsyncCoseSigner` forward at
-`c2pa::pki::{CertificateInfo, AsyncCoseSigner}`. Replace imports from
+`c2pa::pki::x509::CertificateInfo` and `c2pa::pki::cose::AsyncCoseSigner`.
+Replace imports from
 `c2pa::crypto::cose` with these paths; fields, trait methods, supertraits,
 platform-specific async behavior, and CAWG credential-holder integration are
 unchanged. The canonical APIs are not deprecated. The old paths are direct,

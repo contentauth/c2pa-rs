@@ -21,10 +21,13 @@ use serde_bytes::ByteBuf;
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
-        cose::{AsyncCoseSigner, CertificateTrustPolicy, CoseError, CoseSigner, TimeStampStorage},
+        cose::{CertificateTrustPolicy, CoseError, CoseSigner, TimeStampStorage},
     },
     log_item,
-    pki::time_stamp::{verify_time_stamp, verify_time_stamp_async, TimeStampError},
+    pki::{
+        cose::AsyncCoseSigner,
+        time_stamp::{verify_time_stamp, verify_time_stamp_async, TimeStampError},
+    },
     status_tracker::StatusTracker,
     validation_status, Result,
 };

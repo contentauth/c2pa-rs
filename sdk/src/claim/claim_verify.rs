@@ -38,7 +38,7 @@ use crate::{
         to_absolute_uri, to_assertion_uri, to_manifest_uri, to_signature_uri,
     },
     log_item,
-    pki::CertificateInfo,
+    pki::x509::CertificateInfo,
     read_seek::ReadSeek,
     resource_store::UriOrResource,
     settings::Settings,

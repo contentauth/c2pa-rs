@@ -27,7 +27,7 @@ use crate::{
         builder::{AsyncCredentialHolder, IdentityBuilderError},
         SignerPayload,
     },
-    pki::AsyncCoseSigner,
+    pki::cose::AsyncCoseSigner,
     Context,
 };
 
@@ -325,11 +325,11 @@ mod tests {
                 SignatureVerifier, SignerPayload,
             },
             pki::{
+                cose::AsyncCoseSigner,
                 time_stamp::{
                     message_imprint_regression::build_token_at, tsa_signer_certificate_from_token,
                     AsyncTimeStampProvider, TimeStampError,
                 },
-                AsyncCoseSigner,
             },
             Context, RawSigner, RawSignerError,
         };

@@ -29,8 +29,8 @@ use crate::{
     cose_validator::verify_cose,
     crypto::cose::{sign, sign_async, CertificateRole, CertificateTrustPolicy, CoseSigner},
     pki::{
+        cose::AsyncCoseSigner,
         time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
-        AsyncCoseSigner,
     },
     settings::Settings,
     status_tracker::{ErrorBehavior, StatusTracker},

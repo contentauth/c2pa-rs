@@ -34,7 +34,7 @@ use crate::{
     log_item,
     pki::{
         time_stamp::{verify_time_stamp, TimeStampError},
-        CertificateInfo,
+        x509::CertificateInfo,
     },
     status_tracker::StatusTracker,
     utils, validation_status,

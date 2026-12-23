@@ -34,7 +34,7 @@ use crate::{
         SignerPayload, ValidationError,
     },
     log_current_item,
-    pki::CertificateInfo,
+    pki::x509::CertificateInfo,
     status_tracker::StatusTracker,
     utils,
     validation_status::{CAWG_X509_SIGNATURE_MISMATCH, CAWG_X509_SIGNATURE_VALIDATED},

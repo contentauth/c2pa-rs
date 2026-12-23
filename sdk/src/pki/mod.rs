@@ -15,11 +15,7 @@
 
 #![deny(missing_docs)]
 
-mod async_cose_signer;
-pub use async_cose_signer::AsyncCoseSigner;
-
-mod certificate_info;
-pub use certificate_info::CertificateInfo;
-
+pub mod cose;
 pub mod ocsp;
 pub mod time_stamp;
+pub mod x509;

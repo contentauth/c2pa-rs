@@ -38,7 +38,7 @@ mod example {
         identity::{
             builder::AsyncCredentialHolder, x509::AsyncX509CredentialHolder, SignerPayload,
         },
-        pki::{time_stamp::AsyncTimeStampProvider, AsyncCoseSigner},
+        pki::{cose::AsyncCoseSigner, time_stamp::AsyncTimeStampProvider},
         Context, RawSignerError, SigningAlg,
     };
 

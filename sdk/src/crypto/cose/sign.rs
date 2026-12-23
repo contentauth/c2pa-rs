@@ -30,7 +30,7 @@ use crate::{
         sigtst::{request_signing_timestamp, request_signing_timestamp_async},
         CoseError, CoseSigner, TimeStampStorage,
     },
-    pki::AsyncCoseSigner,
+    pki::cose::AsyncCoseSigner,
 };
 
 /// Given an arbitrary block of data and a [`CoseSigner`] or [`AsyncCoseSigner`]

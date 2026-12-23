@@ -27,7 +27,7 @@ use crate::pki::time_stamp::TimeStampProvider;
 /// information needed to assemble a COSE `Sign1` structure.
 ///
 /// If an implementation _can_ be asynchronous, prefer
-/// [`AsyncCoseSigner`](crate::pki::AsyncCoseSigner).
+/// [`AsyncCoseSigner`](crate::pki::cose::AsyncCoseSigner).
 pub(crate) trait CoseSigner: TimeStampProvider {
     /// Return a raw signature over `data`.
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>, RawSignerError>;
@@ -91,8 +91,8 @@ pub(super) mod tests {
     use crate::{
         crypto::cert_chain_pem_to_der,
         pki::{
+            cose::AsyncCoseSigner,
             time_stamp::{AsyncTimeStampProvider, TimeStampError},
-            AsyncCoseSigner,
         },
         utils::test_signer::cert_chain_and_private_key_for_alg,
     };

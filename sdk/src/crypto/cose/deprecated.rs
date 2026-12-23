@@ -48,7 +48,7 @@ use crate::{
     pki::{
         ocsp::{self, OcspFetchPolicy},
         time_stamp::TimeStampError,
-        CertificateInfo,
+        x509::CertificateInfo,
     },
     status_tracker::StatusTracker,
     validation_results::validation_codes::{

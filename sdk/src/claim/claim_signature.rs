@@ -20,7 +20,7 @@ use crate::{
     cose_validator::{get_signing_info, get_signing_info_async},
     crypto::cose::parse_cose_sign1_for_sdk as parse_cose_sign1,
     error::Result,
-    pki::CertificateInfo,
+    pki::x509::CertificateInfo,
     settings::Settings,
     status_tracker::{ErrorBehavior, StatusTracker},
 };

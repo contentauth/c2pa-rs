@@ -34,8 +34,9 @@ use c2pa::{
         SignatureVerifier, SignerPayload,
     },
     pki::{
+        cose::AsyncCoseSigner,
         time_stamp::{AsyncTimeStampProvider, TimeStampError},
-        AsyncCoseSigner, CertificateInfo,
+        x509::CertificateInfo,
     },
     status_tracker::StatusTracker,
     Context, RawSigner, RawSignerError, SigningAlg,
