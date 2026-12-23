@@ -190,6 +190,22 @@ pub(crate) fn sign_v2(
 ///
 /// In C2PA usage, the payload is always detached; in other usages, it may be
 /// embedded.
+///
+/// This SDK configuration type is being retired, not relocated into `c2pa::pki`.
+/// Use [`crate::Builder`] for C2PA signing; it selects detached payloads.
+/// Independent COSE applications can use `contentauth_pki::cose::PayloadStorage`
+/// with explicit host policy and reporting, but it is not a drop-in replacement.
+///
+/// The legacy public path emits a deprecation diagnostic:
+///
+/// ```compile_fail
+/// #![deny(deprecated)]
+/// use c2pa::crypto::cose::CosePayload;
+/// ```
+#[deprecated(
+    since = "0.93.0",
+    note = "This low-level SDK COSE configuration type is being retired. Use c2pa::Builder for C2PA signing; independent COSE applications can use contentauth_pki::cose::PayloadStorage with explicit host policy/reporting (not a drop-in replacement). Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CosePayload {
     /// Remove the payload from the signature body because it is available
@@ -796,6 +812,8 @@ mod tests {
 
     #[c2pa_macros::c2pa_test_async]
     async fn all_algorithms_round_trip_both_versions_and_apis() {
+        use crate::crypto::cose::TimeStampStorage;
+
         for alg in [
             SigningAlg::Es256,
             SigningAlg::Es384,
@@ -821,7 +839,9 @@ mod tests {
     }
 
     #[c2pa_macros::c2pa_test_async]
-    async fn embedded_payload_content_types_and_stapled_ocsp() {
+    async fn public_payload_modes_content_types_and_stapled_ocsp() {
+        use crate::crypto::cose::{CosePayload, TimeStampStorage};
+
         let mut signer = TestSigner::new(SigningAlg::Ed25519);
         signer.certs.truncate(1);
         signer.ocsp = Some(vec![1, 2, 3]);
@@ -830,36 +850,42 @@ mod tests {
             Some(RegisteredLabel::Text("application/cbor".into())),
             Some(RegisteredLabel::Assigned(iana::CoapContentFormat::Cbor)),
         ] {
-            let sync = sign_v2_embedded(
-                &signer,
-                DATA,
-                None,
-                CosePayload::Embedded,
-                content_type.clone(),
-                TimeStampStorage::V2_sigTst2_CTT,
-                &crate::Context::new(),
-            )
-            .unwrap();
-            let asynchronous = sign_v2_embedded_async(
-                &signer,
-                DATA,
-                None,
-                CosePayload::Embedded,
-                content_type.clone(),
-                TimeStampStorage::V2_sigTst2_CTT,
-                &crate::Context::new(),
-            )
-            .await
-            .unwrap();
-            for encoded in [sync, asynchronous] {
-                assert_signature(&encoded, signer.alg, &signer.certs, true);
-                let sign1 = CoseSign1::from_tagged_slice(&encoded).unwrap();
-                assert_eq!(sign1.protected.header.content_type, content_type);
-                assert_eq!(
-                    contentauth_pki::sdk_compat::cose::ocsp_response(&sign1),
-                    signer.ocsp.as_deref()
-                );
-                assert!(matches!(sign1.protected.header.rest[0].1, Value::Bytes(_)));
+            for payload in [CosePayload::Detached, CosePayload::Embedded] {
+                let embedded = match payload {
+                    CosePayload::Detached => false,
+                    CosePayload::Embedded => true,
+                };
+                let sync = sign_v2_embedded(
+                    &signer,
+                    DATA,
+                    None,
+                    payload.clone(),
+                    content_type.clone(),
+                    TimeStampStorage::V2_sigTst2_CTT,
+                    &crate::Context::new(),
+                )
+                .unwrap();
+                let asynchronous = sign_v2_embedded_async(
+                    &signer,
+                    DATA,
+                    None,
+                    payload,
+                    content_type.clone(),
+                    TimeStampStorage::V2_sigTst2_CTT,
+                    &crate::Context::new(),
+                )
+                .await
+                .unwrap();
+                for encoded in [sync, asynchronous] {
+                    assert_signature(&encoded, signer.alg, &signer.certs, embedded);
+                    let sign1 = CoseSign1::from_tagged_slice(&encoded).unwrap();
+                    assert_eq!(sign1.protected.header.content_type, content_type);
+                    assert_eq!(
+                        contentauth_pki::sdk_compat::cose::ocsp_response(&sign1),
+                        signer.ocsp.as_deref()
+                    );
+                    assert!(matches!(sign1.protected.header.rest[0].1, Value::Bytes(_)));
+                }
             }
         }
     }

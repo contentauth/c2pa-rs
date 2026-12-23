@@ -3666,6 +3666,10 @@ pub(crate) mod message_imprint_regression {
         }
     }
 
+    #[allow(
+        deprecated,
+        reason = "Exercise TSA rejection through retained COSE signing."
+    )]
     #[c2pa_macros::c2pa_test_async]
     async fn rejected_tsa_does_not_invalidate_trusted_manifest() {
         use std::io::Cursor;

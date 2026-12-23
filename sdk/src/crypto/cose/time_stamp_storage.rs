@@ -17,8 +17,26 @@
 /// This is as defined in [§10.3.2.5.4, Storing the time-stamp], of version 2.1
 /// of the C2PA Technical Specification.
 ///
+/// This SDK configuration type is being retired, not relocated into `c2pa::pki`.
+/// Use [`crate::Builder`] for C2PA signing; it selects the timestamp format.
+/// Independent COSE applications can use `contentauth-pki` timestamp and COSE
+/// mechanics with explicit host policy and reporting, not a drop-in replacement.
+/// Both legacy `sigTst` and `sigTst2` signing and verification remain supported
+/// internally; deprecation of this public type does not remove either capability.
+///
+/// The legacy public path emits a deprecation diagnostic:
+///
+/// ```compile_fail
+/// #![deny(deprecated)]
+/// use c2pa::crypto::cose::TimeStampStorage;
+/// ```
+///
 /// [§10.3.2.5.4, Storing the time-stamp]: https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#_storing_the_time_stamp
 /// [RFC 3161]: https://datatracker.ietf.org/doc/html/rfc3161
+#[deprecated(
+    since = "0.93.0",
+    note = "This low-level SDK COSE configuration type is being retired. Use c2pa::Builder for C2PA signing; independent COSE applications can use contentauth-pki timestamp/COSE mechanics with explicit host policy/reporting (not a drop-in replacement). Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
 #[allow(non_camel_case_types)] // We choose to match the exact header names as used in the C2PA specification.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TimeStampStorage {

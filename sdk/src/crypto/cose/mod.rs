@@ -55,6 +55,10 @@ pub use crate::pki::ocsp::OcspFetchPolicy;
 
 #[allow(deprecated, reason = "Preserve legacy COSE errors in SDK signing.")]
 mod sign;
+#[allow(
+    deprecated,
+    reason = "Retain the public COSE payload configuration type."
+)]
 pub use sign::CosePayload;
 pub(crate) use sign::{cose_reserve_size, sign, sign_async};
 
@@ -83,4 +87,8 @@ pub(crate) use sigtst::{
 pub(crate) use sigtst::{request_signing_timestamp, request_signing_timestamp_async};
 
 mod time_stamp_storage;
+#[allow(
+    deprecated,
+    reason = "Retain the public COSE timestamp configuration type."
+)]
 pub use time_stamp_storage::TimeStampStorage;
