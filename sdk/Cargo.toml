@@ -221,8 +221,6 @@ image = { version = "0.25.10", default-features = false, features = [
 
 [target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
 getrandom = { version = "0.4.4", features = ["wasm_js"] }
-# Also enable getrandom 0.2 with js feature for dependencies that still use it.
-getrandom_02 = { package = "getrandom", version = "0.2.8", features = ["js"] }
 uuid = { version = "1.23.2", features = ["serde", "v4", "js"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
