@@ -185,22 +185,26 @@ impl MultiAssetHash {
             return Err(malformed());
         }
 
+        // C2PA 18.9 requires the `parts` array to be listed in file order, with each part
+        // starting where the previous one ends. Check every location before hashing any part,
+        // so a gap or overlap is reported as malformed even when an earlier part's bytes no
+        // longer match.
+        let mut declared_end: u64 = 0;
+        for part in &self.parts {
+            if part.location.byte_offset != declared_end {
+                return Err(malformed());
+            }
+            declared_end = declared_end
+                .checked_add(part.location.length)
+                .ok_or_else(malformed)?;
+        }
+
         let asset_length = stream_len(stream)?;
-        let mut declared_end = 0;
         let mut covered_end = 0;
 
         for part in &self.parts {
             let start = part.location.byte_offset;
-            let end = start
-                .checked_add(part.location.length)
-                .ok_or_else(malformed)?;
-
-            // C2PA 18.9 requires the `parts` array to be listed in file order.
-            if start != declared_end {
-                return Err(malformed());
-            }
-
-            declared_end = end;
+            let end = start + part.location.length;
 
             let uri = part.hash_assertion.url();
             let (label, instance) = Claim::assertion_label_from_link(&uri);
@@ -493,6 +497,19 @@ mod tests {
         claim.add_created_assertion(&multipart).unwrap();
         claim.add_created_assertion(&multipart).unwrap();
         assert!(verify(&claim, &ASSET[..16]).has_status(ASSERTION_MULTI_ASSET_HASH_MALFORMED));
+    }
+
+    #[test]
+    fn multipart_reports_gap_as_malformed_before_hashing_parts() {
+        // A gap between the second and third parts, with the first part's bytes also changed:
+        // the layout is checked before any part is hashed, so this is malformed, not a mismatch.
+        let mut tampered = ASSET.to_vec();
+        tampered[0] ^= 1;
+        assert_fallback_failure(
+            |multipart| multipart.parts[2].location.byte_offset = 17,
+            &tampered,
+            ASSERTION_MULTI_ASSET_HASH_MALFORMED,
+        );
     }
 
     #[test]
