@@ -71,7 +71,7 @@ fn rejected_hard_bindings_are_skipped_before_decoding() {
                 ],
             ];
             // Invalid CBOR would fail decoding if the rejected assertion were used.
-            claim.assertion_store.push(ClaimAssertion::new(
+            claim.put_assertion_store(ClaimAssertion::new(
                 Assertion::new(label, None, AssertionData::Cbor(vec![0xff])),
                 0,
                 &[2; 32],
