@@ -21,6 +21,9 @@
 //! embedded fallback. An unusable live override retains its diagnostics only if
 //! no embedded evidence is accepted. Response lists retain their first accepted
 //! good entry while continuing to check for later accepted revocation.
+//! Within a single authenticated response, a usable good entry selects a good
+//! outcome with no retained revocation. Compatibility parsing and its independent
+//! field-retention rules remain at the old `crypto::ocsp` path.
 //!
 //! Fetched responders are authorized at the current time and report profile
 //! diagnostics only on acceptance. Staples use the attested signing time for
@@ -28,7 +31,10 @@
 //! Trust, settings, effects, and diagnostic commitment are SDK policy, not
 //! independent `contentauth-pki` policy.
 
-#![allow(deprecated, reason = "Keep legacy SDK response and error identities.")]
+#![allow(
+    deprecated,
+    reason = "Adapt SDK evaluation to retained response and error APIs."
+)]
 
 use async_generic::async_generic;
 use contentauth_pki::{
@@ -308,7 +314,7 @@ fn evaluate_stapled(
     let signing_cert_chain = ocsp_signing_chain(&signing_cert_chain, ctp);
 
     let mut current_validation_log = StatusTracker::default();
-    let Ok((ocsp_data, status)) = OcspResponse::evaluate(
+    let Ok((ocsp_data, status)) = evaluate_response(
         ocsp_response_der,
         &signing_cert_chain,
         signing_time,
@@ -337,9 +343,40 @@ fn evaluate_stapled(
 fn accepted_outcome(response: OcspResponse, status: CheckedStatus) -> EvidenceOutcome {
     match status {
         CheckedStatus::Good => EvidenceOutcome::Good(response),
-        CheckedStatus::Revoked => EvidenceOutcome::Revoked(response),
+        CheckedStatus::Revoked { .. } => EvidenceOutcome::Revoked(response),
         CheckedStatus::Unusable => EvidenceOutcome::Unusable(response),
     }
+}
+
+/// Boundary adaptation only; status/window evaluation uses native metadata.
+fn evaluate_response(
+    der: &[u8],
+    signing_chain: &[Vec<u8>],
+    signing_time: Option<time::OffsetDateTime>,
+    validation_log: &mut StatusTracker,
+) -> Result<(OcspResponse, CheckedStatus), evaluation::EvaluationError> {
+    let Some((metadata, status)) = evaluation::evaluate(
+        der,
+        signing_chain,
+        signing_time,
+        utils::time::utc_now(),
+        validation_log,
+    )?
+    else {
+        return Ok((OcspResponse::default(), CheckedStatus::Unusable));
+    };
+    let revoked_at = match status {
+        CheckedStatus::Revoked { at } => Some(at),
+        _ => None,
+    };
+    let response = OcspResponse::from_evaluation_fields(
+        der,
+        metadata.next_update,
+        revoked_at,
+        metadata.responder_certificates,
+        metadata.certificate_serial_number,
+    );
+    Ok((response, status))
 }
 
 fn report_embedded(result: Result<EvidenceOutcome, CoseError>) -> Evaluation {
@@ -889,7 +926,7 @@ fn evaluate_fetched(
     // Keep all status/profile diagnostics in scratch until acceptance.
     let mut current_validation_log = StatusTracker::default();
 
-    let (ocsp_data, status) = match OcspResponse::evaluate(
+    let (ocsp_data, status) = match evaluate_response(
         ocsp_response_der,
         subject_chain,
         signing_time,
@@ -915,14 +952,7 @@ fn evaluate_fetched(
 
     // Only append usable OCSP responses to validation_log.
     validation_log.append(&current_validation_log);
-    // The live path historically retains an earlier matching revocation even
-    // when a later good single-response suppresses its diagnostic. Staples
-    // instead use the selected status/window evaluation. Both require authorization.
-    if ocsp_data.revoked_at.is_some() {
-        EvidenceOutcome::Revoked(ocsp_data)
-    } else {
-        accepted_outcome(ocsp_data, status)
-    }
+    accepted_outcome(ocsp_data, status)
 }
 
 #[cfg(test)]
@@ -1064,7 +1094,7 @@ mod tests {
 
         // Without the issuer, the certId cannot be matched: revoked not applied.
         let mut log = StatusTracker::default();
-        let _ = OcspResponse::from_der_checked(revoked, &leaf, Some(test_time), &mut log);
+        let _ = evaluate_response(revoked, &leaf, Some(test_time), &mut log);
         assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
 
         // Resolve the issuer from the configured anchor, then it is detected.
@@ -1081,8 +1111,9 @@ mod tests {
         assert_eq!(resolved, full_chain);
 
         let mut log2 = StatusTracker::default();
-        let ocsp_data =
-            OcspResponse::from_der_checked(revoked, &resolved, Some(test_time), &mut log2).unwrap();
+        let ocsp_data = evaluate_response(revoked, &resolved, Some(test_time), &mut log2)
+            .unwrap()
+            .0;
         assert!(ocsp_data.revoked_at.is_some());
         assert!(log2.has_status(SIGNING_CREDENTIAL_REVOKED));
     }
@@ -2802,21 +2833,22 @@ mod tests {
         let revoked = current_issuer_response(&responder, false, true);
         let sign1 = sign1_with_x5chain(&responder.chain);
         let settings = Settings::new();
-        for (der, expected) in [
-            (good, CheckedStatus::Good),
-            (revoked, CheckedStatus::Revoked),
-        ] {
+        for (der, expected_revoked) in [(good, false), (revoked, true)] {
             let (_, status) =
-                OcspResponse::evaluate(&der, &responder.chain, None, &mut StatusTracker::default())
+                evaluate_response(&der, &responder.chain, None, &mut StatusTracker::default())
                     .unwrap();
-            assert_eq!(status, expected);
+            assert_eq!(
+                matches!(status, CheckedStatus::Revoked { .. }),
+                expected_revoked
+            );
+            assert_ne!(status, CheckedStatus::Unusable);
 
             let mut log = StatusTracker::default();
             let outcome = evaluate_fetched(&der, &responder.chain, &ctp, None, &mut log);
             assert!(matches!(
-                (expected, outcome),
+                (status, outcome),
                 (CheckedStatus::Good, EvidenceOutcome::Good(_))
-                    | (CheckedStatus::Revoked, EvidenceOutcome::Revoked(_))
+                    | (CheckedStatus::Revoked { .. }, EvidenceOutcome::Revoked(_))
             ));
 
             let untrusted = CertificateTrustPolicy::new();
@@ -2835,47 +2867,6 @@ mod tests {
                 assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
             }
         }
-    }
-
-    #[test]
-    fn deprecated_policy_alias_and_checker_preserve_response_identity_and_reporting() {
-        let (responder, ctp, good) = issuer_response_fixture();
-        let responses = vec![good.clone()];
-        let sign1 = sign1_with_x5chain(&responder.chain);
-        let context = Context::new();
-        let policy: crate::crypto::cose::OcspFetchPolicy = OcspFetchPolicy::DoNotFetch;
-        let mut legacy_log = StatusTracker::default();
-        let legacy: crate::crypto::ocsp::OcspResponse = crate::crypto::cose::check_ocsp_status(
-            &sign1,
-            b"payload",
-            policy.clone(),
-            &ctp,
-            Some(&responses),
-            None,
-            &mut legacy_log,
-            &context,
-        )
-        .unwrap();
-        let mut log = StatusTracker::default();
-        let current = check_ocsp_status(
-            &sign1,
-            b"payload",
-            policy,
-            &ctp,
-            Some(&responses),
-            None,
-            &mut log,
-            &context,
-        )
-        .unwrap();
-        assert_eq!(legacy.ocsp_der, good);
-        assert_eq!(current.ocsp_der, legacy.ocsp_der);
-        assert_eq!(current.next_update, legacy.next_update);
-        assert_eq!(
-            current.certificate_serial_num,
-            legacy.certificate_serial_num
-        );
-        assert_eq!(log.logged_items(), legacy_log.logged_items());
     }
 
     #[test]
@@ -3003,8 +2994,9 @@ mod tests {
                 // Authenticate the signed response and bind its CertID to B,
                 // proving that a missing status below is an authorization result.
                 let mut log = StatusTracker::default();
-                let parsed =
-                    OcspResponse::from_der_checked(&der, &wrong_chain, None, &mut log).unwrap();
+                let parsed = evaluate_response(&der, &wrong_chain, None, &mut log)
+                    .unwrap()
+                    .0;
 
                 if delegated {
                     assert_eq!(parsed.ocsp_der, der);

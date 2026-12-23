@@ -14,8 +14,6 @@
 use std::io::{self, Read};
 
 use async_generic::async_generic;
-#[cfg(test)]
-use contentauth_pki::ocsp;
 use contentauth_pki::{
     ocsp::{
         acquisition::{
@@ -34,7 +32,7 @@ use contentauth_sans_io_core::{Step, Workflow};
 use http::header;
 
 #[cfg(test)]
-use crate::utils::base64;
+use crate::crypto::ocsp::tests::{legacy_ocsp_responders, OcspRequestData};
 use crate::{
     context::{Context, ProgressPhase},
     http::{HttpResolverError, MaxResponseBodySize},
@@ -75,13 +73,6 @@ fn read_ocsp_response(body: impl Read) -> Result<Vec<u8>, HttpResolverError> {
 
         response.extend_from_slice(&chunk[..count]);
     }
-}
-
-// Retain the pre-workflow request construction as a differential test oracle.
-#[cfg(test)]
-struct OcspRequestData {
-    request_str: String,
-    url: url::Url,
 }
 
 // Build OCSP requests for the certificate at `subject_index`, read from its own
@@ -132,34 +123,6 @@ fn process_ocsp_responders(
     assert_eq!(actual_urls, expected_urls);
 
     expected
-}
-
-#[cfg(test)]
-fn legacy_ocsp_responders(certs: &[Vec<u8>], subject_index: usize) -> Option<Vec<OcspRequestData>> {
-    let subject_der = certs.get(subject_index)?;
-    let issuer_der = certs.get(subject_index + 1)?;
-
-    let cert = parse_certificate(subject_der).ok()?;
-
-    // Keep discovery/request failures informational to the caller. Request DER
-    // remains strict even though AIA discovery uses SDK-compatible parsing.
-    let responders = cert.ocsp_responder_uris().ok()?;
-    let request_str = base64::encode(&ocsp::request_der(subject_der, issuer_der).ok()?);
-    let requests: Vec<_> = responders
-        .into_iter()
-        .filter_map(|responder| {
-            Some(OcspRequestData {
-                request_str: request_str.clone(),
-                url: url::Url::parse(&responder).ok()?,
-            })
-        })
-        .collect();
-
-    if requests.is_empty() {
-        None
-    } else {
-        Some(requests)
-    }
 }
 
 #[cfg(test)]
@@ -853,7 +816,7 @@ mod tests {
 
         let encoded = base64::decode(&received[0].request_str).unwrap();
         let request = <OcspRequest as der::Decode>::from_der(&encoded).unwrap();
-        assert!(super::super::evaluation::tests::cert_id_matches_signer(
+        assert!(crate::crypto::ocsp::tests::cert_id_matches_signer(
             &request.tbs_request.request_list[0].req_cert,
             &[certs[0].clone(), received_issuer],
         ));
