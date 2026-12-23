@@ -1,4 +1,4 @@
-// Copyright 2022 Adobe. All rights reserved.
+// Copyright 2026 Adobe. All rights reserved.
 // This file is licensed to you under the Apache License,
 // Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
 // or the MIT license (http://opensource.org/licenses/MIT),
@@ -11,7 +11,9 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Tools for working with OCSP responses.
+//! Legacy OCSP response compatibility.
+//!
+//! SDK evidence evaluation and selection live in [`crate::pki::ocsp`].
 
 use contentauth_pki::ocsp::{ClaimedStatus, ParsedOcspResponse, VerificationError};
 use thiserror::Error;
@@ -71,14 +73,31 @@ impl Default for OcspResponse {
     reason = "Retain SDK OCSP evaluation through the legacy response type."
 )]
 impl OcspResponse {
+    /// Adapt typed SDK evaluation metadata to the retained public response layout.
+    pub(crate) fn from_evaluation_fields(
+        der: &[u8],
+        next_update: Option<time::OffsetDateTime>,
+        revoked_at: Option<time::OffsetDateTime>,
+        responder_certificates: Vec<Vec<u8>>,
+        certificate_serial_number: String,
+    ) -> Self {
+        Self {
+            ocsp_der: der.to_vec(),
+            next_update: next_update.unwrap_or_else(utils::time::utc_now),
+            revoked_at,
+            ocsp_certs: Some(responder_certificates),
+            certificate_serial_num: certificate_serial_number,
+        }
+    }
+
     /// Convert an OCSP response in DER format to `OcspResponse`.
     /// The correct usage when there is no attested signing time
-    /// to pass a signing_time of None.  The OCSP responses the
+    /// to pass a signing_time of None. The OCSP responses the
     /// follow the current time rules as outlined in the C2PA spec.
     ///
     /// `signing_cert_chain` is the certificate chain of the credential whose
     /// revocation status is being checked (`chain[0]` is the end-entity
-    /// certificate, `chain[1]` its issuer).  Per RFC 6960 §4.1.1/§4.2.1 every
+    /// certificate, `chain[1]` its issuer). Per RFC 6960 §4.1.1/§4.2.1 every
     /// single response in the OCSP response whose `certId` does not identify
     /// that certificate is ignored, so a validly-signed response issued for an
     /// unrelated certificate cannot produce a status for the signer.
@@ -126,7 +145,9 @@ impl OcspResponse {
         let verified =
             match contentauth_pki::sdk_compat::verify_ocsp_signature(parsed, signing_cert_chain) {
                 Ok(verified) => verified,
-                Err(VerificationError::MissingIssuer) => return Ok(output),
+                Err(VerificationError::MissingIssuer) => {
+                    return Ok(output);
+                }
                 Err(VerificationError::InvalidCertificate) => {
                     return Err(OcspError::InvalidCertificate);
                 }
@@ -333,15 +354,8 @@ pub(crate) enum OcspError {
     CertificateStatusUnknown,
 }
 
-mod fetch;
-
-pub(crate) use fetch::{
-    checking_acquisition, resolve_ocsp_request, resolve_ocsp_request_async,
-    CheckingAcquisitionReply, CheckingAcquisitionRequest,
-};
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         deprecated,
         reason = "Test the retained legacy OCSP response behavior."
@@ -388,12 +402,162 @@ mod tests {
     /// `response_*.der` fixtures were issued for. Used to satisfy the RFC 6960
     /// certId binding check.
     fn signing_cert_chain() -> Vec<Vec<u8>> {
-        let pem = include_bytes!("../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem");
+        let pem = include_bytes!("../../tests/fixtures/crypto/ocsp/ocsp_chain.pem");
         pem::parse_many(pem)
             .unwrap()
             .into_iter()
             .map(|p| p.into_contents())
             .collect()
+    }
+
+    /// Pre-workflow request construction retained as a compatibility test oracle.
+    pub(crate) struct OcspRequestData {
+        pub request_str: String,
+        pub url: url::Url,
+    }
+
+    pub(crate) fn legacy_ocsp_responders(
+        certs: &[Vec<u8>],
+        subject_index: usize,
+    ) -> Option<Vec<OcspRequestData>> {
+        let subject_der = certs.get(subject_index)?;
+        let issuer_der = certs.get(subject_index + 1)?;
+        let cert = parse_certificate(subject_der).ok()?;
+        let responders = cert.ocsp_responder_uris().ok()?;
+
+        let request_str = crate::utils::base64::encode(
+            &contentauth_pki::ocsp::request_der(subject_der, issuer_der).ok()?,
+        );
+
+        let requests: Vec<_> = responders
+            .into_iter()
+            .filter_map(|responder| {
+                Some(OcspRequestData {
+                    request_str: request_str.clone(),
+                    url: url::Url::parse(&responder).ok()?,
+                })
+            })
+            .collect();
+
+        if requests.is_empty() {
+            None
+        } else {
+            Some(requests)
+        }
+    }
+
+    #[test]
+    fn deprecated_checker_adapts_consistent_core_evidence_without_changing_legacy_parser() {
+        use std::io::{Cursor, Read};
+
+        use coset::{cbor::value::Value, CoseSign1, Header, Label, ProtectedHeader};
+
+        use crate::{
+            crypto::cose::{CertificateTrustPolicy, OcspFetchPolicy, TrustAnchorType},
+            http::{HttpResolverError, SyncHttpResolver},
+            Context,
+        };
+
+        struct Resolver(Vec<u8>);
+
+        impl SyncHttpResolver for Resolver {
+            fn http_resolve(
+                &self,
+                _: http::Request<Vec<u8>>,
+            ) -> Result<http::Response<Box<dyn Read>>, HttpResolverError> {
+                Ok(http::Response::builder()
+                    .status(200)
+                    .body(Box::new(Cursor::new(self.0.clone())) as Box<dyn Read>)
+                    .unwrap())
+            }
+        }
+
+        let responder = IssuerResponder::new();
+        let now =
+            time::OffsetDateTime::from_unix_timestamp(utils::time::utc_now().unix_timestamp())
+                .unwrap();
+
+        let mut basic = responder.basic_response(false);
+        basic.tbs_response_data.produced_at = ocsp_time(now - time::Duration::hours(1));
+        let good = &mut basic.tbs_response_data.responses[0];
+        good.this_update = ocsp_time(now - time::Duration::hours(1));
+        good.next_update = Some(ocsp_time(now + time::Duration::hours(1)));
+
+        let mut revoked = good.clone();
+        let at = now - time::Duration::hours(2);
+        revoked.cert_status = CertStatus::Revoked(crate::crypto::tests::ocsp::asn1::RevokedInfo {
+            revocation_time: ocsp_time(at),
+            revocation_reason: None,
+        });
+        basic.tbs_response_data.responses.insert(0, revoked);
+
+        let der = responder.sign(basic);
+        let mut log = StatusTracker::default();
+        let parsed =
+            OcspResponse::from_der_checked_at(&der, &responder.chain, None, now, &mut log).unwrap();
+
+        assert_eq!(parsed.revoked_at, Some(at));
+        assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+        assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+
+        let mut ctp = CertificateTrustPolicy::new();
+        ctp.add_trust_anchors(
+            pem::encode(&pem::Pem::new("CERTIFICATE", responder.chain[1].clone())).as_bytes(),
+            "https://c2pa-rs/test",
+            TrustAnchorType::Manifest,
+            None,
+        )
+        .unwrap();
+
+        let sign1 = CoseSign1 {
+            protected: ProtectedHeader::default(),
+            unprotected: Header {
+                rest: vec![(
+                    Label::Text("x5chain".into()),
+                    Value::Array(responder.chain.iter().cloned().map(Value::Bytes).collect()),
+                )],
+                ..Default::default()
+            },
+            payload: None,
+            signature: Vec::new(),
+        };
+
+        let context = Context::new().with_resolver(Resolver(der.clone()));
+        let policy: crate::pki::ocsp::OcspFetchPolicy = OcspFetchPolicy::FetchAllowed;
+        let mut legacy_log = StatusTracker::default();
+        let legacy = crate::crypto::cose::check_ocsp_status(
+            &sign1,
+            b"payload",
+            policy.clone(),
+            &ctp,
+            None,
+            None,
+            &mut legacy_log,
+            &context,
+        )
+        .unwrap();
+
+        let mut core_log = StatusTracker::default();
+        let core = crate::pki::ocsp::check_ocsp_status(
+            &sign1,
+            b"payload",
+            policy,
+            &ctp,
+            None,
+            None,
+            &mut core_log,
+            &context,
+        )
+        .unwrap();
+
+        assert_eq!(legacy.ocsp_der, der);
+        assert_eq!(legacy.revoked_at, None);
+        assert_eq!(core.ocsp_der, legacy.ocsp_der);
+        assert_eq!(core.next_update, legacy.next_update);
+        assert_eq!(core.certificate_serial_num, legacy.certificate_serial_num);
+        assert_eq!(core_log.logged_items(), legacy_log.logged_items());
+        assert!(core_log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+        assert!(!core_log.has_status(SIGNING_CREDENTIAL_REVOKED));
     }
 
     #[test]
@@ -421,7 +585,7 @@ mod tests {
 
     #[test]
     fn trailing_bytes_after_response_preserve_legacy_status() {
-        let original = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let original = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
         let signing_time = Some(time::macros::datetime!(2023-02-01 08:00:00 UTC));
 
         for suffix in [b"\0".as_slice(), b"\x30\x00".as_slice()] {
@@ -448,7 +612,7 @@ mod tests {
         wasm_bindgen_test
     )]
     fn good() {
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -473,7 +637,7 @@ mod tests {
         wasm_bindgen_test
     )]
     fn revoked() {
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_revoked.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -499,7 +663,7 @@ mod tests {
     fn revoked_status_uses_current_uri() {
         // OCSP status codes must identify the claim signature box (the
         // tracker's current URI), not a placeholder label.
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_revoked.der");
         let signature_uri = "self#jumbf=/c2pa/urn:c2pa:test/c2pa.signature";
 
         let mut validation_log = StatusTracker::default();
@@ -529,7 +693,7 @@ mod tests {
         wasm_bindgen_test
     )]
     fn unknown() {
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_unknown.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_unknown.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -566,7 +730,7 @@ mod tests {
     ///     certs = [0] EXPLICIT SEQUENCE OF Certificate {}  ← empty
     ///   }}
     ///
-    /// This is syntactically valid DER.  The old code panicked at `ocsp_certs[0]`
+    /// This is syntactically valid DER. The old code panicked at `ocsp_certs[0]`
     /// when `basic_response.certs = Some([])` and all earlier guards passed.
     /// The fix uses `.first()` and returns early when the vec is empty.
     const OCSP_EMPTY_CERTS_DER: &[u8] = &[
@@ -599,7 +763,7 @@ mod tests {
     #[test]
     fn from_der_checked_empty_certs_returns_default_not_panic() {
         // Regression: old code panicked at `ocsp_certs[0]` when
-        // `basic_response.certs = Some([])`.  The fix uses `.first()` and
+        // `basic_response.certs = Some([])`. The fix uses `.first()` and
         // returns Ok(output) (with ocsp_certs = None) instead of panicking.
         let mut log = StatusTracker::default();
         let result = OcspResponse::from_der_checked(OCSP_EMPTY_CERTS_DER, &[], None, &mut log);
@@ -615,7 +779,7 @@ mod tests {
     )]
     fn response_from_the_future_is_ignored() {
         // response_good.der has thisUpdate 2025-03-07T14:53:24Z.
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
         let signing_time = time::macros::datetime!(2023-02-01 08:00:00 UTC);
 
         let this_update = time::macros::datetime!(2025-03-07 14:53:24 UTC);
@@ -651,7 +815,7 @@ mod tests {
         wasm_bindgen_test
     )]
     fn validity() {
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -682,7 +846,7 @@ mod tests {
         // Regression test for VULN-34623: a validly-signed "good" OCSP response
         // whose certId does not identify the signing certificate must not
         // produce a SIGNING_CREDENTIAL_NOT_REVOKED attestation.
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -724,7 +888,7 @@ mod tests {
 
         let mut log = StatusTracker::default();
         OcspResponse::from_der_checked(
-            include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der"),
+            include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der"),
             &signing_cert_chain(),
             None,
             &mut log,
@@ -741,7 +905,7 @@ mod tests {
     fn uninterpretable_responses_preserve_der_without_asserting_status() {
         let mut responses = vec![Vec::new(), vec![0xde, 0xad]];
         let mut response = Response::from_der(include_bytes!(
-            "../../../tests/fixtures/crypto/ocsp/response_good.der"
+            "../../tests/fixtures/crypto/ocsp/response_good.der"
         ))
         .unwrap();
         response.response_status =
@@ -804,10 +968,7 @@ mod tests {
             &mut log,
         );
 
-        assert!(matches!(
-            result,
-            Err(crate::crypto::ocsp::OcspError::InvalidCertificate)
-        ));
+        assert!(matches!(result, Err(super::OcspError::InvalidCertificate)));
         assert!(log.logged_items().is_empty());
     }
 
@@ -1054,7 +1215,7 @@ mod tests {
         let chain = signing_cert_chain();
         let mut leaf = Certificate::from_der(&chain[0]).unwrap();
         let mut issuer = Certificate::from_der(&chain[1]).unwrap();
-        let rsa_cert = pem::parse_many(include_bytes!("../../../tests/fixtures/certs/ps256.pub"))
+        let rsa_cert = pem::parse_many(include_bytes!("../../tests/fixtures/certs/ps256.pub"))
             .unwrap()
             .remove(0);
 
@@ -1088,7 +1249,7 @@ mod tests {
 
             leaf.tbs_certificate.signature = leaf.signature_algorithm.clone();
             let signer = c2pa_raw_crypto::signer_from_private_key(
-                include_bytes!("../../../tests/fixtures/certs/ps256.pem"),
+                include_bytes!("../../tests/fixtures/certs/ps256.pem"),
                 alg,
             )
             .unwrap();
@@ -1258,7 +1419,7 @@ mod tests {
     fn issuer_signed_revoked_and_unknown_responses_preserve_status_codes() {
         let responder = IssuerResponder::new();
         let outer = Response::from_der(include_bytes!(
-            "../../../tests/fixtures/crypto/ocsp/response_revoked.der"
+            "../../tests/fixtures/crypto/ocsp/response_revoked.der"
         ))
         .unwrap();
 
@@ -1689,10 +1850,7 @@ mod tests {
                 None,
                 &mut log,
             );
-            assert!(matches!(
-                result,
-                Err(crate::crypto::ocsp::OcspError::InvalidCertificate)
-            ));
+            assert!(matches!(result, Err(super::OcspError::InvalidCertificate)));
             assert!(log.logged_items().is_empty());
         }
     }

@@ -19,11 +19,9 @@ use crate::{
     context::Context,
     cose_sign::{cose_sign, cose_sign_async},
     cose_validator::{check_ocsp_status, check_ocsp_status_async, verify_cose, verify_cose_async},
-    crypto::cose::{
-        fetch_and_check_ocsp_response, fetch_and_check_ocsp_response_async,
-        parse_cose_sign1_for_sdk as parse_cose_sign1, TimeStampStorage,
-    },
+    crypto::cose::{parse_cose_sign1_for_sdk as parse_cose_sign1, TimeStampStorage},
     error::{Error, Result},
+    pki::ocsp::{fetch_and_check_ocsp_response, fetch_and_check_ocsp_response_async},
     settings::{builder::OcspFetchScope, Settings},
     status_tracker::{ErrorBehavior, StatusTracker},
     store::Store,

@@ -15,4 +15,5 @@
 
 #![deny(missing_docs)]
 
+pub mod ocsp;
 pub mod time_stamp;

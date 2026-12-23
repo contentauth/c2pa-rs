@@ -34,11 +34,12 @@ use crate::{
             signing_time_from_sign1_for_sdk as signing_time_from_sign1,
             signing_time_from_sign1_for_sdk_async as signing_time_from_sign1_async,
             validate_cose_tst_info, validate_cose_tst_info_async, CertificateInfo,
-            CertificateTrustPolicy, OcspFetchPolicy, Verifier,
+            CertificateTrustPolicy, Verifier,
         },
         ocsp::OcspResponse,
     },
     error::{Error, Result},
+    pki::ocsp::OcspFetchPolicy,
     settings::Settings,
     status_tracker::StatusTracker,
 };
@@ -63,7 +64,7 @@ pub(crate) fn check_ocsp_status(
     };
 
     if _sync {
-        Ok(crate::crypto::cose::check_ocsp_status_for_sdk(
+        Ok(crate::pki::ocsp::check_ocsp_status(
             sign1,
             data,
             fetch_policy,
@@ -74,7 +75,7 @@ pub(crate) fn check_ocsp_status(
             context,
         )?)
     } else {
-        Ok(crate::crypto::cose::check_ocsp_status_for_sdk_async(
+        Ok(crate::pki::ocsp::check_ocsp_status_async(
             sign1,
             data,
             fetch_policy,
@@ -125,7 +126,7 @@ pub(crate) fn verify_cose(
     let sign1 = parse_cose_sign1(cose_bytes, data, validation_log)?;
 
     // Timestamps failures are not fatal according to C2PA spec, we just need to log the state and use
-    // the returned value unless an alternate timestamp is provided.  Timestamp certs are subject to the same
+    // the returned value unless an alternate timestamp is provided. Timestamp certs are subject to the same
     // trust list checks as the signing certificate.
     let tst_info = match tst_info {
         Some(tst_info) => Some(tst_info.clone()),
