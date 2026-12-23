@@ -11,15 +11,40 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Asynchronous signing for SDK-owned COSE construction.
+//! Signing abstractions for SDK-owned COSE construction.
+//!
+//! Unlike [`RawSigner`](crate::RawSigner), which produces only a raw signature,
+//! these providers supply the time stamp and OCSP information the COSE `Sign1`
+//! builder needs. Raw cryptography remains in `c2pa-raw-crypto`; time stamping
+//! and OCSP are SDK concerns layered on here.
 
 use async_trait::async_trait;
 use c2pa_raw_crypto::{RawSignerError, SigningAlg};
 
 use crate::{
     maybe_send_sync::{MaybeSend, MaybeSync},
-    pki::time_stamp::AsyncTimeStampProvider,
+    pki::time_stamp::{AsyncTimeStampProvider, TimeStampProvider},
 };
+
+/// A `CoseSigner` produces a raw signature and supplies the time stamp and OCSP
+/// information needed to assemble a COSE `Sign1` structure.
+///
+/// If an implementation _can_ be asynchronous, prefer [`AsyncCoseSigner`].
+pub(crate) trait CoseSigner: TimeStampProvider {
+    /// Return a raw signature over `data`.
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, RawSignerError>;
+
+    /// Return the algorithm implemented by this signer.
+    fn alg(&self) -> SigningAlg;
+
+    /// Return the signing certificate chain, end-entity first, each in DER form.
+    fn cert_chain(&self) -> Result<Vec<Vec<u8>>, RawSignerError>;
+
+    /// Return pre-queried OCSP responses for the signing certificate chain, if any.
+    fn ocsp_responses(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+}
 
 /// An asynchronous signature provider with certificates, timestamps, and OCSP
 /// responses for SDK-owned COSE construction.

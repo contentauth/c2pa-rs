@@ -28,9 +28,9 @@ use coset::{
 use crate::{
     crypto::cose::{
         sigtst::{request_signing_timestamp, request_signing_timestamp_async},
-        CoseError, CoseSigner, TimeStampStorage,
+        CoseError, TimeStampStorage,
     },
-    pki::cose::AsyncCoseSigner,
+    pki::cose::{AsyncCoseSigner, CoseSigner},
 };
 
 /// Given an arbitrary block of data and a [`CoseSigner`] or [`AsyncCoseSigner`]

@@ -27,9 +27,9 @@ use crate::crypto::cose::TimeStampStorage;
 use crate::{
     claim::Claim,
     cose_validator::verify_cose,
-    crypto::cose::{sign, sign_async, CertificateRole, CertificateTrustPolicy, CoseSigner},
+    crypto::cose::{sign, sign_async, CertificateRole, CertificateTrustPolicy},
     pki::{
-        cose::AsyncCoseSigner,
+        cose::{AsyncCoseSigner, CoseSigner},
         time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
     },
     settings::Settings,

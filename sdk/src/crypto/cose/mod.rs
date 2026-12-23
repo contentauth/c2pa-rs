@@ -27,7 +27,7 @@ pub(crate) use cawg::{trusted_cawg_timestamp, trusted_cawg_timestamp_token};
 mod certificate_trust;
 
 mod cose_signer;
-pub(crate) use cose_signer::{CoseSigner, RawSignerCoseSigner};
+pub(crate) use cose_signer::RawSignerCoseSigner;
 
 #[deprecated(
     since = "0.93.0",

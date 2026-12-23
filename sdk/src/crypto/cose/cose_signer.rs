@@ -11,38 +11,11 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Signing abstractions used by the COSE layer.
-//!
-//! Unlike [`RawSigner`](crate::RawSigner), which produces only a raw signature,
-//! a [`CoseSigner`] bundles the raw signature with the time stamp and OCSP
-//! information the COSE `Sign1` builder needs. The raw-signature primitive lives
-//! in `c2pa-raw-crypto`; time stamping and OCSP are concerns of this crate, so
-//! they are layered on here.
+//! Raw-signer adapter and shared COSE signing test support.
 
 use c2pa_raw_crypto::{RawSigner, RawSignerError, SigningAlg};
 
-use crate::pki::time_stamp::TimeStampProvider;
-
-/// A `CoseSigner` produces a raw signature and supplies the time stamp and OCSP
-/// information needed to assemble a COSE `Sign1` structure.
-///
-/// If an implementation _can_ be asynchronous, prefer
-/// [`AsyncCoseSigner`](crate::pki::cose::AsyncCoseSigner).
-pub(crate) trait CoseSigner: TimeStampProvider {
-    /// Return a raw signature over `data`.
-    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, RawSignerError>;
-
-    /// Return the algorithm implemented by this signer.
-    fn alg(&self) -> SigningAlg;
-
-    /// Return the signing certificate chain, end-entity first, each in DER form.
-    fn cert_chain(&self) -> Result<Vec<Vec<u8>>, RawSignerError>;
-
-    /// Return pre-queried OCSP responses for the signing certificate chain, if any.
-    fn ocsp_responses(&self) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-}
+use crate::pki::{cose::CoseSigner, time_stamp::TimeStampProvider};
 
 /// Adapts a bare [`RawSigner`] plus its signing certificate chain into a
 /// [`CoseSigner`].
