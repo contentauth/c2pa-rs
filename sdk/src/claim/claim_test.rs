@@ -1282,6 +1282,182 @@ fn verify_translated_action(translated: Action) -> StatusTracker {
 // Regression: per C2PA spec 18.15.4.7, a c2pa.translated action's parameters
 // must contain sourceLanguage and targetLanguage. An action with empty
 // parameters must be reported as assertion.action.malformed.
+fn verify_deleted_action_references(
+    mut claim: Claim,
+    references: Vec<HashedUri>,
+    svi: &StoreValidationInfo<'_>,
+) -> StatusTracker {
+    let actions = Actions::new()
+        .add_action(
+            Action::new(c2pa_action::CREATED).set_source_type(DigitalSourceType::AlgorithmicMedia),
+        )
+        .add_action(
+            Action::new(c2pa_action::DELETED)
+                .set_parameter("ingredients", references)
+                .unwrap(),
+        );
+
+    claim.add_assertion(&actions).unwrap();
+
+    let mut log = StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+    Claim::verify_actions(&claim, svi, &mut log, &Settings::default()).unwrap();
+    log
+}
+
+#[test]
+fn test_deleted_action_reference_algorithms() {
+    use crate::jumbf::labels::to_assertion_uri;
+
+    for target_alg in ["sha256", "sha384", "sha512"] {
+        let mut target = Claim::new("target", Some("test"), 2);
+        target.alg = Some(target_alg.to_owned());
+        target
+            .add_assertion(&Ingredient::new_v3(Relationship::ComponentOf))
+            .unwrap();
+
+        let assertion = target.ingredient_assertions()[0];
+        let url = to_assertion_uri(target.label(), &assertion.label());
+        let mut svi = StoreValidationInfo::default();
+        svi.manifest_map.insert(target.label().to_owned(), &target);
+
+        for referring_alg in ["sha256", "sha384", "sha512"] {
+            let mut claim = Claim::new("referring", Some("test"), 2);
+            claim.alg = Some(referring_alg.to_owned());
+
+            for alg in [None, Some("sha384"), Some("sha512"), Some("unsupported")] {
+                let digest = if alg == Some("unsupported") {
+                    assertion.hash().to_vec()
+                } else {
+                    Claim::calc_assertion_box_hash(
+                        &assertion.label(),
+                        assertion.assertion(),
+                        assertion.salt().clone(),
+                        alg.unwrap_or(referring_alg),
+                    )
+                    .unwrap()
+                };
+
+                for bad_hash in [false, true] {
+                    let mut digest = digest.clone();
+                    if bad_hash {
+                        digest[0] ^= 0xff;
+                    }
+
+                    let reference = HashedUri::new(url.clone(), alg.map(str::to_owned), &digest);
+                    let log =
+                        verify_deleted_action_references(claim.clone(), vec![reference], &svi);
+
+                    assert_eq!(
+                        log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                        bad_hash || alg == Some("unsupported"),
+                        "target={target_alg}, referring={referring_alg}, explicit={alg:?}: {log:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_deleted_action_reference_destinations_and_redactions() {
+    use crate::jumbf::labels::{to_assertion_uri, to_relative_uri};
+
+    let mut target = Claim::new("target", Some("test"), 2);
+    let good = target
+        .add_assertion(&Ingredient::new_v3(Relationship::ComponentOf))
+        .unwrap();
+    let wrong_relationship = target
+        .add_assertion(&Ingredient::new_v3(Relationship::ParentOf))
+        .unwrap();
+    let instance = target
+        .add_assertion(&Ingredient::new_v3(Relationship::ComponentOf))
+        .unwrap();
+
+    let claim = Claim::new("referring", Some("test"), 2);
+    let absolute = to_assertion_uri(
+        target.label(),
+        &Claim::assertion_label_from_link(&good.url()).0,
+    );
+    let instance = HashedUri::new(
+        to_assertion_uri(target.label(), &target.ingredient_assertions()[2].label()),
+        None,
+        &instance.hash(),
+    );
+    let wrong_relationship = HashedUri::new(
+        to_assertion_uri(target.label(), &target.ingredient_assertions()[1].label()),
+        None,
+        &wrong_relationship.hash(),
+    );
+    let good = HashedUri::new(absolute.clone(), None, &good.hash());
+    let bad_hash = HashedUri::new(absolute.clone(), None, &[1, 2, 3]);
+    let non_ingredient = to_assertion_uri(target.label(), "c2pa.thumbnail");
+    let invalid_urls = [
+        (to_relative_uri(&absolute), false),
+        (to_assertion_uri(claim.label(), "c2pa.ingredient.v3"), false),
+        (
+            to_assertion_uri("missing-manifest", "c2pa.ingredient.v3"),
+            false,
+        ),
+        (format!("{absolute}/extra"), false),
+        (format!("{absolute}extra"), false),
+        (format!("{absolute}__bad"), false),
+        (format!("{absolute}__10"), true),
+        (absolute.replace("c2pa.assertions", "c2pa.databoxes"), false),
+    ];
+
+    let mut svi = StoreValidationInfo::default();
+    svi.manifest_map.insert(target.label().to_owned(), &target);
+
+    let mut cases = vec![
+        (vec![good.clone()], Vec::new(), true),
+        (vec![instance], Vec::new(), true),
+        (vec![wrong_relationship], Vec::new(), false),
+        (Vec::new(), Vec::new(), false),
+        (vec![good.clone(), bad_hash.clone()], Vec::new(), false),
+        (vec![bad_hash.clone(), good], Vec::new(), false),
+        (vec![bad_hash.clone()], vec![absolute], true),
+        (
+            vec![bad_hash],
+            vec![to_assertion_uri("other-manifest", "c2pa.ingredient.v3")],
+            false,
+        ),
+        (
+            vec![HashedUri::new(non_ingredient.clone(), None, &[1])],
+            vec![non_ingredient],
+            false,
+        ),
+    ];
+
+    for (url, valid_redaction) in invalid_urls {
+        cases.push((
+            vec![HashedUri::new(
+                url.clone(),
+                None,
+                target.ingredient_assertions()[0].hash(),
+            )],
+            Vec::new(),
+            false,
+        ));
+        cases.push((
+            vec![HashedUri::new(url.clone(), None, &[1])],
+            vec![url],
+            valid_redaction,
+        ));
+    }
+
+    for (references, redactions, valid) in cases {
+        svi.redactions = redactions;
+        let log = verify_deleted_action_references(claim.clone(), references.clone(), &svi);
+
+        assert_eq!(
+            log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            !valid,
+            "{references:?}, redactions={:?}: {log:?}",
+            svi.redactions,
+        );
+    }
+}
+
 #[test]
 fn test_verify_translated_action_missing_languages() {
     let log = verify_translated_action(Action::new(c2pa_action::TRANSLATED));
