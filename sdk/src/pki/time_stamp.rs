@@ -549,23 +549,6 @@ fn timestamp_http_request(
     Ok(request.body(body).map_err(HttpResolverError::Http)?)
 }
 
-#[cfg(test)]
-fn time_stamp_request_http(
-    url: &str,
-    headers: Option<Vec<(String, String)>>,
-    timestamp_request: &TimeStampReq,
-    context: &Context,
-) -> Result<Vec<u8>, TimeStampError> {
-    drive_timestamp(
-        retry_workflow(
-            1,
-            Duration::ZERO,
-            timestamp_http_request(url, headers, timestamp_request)?,
-        ),
-        context,
-    )
-}
-
 async fn time_stamp_request_http_async(
     url: &str,
     headers: Option<Vec<(String, String)>>,
@@ -1169,6 +1152,22 @@ mod request_tests {
         http::{AsyncHttpResolver, SyncHttpResolver},
         pki::time_stamp::default_timestamp_request_body,
     };
+
+    fn time_stamp_request_http(
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+        timestamp_request: &TimeStampReq,
+        context: &Context,
+    ) -> Result<Vec<u8>, TimeStampError> {
+        drive_timestamp(
+            retry_workflow(
+                1,
+                Duration::ZERO,
+                timestamp_http_request(url, headers, timestamp_request)?,
+            ),
+            context,
+        )
+    }
 
     #[derive(Clone)]
     struct FixtureResolver {
