@@ -297,6 +297,70 @@ mod tests {
         assert_eq!(reader.validation_state(), ValidationState::Valid);
     }
 
+    /// An identity assertion that doesn't match the CDDL (here, `signer_payload`
+    /// is missing) is reported as `cawg.identity.cbor.invalid` (CAWG Identity
+    /// 1.3 §7.1 step 1). The rest of the manifest still loads.
+    #[c2pa_test_async]
+    async fn malformed_identity_assertion_reports_cbor_invalid() {
+        const MALFORMED_CBOR: &[u8] =
+            include_bytes!("tests/fixtures/validation_method/malformed_cbor.jpg");
+
+        let reader = Reader::default()
+            .with_stream_async("image/jpeg", Cursor::new(MALFORMED_CBOR))
+            .await
+            .unwrap();
+
+        assert_malformed_identity_remains_readable(&reader);
+    }
+
+    #[test]
+    fn malformed_identity_assertion_reports_cbor_invalid_sync() {
+        let reader = Reader::default()
+            .with_stream(
+                "image/jpeg",
+                Cursor::new(include_bytes!(
+                    "tests/fixtures/validation_method/malformed_cbor.jpg"
+                )),
+            )
+            .unwrap();
+
+        assert_malformed_identity_remains_readable(&reader);
+    }
+
+    fn assert_malformed_identity_remains_readable(reader: &Reader) {
+        let manifest = reader.active_manifest().unwrap();
+        let identity = manifest
+            .assertions()
+            .iter()
+            .find(|a| a.label() == "cawg.identity")
+            .unwrap();
+        let raw = identity.value().unwrap();
+        assert!(raw.is_object(), "{raw}");
+        assert!(raw.get("signer_payload").is_none(), "{raw}");
+        assert!(manifest
+            .assertions()
+            .iter()
+            .any(|a| a.label() != "cawg.identity" && a.value().is_ok()));
+
+        let results = reader.validation_results().unwrap();
+        let failures = results.active_manifest().unwrap().failure();
+
+        let cbor_invalid = failures
+            .iter()
+            .find(|s| s.code() == "cawg.identity.cbor.invalid")
+            .unwrap();
+        assert!(cbor_invalid
+            .url()
+            .is_some_and(|u| u.ends_with("/c2pa.assertions/cawg.identity")));
+
+        assert!(
+            !failures
+                .iter()
+                .any(|s| s.code() == "assertion.required.missing"),
+            "{failures:?}"
+        );
+    }
+
     /// CAWG Identity 1.3 §7.2: status codes from X.509 signature validation are
     /// reported against the identity assertion, not a placeholder such as
     /// `Cose_Sign1`.

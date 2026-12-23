@@ -35,6 +35,12 @@ These settings are read from the [`Context`](https://docs.rs/c2pa/latest/c2pa/st
 
 ## Known limitations
 
+When reading with identity decoding enabled, an assertion whose CBOR can be
+decoded but does not match the identity schema is retained in its raw decoded
+form. The reader reports `cawg.identity.cbor.invalid` against that assertion
+instead of dropping the enclosing manifest. This does not make the identity
+valid or recover CBOR bytes that cannot be decoded.
+
 The library does not currently support the following optional fields from the CAWG identity assertion:
 * `expected_partial_claim`
 * `expected_claim_generator`
