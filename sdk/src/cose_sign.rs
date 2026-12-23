@@ -19,12 +19,15 @@ use async_generic::async_generic;
 use async_trait::async_trait;
 use c2pa_raw_crypto::{RawSignerError, SigningAlg};
 
+#[allow(
+    deprecated,
+    reason = "Select the retained SDK timestamp format internally."
+)]
+use crate::crypto::cose::TimeStampStorage;
 use crate::{
     claim::Claim,
     cose_validator::verify_cose,
-    crypto::cose::{
-        sign, sign_async, CertificateRole, CertificateTrustPolicy, CoseSigner, TimeStampStorage,
-    },
+    crypto::cose::{sign, sign_async, CertificateRole, CertificateTrustPolicy, CoseSigner},
     pki::{
         time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
         AsyncCoseSigner,
@@ -52,6 +55,7 @@ use crate::{
 ///    will respond with an error.)
 /// 3. Verifies that the signature is valid COSE. Will respond with an error
 ///    [`Error::CoseSignature`] if unable to validate.
+#[allow(deprecated, reason = "Preserve legacy and current timestamp signing.")]
 #[async_generic(async_signature(
     claim_bytes: &[u8],
     signer: &dyn AsyncSigner,
@@ -113,6 +117,10 @@ pub fn sign_claim(
 
 /// Returns signed Cose_Sign1 bytes for `data`.
 /// The Cose_Sign1 will be signed with the algorithm from [`Signer`].
+#[allow(
+    deprecated,
+    reason = "Preserve the internal timestamp format selection."
+)]
 #[async_generic(async_signature(
     signer: &dyn AsyncSigner,
     data: &[u8],
@@ -415,6 +423,10 @@ mod tests {
             .with_resolver_async(resolver)
     }
 
+    #[allow(
+        deprecated,
+        reason = "Exercise both retained timestamp signing formats."
+    )]
     #[c2pa_test_async]
     async fn signing_wrapper_uses_instance_timestamp_context() {
         let signer = ContextSigner(test_signer(SigningAlg::Ps256), Arc::new(Mutex::new(0)));

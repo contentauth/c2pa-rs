@@ -16,8 +16,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use c2pa_raw_crypto::RawSigner;
 
+#[allow(
+    deprecated,
+    reason = "Retain the internal COSE timestamp configuration."
+)]
+use crate::crypto::cose::TimeStampStorage;
 use crate::{
-    crypto::cose::{cose_reserve_size, sign, sign_async, RawSignerCoseSigner, TimeStampStorage},
+    crypto::cose::{cose_reserve_size, sign, sign_async, RawSignerCoseSigner},
     identity::{
         builder::{AsyncCredentialHolder, IdentityBuilderError},
         SignerPayload,
@@ -139,6 +144,7 @@ impl AsyncCredentialHolder for AsyncX509CredentialHolder {
         }
     }
 
+    #[allow(deprecated, reason = "Keep the existing CAWG timestamp format.")]
     async fn sign(&self, signer_payload: &SignerPayload) -> Result<Vec<u8>, IdentityBuilderError> {
         // TO DO: Check signing cert (see signing_cert_valid in c2pa-rs's cose_sign).
 

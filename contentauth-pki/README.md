@@ -699,6 +699,19 @@ for C2PA manifests. For independent mechanics, use `ParsedSign1` and
 profile, trust, timestamp, revocation, CAWG acceptance, and reporting requirements.
 Signature verification alone is not equivalent to either SDK verifier.
 
+SDK `crypto::cose::CosePayload` and `crypto::cose::TimeStampStorage` are also
+deprecated since 0.93.0 for removal in 0.94.0 (scheduled for mid-March 2027).
+This retires public SDK configuration exposure, not internal signing or
+verification capabilities, and follows the same pre-1.0 best-effort precedent.
+Their public paths, original enum identities, variants, and behavior remain
+unchanged during the grace period. They are not relocated into `c2pa::pki`.
+For C2PA signing, use `c2pa::Builder`, which selects the detached payload and
+timestamp format. Independent COSE applications can use this crate's
+`cose::PayloadStorage` and timestamp/header mechanics with explicit host policy
+and reporting; these are not drop-in SDK replacements or a supported packaging
+contract for this unpublished crate. Internal embedded/detached payload support,
+legacy `sigTst` signing and verification, and `sigTst2` support remain intact.
+
 The `From<CoseError> for c2pa::Error` and `From<c2pa::Error> for CoseError`
 conversions are documentation-deprecated on the same schedule. Rust cannot
 mark trait implementations so that downstream `From`/`Into` calls independently warn;
