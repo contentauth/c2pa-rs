@@ -1253,6 +1253,164 @@ fn test_verify_cloud_data_zero_size_rejected() {
     );
 }
 
+fn verify_ingredient_action(
+    mut claim: Claim,
+    action: Action,
+    svi: &StoreValidationInfo<'_>,
+) -> StatusTracker {
+    let actions = if action.action() == c2pa_action::OPENED {
+        Actions::new()
+    } else {
+        Actions::new().add_action(
+            Action::new(c2pa_action::CREATED).set_source_type(DigitalSourceType::AlgorithmicMedia),
+        )
+    }
+    .add_action(action);
+
+    claim.add_assertion(&actions).unwrap();
+
+    let mut settings = Settings::default();
+    settings.verify.strict_v1_validation = true;
+
+    let mut log = StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+    Claim::verify_actions(&claim, svi, &mut log, &settings).unwrap();
+    log
+}
+
+#[test]
+fn test_action_ingredient_reference_algorithms() {
+    for action in [
+        c2pa_action::OPENED,
+        c2pa_action::PLACED,
+        c2pa_action::TRANSCODED,
+        c2pa_action::REPACKAGED,
+        c2pa_action::REMOVED,
+    ] {
+        let relationship = if matches!(action, c2pa_action::PLACED | c2pa_action::REMOVED) {
+            Relationship::ComponentOf
+        } else {
+            Relationship::ParentOf
+        };
+
+        let mut claim = Claim::new("test", Some("test"), 2);
+        let original = claim
+            .add_assertion(&Ingredient::new_v3(relationship))
+            .unwrap();
+        let assertion = claim.ingredient_assertions()[0];
+
+        for alg in [None, Some("sha384"), Some("sha512"), Some("unsupported")] {
+            let digest = if alg == Some("unsupported") {
+                original.hash()
+            } else {
+                Claim::calc_assertion_box_hash(
+                    &assertion.label(),
+                    assertion.assertion(),
+                    assertion.salt().clone(),
+                    alg.unwrap_or(claim.alg()),
+                )
+                .unwrap()
+            };
+
+            for singular in [false, true] {
+                let reference = HashedUri::new(original.url(), alg.map(str::to_owned), &digest);
+                let action = if singular {
+                    Action::new(action).set_parameter("ingredient", reference)
+                } else {
+                    Action::new(action).set_parameter("ingredients", vec![reference])
+                }
+                .unwrap();
+
+                let log = verify_ingredient_action(
+                    claim.clone(),
+                    action,
+                    &StoreValidationInfo::default(),
+                );
+                assert_eq!(
+                    log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                    alg == Some("unsupported"),
+                    "{alg:?}, singular={singular}: {log:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_action_ingredient_references_require_every_entry_and_opened_cardinality() {
+    for action in [
+        c2pa_action::OPENED,
+        c2pa_action::PLACED,
+        c2pa_action::TRANSCODED,
+        c2pa_action::REPACKAGED,
+    ] {
+        let relationship = if action == c2pa_action::PLACED {
+            Relationship::ComponentOf
+        } else {
+            Relationship::ParentOf
+        };
+
+        let mut claim = Claim::new("test", Some("test"), 2);
+        let good = claim
+            .add_assertion(&Ingredient::new_v3(relationship))
+            .unwrap();
+        let bad = HashedUri::new(good.url(), None, &[0; 32]);
+
+        for references in [
+            vec![good.clone(), bad.clone()],
+            vec![bad.clone(), good.clone()],
+            vec![good.clone(), good.clone()],
+            Vec::new(),
+        ] {
+            let expected_mismatch = references.len() != 2
+                || references.iter().any(|r| r.hash() == bad.hash())
+                || action == c2pa_action::OPENED;
+            let action = Action::new(action)
+                .set_parameter("ingredients", references)
+                .unwrap();
+            let log =
+                verify_ingredient_action(claim.clone(), action, &StoreValidationInfo::default());
+            assert_eq!(
+                log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                expected_mismatch,
+                "{log:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_action_ingredient_reference_destinations() {
+    let mut claim = Claim::new("test", Some("test"), 2);
+    let original = claim
+        .add_assertion(&Ingredient::new_v3(Relationship::ParentOf))
+        .unwrap();
+    let label = claim.ingredient_assertions()[0].label();
+    let absolute = to_assertion_uri(claim.label(), &label);
+
+    for (url, valid) in [
+        (original.url(), true),
+        (absolute.clone(), true),
+        (to_assertion_uri("other-manifest", &label), false),
+        (format!("{absolute}/extra"), false),
+        (format!("{absolute}__bad"), false),
+        (format!("{absolute}__1"), false),
+        (absolute.replace("c2pa.assertions", "c2pa.databoxes"), false),
+    ] {
+        let action = Action::new(c2pa_action::OPENED)
+            .set_parameter(
+                "ingredients",
+                vec![HashedUri::new(url.clone(), None, &original.hash())],
+            )
+            .unwrap();
+        let log = verify_ingredient_action(claim.clone(), action, &StoreValidationInfo::default());
+        assert_eq!(
+            log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            !valid,
+            "{url}: {log:?}"
+        );
+    }
+}
+
 // Builds a v2 claim whose created assertions contain a valid c2pa.created
 // action followed by the given c2pa.translated action, runs verify_actions,
 // and returns the validation log for status-code checks.
