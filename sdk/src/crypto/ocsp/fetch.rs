@@ -17,12 +17,18 @@ use async_generic::async_generic;
 #[cfg(test)]
 use contentauth_pki::ocsp;
 use contentauth_pki::{
-    ocsp::acquisition::{
-        acquire, AcquisitionError, AcquisitionReply, AcquisitionRequest, FetchFailure,
+    ocsp::{
+        acquisition::{
+            acquire, AcquisitionError, AcquisitionReply, AcquisitionRequest, AcquisitionWorkflow,
+            FetchFailure,
+        },
+        checking::{check_chain, CheckingOutcome, CheckingReply, CheckingRequest},
     },
     sdk_compat::parse_certificate,
     MAX_RESPONSE_BYTES,
 };
+use contentauth_sans_io_core::{CoroutineWorkflow, Host, Nested, ProtocolError, Request};
+#[cfg(test)]
 use contentauth_sans_io_core::{Step, Workflow};
 #[cfg(test)]
 use http::header;
@@ -188,7 +194,146 @@ fn fetch_ocsp_response(
 
 /// Local resource-policy exhaustion, not a certificate validity verdict.
 #[derive(Debug)]
+#[cfg(test)]
 pub(crate) struct OcspRequestLimitReached;
+
+/// The composed workflow exposes only host effects and accepted checking verdicts.
+#[derive(Clone, Debug)]
+pub(crate) enum CheckingAcquisitionRequest {
+    Acquisition(AcquisitionRequest),
+    Check(CheckingRequest),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum CheckingAcquisitionReply {
+    Acquisition(AcquisitionReply),
+    Checked(CheckingReply),
+}
+
+impl Request for CheckingAcquisitionRequest {
+    type Reply = CheckingAcquisitionReply;
+
+    fn expected_reply(&self) -> &'static str {
+        match self {
+            Self::Acquisition(request) => request.expected_reply(),
+            Self::Check(request) => request.expected_reply(),
+        }
+    }
+
+    fn accepts(&self, reply: &Self::Reply) -> bool {
+        match (self, reply) {
+            (Self::Acquisition(request), CheckingAcquisitionReply::Acquisition(reply)) => {
+                request.accepts(reply)
+            }
+            (Self::Check(request), CheckingAcquisitionReply::Checked(reply)) => {
+                request.accepts(reply)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn prepare_ocsp_acquisition(
+    certs: &[Vec<u8>],
+    subject_index: usize,
+) -> Option<AcquisitionWorkflow> {
+    let subject = parse_certificate(certs.get(subject_index)?).ok()?;
+    match acquire(&subject, certs.get(subject_index + 1)?) {
+        Ok(workflow) => Some(workflow),
+        Err(error) => {
+            log::debug!("Could not prepare OCSP acquisition: {error}");
+            None
+        }
+    }
+}
+
+async fn acquire_for_checking(
+    host: &Host<CheckingAcquisitionRequest>,
+    workflow: AcquisitionWorkflow,
+    remaining_requests: &mut usize,
+) -> Result<Option<Vec<u8>>, AcquisitionError> {
+    let mut acquisition = Nested::<_, CheckingAcquisitionRequest>::new(workflow);
+    while let Some(operation) = acquisition.next().await? {
+        let reply = if matches!(operation.kind, AcquisitionRequest::HttpGet(_))
+            && *remaining_requests == 0
+        {
+            AcquisitionReply::Http(Err(FetchFailure::RequestLimitReached))
+        } else {
+            if matches!(operation.kind, AcquisitionRequest::HttpGet(_)) {
+                *remaining_requests -= 1;
+            }
+
+            let expected = operation.kind.expected_reply();
+            host.ask(
+                CheckingAcquisitionRequest::Acquisition(operation.kind),
+                |id, reply| match reply {
+                    CheckingAcquisitionReply::Acquisition(reply) => Ok(reply),
+                    _ => Err(ProtocolError::ReplyMismatch { id, expected }),
+                },
+            )
+            .await?
+        };
+        acquisition.fulfill(operation.id, reply)?;
+    }
+
+    Ok(acquisition.finish()?.map(|response| response.into_der()))
+}
+
+pub(crate) fn checking_acquisition(
+    certs: Vec<Vec<u8>>,
+    mut remaining_requests: usize,
+) -> CoroutineWorkflow<CheckingAcquisitionRequest, CheckingOutcome, ProtocolError> {
+    CoroutineWorkflow::new(move |host| async move {
+        let mut checking = Nested::<_, CheckingAcquisitionRequest>::new(check_chain(&certs));
+        while let Some(operation) = checking.next().await? {
+            let reply = match operation.kind {
+                CheckingRequest::Fetch { subject_index } => {
+                    host.set_phase("FetchingOCSP");
+
+                    if remaining_requests == 0 {
+                        CheckingReply::RequestLimitReached
+                    } else if let Some(acquisition) =
+                        prepare_ocsp_acquisition(&certs, subject_index)
+                    {
+                        match acquire_for_checking(&host, acquisition, &mut remaining_requests)
+                            .await
+                        {
+                            Ok(response) => CheckingReply::Fetched(response),
+                            Err(AcquisitionError::RequestLimitReached) => {
+                                CheckingReply::RequestLimitReached
+                            }
+                            Err(AcquisitionError::Protocol(error)) => {
+                                log::error!("OCSP acquisition workflow failed: {error}");
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                log::error!("OCSP acquisition workflow failed: {error}");
+                                CheckingReply::Fetched(None)
+                            }
+                        }
+                    } else {
+                        CheckingReply::Fetched(None)
+                    }
+                }
+                request @ CheckingRequest::Check { .. } => {
+                    host.set_phase("CheckingOCSP");
+                    let expected = request.expected_reply();
+                    host.ask(
+                        CheckingAcquisitionRequest::Check(request),
+                        |id, reply| match reply {
+                            CheckingAcquisitionReply::Checked(reply) => Ok(reply),
+                            _ => Err(ProtocolError::ReplyMismatch { id, expected }),
+                        },
+                    )
+                    .await?
+                }
+            };
+            checking.fulfill(operation.id, reply)?;
+        }
+
+        checking.finish()
+    })
+}
 
 /// Drive acquisition against the remaining chain-wide HTTP request allowance.
 ///
@@ -198,8 +343,9 @@ pub(crate) struct OcspRequestLimitReached;
 /// overflow and try the next AIA responder on overflow. SDK response-vector
 /// capacity requests are bounded by that budget, plus an 8192-byte stack read
 /// buffer. This does not bound buffering inside the HTTP resolver.
+#[cfg(test)]
 #[async_generic]
-pub(crate) fn fetch_ocsp_response_with_budget(
+fn fetch_ocsp_response_with_budget(
     certs: &[Vec<u8>],
     subject_index: usize,
     context: &Context,
@@ -209,24 +355,8 @@ pub(crate) fn fetch_ocsp_response_with_budget(
         return Err(OcspRequestLimitReached);
     }
 
-    let Some(subject_der) = certs.get(subject_index) else {
+    let Some(mut workflow) = prepare_ocsp_acquisition(certs, subject_index) else {
         return Ok(None);
-    };
-
-    let Some(issuer_der) = certs.get(subject_index + 1) else {
-        return Ok(None);
-    };
-
-    let Ok(subject) = parse_certificate(subject_der) else {
-        return Ok(None);
-    };
-
-    let mut workflow = match acquire(&subject, issuer_der) {
-        Ok(workflow) => workflow,
-        Err(error) => {
-            log::debug!("Could not prepare OCSP acquisition: {error}");
-            return Ok(None);
-        }
     };
 
     loop {
@@ -256,54 +386,19 @@ pub(crate) fn fetch_ocsp_response_with_budget(
         };
 
         let id = operation.id;
-        let reply = match &operation.kind {
-            AcquisitionRequest::Progress { step, total } => AcquisitionReply::Continue(
-                context
-                    .check_progress(ProgressPhase::FetchingOCSP, *step, *total)
-                    .is_ok(),
-            ),
-            AcquisitionRequest::HttpGet(request) => {
-                if *remaining_requests == 0 {
-                    AcquisitionReply::Http(Err(FetchFailure::RequestLimitReached))
-                } else {
-                    *remaining_requests -= 1;
+        let reply = if matches!(operation.kind, AcquisitionRequest::HttpGet(_))
+            && *remaining_requests == 0
+        {
+            AcquisitionReply::Http(Err(FetchFailure::RequestLimitReached))
+        } else {
+            if matches!(operation.kind, AcquisitionRequest::HttpGet(_)) {
+                *remaining_requests -= 1;
+            }
 
-                    let mut request = request.clone();
-                    request
-                        .extensions_mut()
-                        .insert(MaxResponseBodySize(MAX_OCSP_RESPONSE_SIZE as u64));
-
-                    let response = if _sync {
-                        context.resolver().http_resolve(request)
-                    } else {
-                        context.resolver_async().http_resolve_async(request).await
-                    };
-
-                    let response = response.and_then(|response| {
-                        let (parts, body) = response.into_parts();
-                        let bytes = if parts.status == 200 {
-                            read_ocsp_response(body)?
-                        } else {
-                            Vec::new()
-                        };
-
-                        Ok(http::Response::from_parts(parts, bytes))
-                    });
-
-                    AcquisitionReply::Http(response.map_err(|error| match error {
-                        HttpResolverError::ResponseTooLarge => {
-                            log::warn!(
-                                "OCSP response exceeds the {MAX_OCSP_RESPONSE_SIZE}-byte fetch limit"
-                            );
-
-                            FetchFailure::ResponseTooLarge
-                        }
-                        error => {
-                            log::debug!("Could not fetch OCSP response: {error}");
-                            FetchFailure::Transport
-                        }
-                    }))
-                }
+            if _sync {
+                resolve_ocsp_request(&operation.kind, context)
+            } else {
+                resolve_ocsp_request_async(&operation.kind, context).await
             }
         };
 
@@ -314,9 +409,60 @@ pub(crate) fn fetch_ocsp_response_with_budget(
     }
 }
 
+#[async_generic]
+pub(crate) fn resolve_ocsp_request(
+    request: &AcquisitionRequest,
+    context: &Context,
+) -> AcquisitionReply {
+    match request {
+        AcquisitionRequest::Progress { step, total } => AcquisitionReply::Continue(
+            context
+                .check_progress(ProgressPhase::FetchingOCSP, *step, *total)
+                .is_ok(),
+        ),
+        AcquisitionRequest::HttpGet(request) => {
+            let mut request = request.clone();
+            request
+                .extensions_mut()
+                .insert(MaxResponseBodySize(MAX_OCSP_RESPONSE_SIZE as u64));
+
+            let response = if _sync {
+                context.resolver().http_resolve(request)
+            } else {
+                context.resolver_async().http_resolve_async(request).await
+            };
+
+            let response = response.and_then(|response| {
+                let (parts, body) = response.into_parts();
+                let bytes = if parts.status == 200 {
+                    read_ocsp_response(body)?
+                } else {
+                    Vec::new()
+                };
+
+                Ok(http::Response::from_parts(parts, bytes))
+            });
+
+            AcquisitionReply::Http(response.map_err(|error| match error {
+                HttpResolverError::ResponseTooLarge => {
+                    log::warn!(
+                        "OCSP response exceeds the {MAX_OCSP_RESPONSE_SIZE}-byte fetch limit"
+                    );
+
+                    FetchFailure::ResponseTooLarge
+                }
+                error => {
+                    log::debug!("Could not fetch OCSP response: {error}");
+                    FetchFailure::Transport
+                }
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::panic, clippy::unwrap_used)]
 
     use std::{
         io::{self, Cursor, Read},
@@ -345,6 +491,195 @@ mod tests {
     fn ca_chain() -> Vec<Vec<u8>> {
         let pem = include_bytes!("../../../tests/fixtures/crypto/ocsp/ocsp_ca_chain.pem");
         cert_chain_pem_to_der(pem).unwrap()
+    }
+
+    type ComposedWorkflow =
+        CoroutineWorkflow<CheckingAcquisitionRequest, CheckingOutcome, ProtocolError>;
+
+    fn reply_to_composed(
+        workflow: &mut ComposedWorkflow,
+        reply: impl FnOnce(&CheckingAcquisitionRequest) -> CheckingAcquisitionReply,
+    ) {
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        let id = workflow.outstanding_requests()[0].id;
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        assert_eq!(workflow.outstanding_requests()[0].id, id);
+        let reply = reply(&workflow.outstanding_requests()[0].kind);
+        workflow.fulfill(id, reply).unwrap();
+    }
+
+    fn composed_progress(workflow: &mut ComposedWorkflow, expected: (u32, u32), permit: bool) {
+        reply_to_composed(workflow, |request| {
+            let CheckingAcquisitionRequest::Acquisition(AcquisitionRequest::Progress {
+                step,
+                total,
+            }) = request
+            else {
+                panic!("expected progress, got {request:?}");
+            };
+            assert_eq!((*step, *total), expected);
+            CheckingAcquisitionReply::Acquisition(AcquisitionReply::Continue(permit))
+        });
+    }
+
+    fn composed_http(workflow: &mut ComposedWorkflow, expected_uri: &str, status: u16) {
+        reply_to_composed(workflow, |request| {
+            let CheckingAcquisitionRequest::Acquisition(AcquisitionRequest::HttpGet(request)) =
+                request
+            else {
+                panic!("expected HTTP, got {request:?}");
+            };
+            assert_eq!(request.uri().to_string(), expected_uri);
+            CheckingAcquisitionReply::Acquisition(AcquisitionReply::Http(Ok(
+                http::Response::builder()
+                    .status(status)
+                    .body(vec![1, 2, 3])
+                    .unwrap(),
+            )))
+        });
+    }
+
+    fn composed_check(workflow: &mut ComposedWorkflow, expected_index: usize, revoked: bool) {
+        reply_to_composed(workflow, |request| {
+            let CheckingAcquisitionRequest::Check(CheckingRequest::Check {
+                subject_index,
+                response,
+            }) = request
+            else {
+                panic!("expected checking, got {request:?}");
+            };
+            assert_eq!(*subject_index, expected_index);
+            assert_eq!(response, &[1, 2, 3]);
+            CheckingAcquisitionReply::Checked(CheckingReply::Checked { revoked })
+        });
+    }
+
+    fn expected_uri(chain: &[Vec<u8>], index: usize) -> String {
+        let request = &process_ocsp_responders(chain, index).unwrap()[0];
+        request.url.join(&request.request_str).unwrap().to_string()
+    }
+
+    #[test]
+    fn composed_transcript_suspends_through_acquisition_and_checks_issuer_before_leaf() {
+        let chain = chain_with_responders(2);
+        for issuer_revoked in [false, true] {
+            let mut workflow = checking_acquisition(chain.clone(), 3);
+            composed_progress(&mut workflow, (1, 1), true);
+            composed_http(&mut workflow, &expected_uri(&chain, 1), 200);
+            composed_check(&mut workflow, 1, issuer_revoked);
+
+            if !issuer_revoked {
+                composed_progress(&mut workflow, (1, 2), true);
+                composed_http(&mut workflow, &expected_uri(&chain, 0), 404);
+                composed_progress(&mut workflow, (2, 2), true);
+                composed_http(&mut workflow, &expected_uri(&chain, 0), 200);
+                composed_check(&mut workflow, 0, false);
+            }
+
+            assert_eq!(workflow.advance().unwrap(), Step::Complete);
+            assert_eq!(
+                workflow.finish().unwrap(),
+                if issuer_revoked {
+                    CheckingOutcome::IssuerRevoked { subject_index: 1 }
+                } else {
+                    CheckingOutcome::LeafChecked
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn composed_budget_spans_issuer_leaf_and_fallback_without_eager_parsing() {
+        let chain = chain_with_responders(2);
+        for limit in 0..=3 {
+            let mut workflow = checking_acquisition(chain.clone(), limit);
+            let mut calls = 0;
+            let mut progress = Vec::new();
+            while workflow.advance().unwrap() == Step::AwaitHost {
+                reply_to_composed(&mut workflow, |request| match request {
+                    CheckingAcquisitionRequest::Acquisition(AcquisitionRequest::Progress {
+                        step,
+                        total,
+                    }) => {
+                        progress.push((*step, *total));
+                        CheckingAcquisitionReply::Acquisition(AcquisitionReply::Continue(true))
+                    }
+                    CheckingAcquisitionRequest::Acquisition(AcquisitionRequest::HttpGet(
+                        request,
+                    )) => {
+                        assert_eq!(
+                            request.uri().to_string(),
+                            expected_uri(&chain, if calls == 0 { 1 } else { 0 })
+                        );
+                        calls += 1;
+                        CheckingAcquisitionReply::Acquisition(AcquisitionReply::Http(Ok(
+                            http::Response::builder()
+                                .status(404)
+                                .body(Vec::new())
+                                .unwrap(),
+                        )))
+                    }
+                    request => panic!("unexpected request: {request:?}"),
+                });
+            }
+
+            assert_eq!(calls, limit);
+            assert_eq!(
+                workflow.finish().unwrap(),
+                match limit {
+                    0 => CheckingOutcome::RequestLimitReached { subject_index: 1 },
+                    1 | 2 => CheckingOutcome::RequestLimitReached { subject_index: 0 },
+                    _ => CheckingOutcome::LeafUnavailable,
+                }
+            );
+            assert_eq!(
+                progress,
+                match limit {
+                    0 => vec![],
+                    1 => vec![(1, 1)],
+                    _ => vec![(1, 1), (1, 2), (2, 2)],
+                }
+            );
+        }
+
+        let mut workflow = checking_acquisition(vec![vec![0]; 3], 0);
+        assert_eq!(workflow.advance().unwrap(), Step::Complete);
+        assert_eq!(
+            workflow.finish().unwrap(),
+            CheckingOutcome::RequestLimitReached { subject_index: 1 }
+        );
+    }
+
+    #[test]
+    fn composed_cancellation_preserves_allowance_for_leaf_and_rejects_wrong_replies() {
+        let chain = ca_chain();
+        let mut workflow = checking_acquisition(chain.clone(), 1);
+        composed_progress(&mut workflow, (1, 1), false);
+        composed_progress(&mut workflow, (1, 1), true);
+
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        let operation = &workflow.outstanding_requests()[0];
+        let id = operation.id;
+        assert!(workflow
+            .fulfill(
+                id,
+                CheckingAcquisitionReply::Acquisition(AcquisitionReply::Continue(false)),
+            )
+            .is_err());
+        assert_eq!(workflow.outstanding_requests()[0].id, id);
+
+        composed_http(&mut workflow, &expected_uri(&chain, 0), 200);
+        assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
+        let id = workflow.outstanding_requests()[0].id;
+        assert!(workflow
+            .fulfill(
+                id,
+                CheckingAcquisitionReply::Acquisition(AcquisitionReply::Continue(true)),
+            )
+            .is_err());
+        composed_check(&mut workflow, 0, false);
+        assert_eq!(workflow.advance().unwrap(), Step::Complete);
+        assert_eq!(workflow.finish().unwrap(), CheckingOutcome::LeafChecked);
     }
 
     fn responder_hosts(certs: &[Vec<u8>], subject_index: usize) -> Vec<String> {

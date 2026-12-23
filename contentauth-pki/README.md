@@ -27,7 +27,10 @@ most 1,000,000 bytes. It returns unchanged, **unverified** bytes, including empt
 or malformed bodies; successful acquisition never means cryptographic validity.
 
 `ocsp::checking::check_chain` yields fetch and check operations for each issuing
-CA, then the leaf. The SDK drives acquisition and supplies its existing accepted
+CA, then the leaf. The SDK composes checking and acquisition with the core
+`Nested` adapter: its combined sans-I/O workflow suspends directly on each
+progress or HTTP request, rather than asking the host to run an entire fetch.
+The host supplies its existing accepted
 revocation verdict after checking signatures, issuer binding, responder
 authorization, trust, and time. A missing CA response continues; an accepted
 revoked CA stops before the leaf. The final self-signed anchor has no in-chain
