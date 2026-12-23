@@ -72,6 +72,8 @@ pub enum ClaimAssetData<'a> {
     Path(&'a Path),
     Bytes(&'a [u8], &'a str),
     Stream(&'a mut dyn ReadSeek, &'a str),
+    #[cfg(feature = "unstable_asset_io")]
+    ParsedStream(&'a mut dyn ReadSeek, &'a str, &'a ::asset_io::Structure),
     StreamFragment(&'a mut dyn ReadSeek, &'a mut dyn ReadSeek, &'a str),
     #[cfg(feature = "file_io")]
     StreamFragments(&'a mut dyn ReadSeek, &'a Vec<std::path::PathBuf>, &'a str),
@@ -88,6 +90,8 @@ impl ClaimAssetData<'_> {
             | ClaimAssetData::StreamFragment(_, _, asset_type) => Some((*asset_type).to_owned()),
             #[cfg(feature = "file_io")]
             ClaimAssetData::StreamFragments(_, _, asset_type) => Some((*asset_type).to_owned()),
+            #[cfg(feature = "unstable_asset_io")]
+            ClaimAssetData::ParsedStream(_, asset_type, _) => Some((*asset_type).to_owned()),
         }
     }
 }
@@ -101,14 +105,16 @@ pub(crate) const ALLOWED_UPDATE_MANIFEST_ACTIONS: [&str; 4] = [
 
 /// Per C2PA 15.12, the exclusion range containing the manifest store must hold only
 /// the manifest store and padding. `manifest_store_range` is the manifest's real
-/// location, found independently by re-parsing the asset; a legitimate exclusion
+/// location, found independently from the asset's structure; a legitimate exclusion
 /// covers exactly it. A mismatch means the exclusion covers non-manifest bytes -- a
 /// detached manifest applied to an unrelated asset, or content injected into the
 /// space freed by shrinking the manifest.
-fn data_hash_exclusions_match_manifest(
+///
+/// This fails closed: an exclusion that cannot be checked against a manifest found
+/// in the asset (none there, or the lookup failed) does not match.
+pub(super) fn data_hash_exclusions_match_manifest(
     exclusions: &[HashRange],
     manifest_store_range: Option<&HashRange>,
-    is_embedded: bool,
 ) -> bool {
     // Remote/sidecar manifests carry a placeholder exclusion that excludes no
     // bytes; the whole asset is hashed, so there is nothing to police.
@@ -116,13 +122,10 @@ fn data_hash_exclusions_match_manifest(
         return true;
     }
 
-    match manifest_store_range {
-        // Manifest present in this asset: an exclusion must cover exactly it.
-        Some(range) => exclusions.contains(range),
-        // Manifest not in this asset: allow only if it was read from here
-        // (embedded); a detached manifest on an unrelated asset is rejected (#2643).
-        None => is_embedded,
-    }
+    // An exclusion must cover exactly the manifest found in this asset. With none
+    // found, nothing may be excluded: a detached manifest on an unrelated asset
+    // (#2643), or one whose location could not be determined.
+    manifest_store_range.is_some_and(|range| exclusions.contains(range))
 }
 
 impl Claim {
@@ -433,6 +436,29 @@ impl Claim {
             return Ok(()); // no further checks for v1 claims
         }
 
+        // An actions assertion that cannot be decoded cannot be checked against the
+        // rules below. If its CBOR is not well-formed, it has already been reported as
+        // assertion.cbor.invalid; otherwise report it as a malformed actions assertion.
+        for actions_assertion in all_actions.iter() {
+            let assertion = actions_assertion.assertion();
+            if Actions::from_assertion(assertion).is_ok()
+                || c2pa_cbor::from_slice::<c2pa_cbor::Value>(assertion.data()).is_err()
+            {
+                continue;
+            }
+            let label = to_assertion_uri(claim.label(), &actions_assertion.label());
+            log_item!(
+                label,
+                "actions assertion could not be decoded",
+                "verify_actions"
+            )
+            .validation_status(validation_status::ASSERTION_ACTION_MALFORMED)
+            .failure(
+                validation_log,
+                Error::ValidationRule("actions assertion could not be decoded".into()),
+            )?;
+        }
+
         // 1. make sure every action has an actions array that is not empty
         if let Some(bad_assertion) = all_actions.iter().find(|a| {
             if let Ok(actions) = Actions::from_assertion(a.assertion()) {
@@ -459,12 +485,17 @@ impl Claim {
         }
 
         let mut first_actions_assertion = None;
+        let mut first_actions_undecodable = false;
 
         // check created actions then gathered actions if not found in created actions
         // starting with 2.4 these assertion can only be in created assertions
         for actions in [&created_actions, &gathered_actions] {
             if let Some(assertion) = actions.first() {
-                let first_actions = Actions::from_assertion(assertion.assertion())?;
+                let Ok(first_actions) = Actions::from_assertion(assertion.assertion()) else {
+                    // already reported above
+                    first_actions_undecodable = true;
+                    continue;
+                };
                 let first_actions_first_action = &first_actions.actions().first();
 
                 if let Some(first_actions_first_action) = first_actions_first_action {
@@ -511,7 +542,10 @@ impl Claim {
         }
 
         // 2.a first actions assertion must start with an open or created action, do not apply to update manifests
-        if first_actions_assertion.is_none() && !claim.update_manifest() {
+        if first_actions_assertion.is_none()
+            && !first_actions_undecodable
+            && !claim.update_manifest()
+        {
             log_item!(
                 claim_label,
                 "first action must be created or opened",
@@ -526,7 +560,9 @@ impl Claim {
 
         // perform all actions checks
         for actions_assertion in all_actions.iter() {
-            let actions = Actions::from_assertion(actions_assertion.assertion())?;
+            let Ok(actions) = Actions::from_assertion(actions_assertion.assertion()) else {
+                continue; // already reported above
+            };
             let label = to_assertion_uri(claim.label(), &actions_assertion.label());
 
             // 1. Actions must have actions array
@@ -817,8 +853,11 @@ impl Claim {
                     }
                 }
 
-                // 2.b.v c2pa.created must have a digitalSourceType
-                if action.action() == c2pa_action::CREATED && action.source_type().is_none() {
+                // 2.b.v c2pa.created must have a digitalSourceType, which may come from a
+                // template
+                if action.action() == c2pa_action::CREATED
+                    && actions.effective_source_type(action).is_none()
+                {
                     log_item!(
                         label.clone(),
                         "c2pa.created action must have a digitalSourceType",
@@ -1274,25 +1313,25 @@ impl Claim {
                     }
 
                     if !dh.is_remote_hash() {
+                        let mut exclusion_mismatch: Option<(String, Error)> = None;
                         if let Some(exclusions) = &dh.exclusions {
                             if !data_hash_exclusions_match_manifest(
                                 exclusions,
                                 svi.manifest_store_range.as_ref(),
-                                svi.is_embedded,
                             ) {
-                                log_item!(
-                                    claim.assertion_uri(&hash_binding_assertion.label()),
-                                    "data hash exclusion does not match the manifest location in the asset",
-                                    "verify_internal"
-                                )
-                                .validation_status(validation_status::ASSERTION_DATAHASH_MISMATCH)
-                                .failure(
-                                    validation_log,
+                                let description = match &svi.manifest_location_error {
+                                    Some(error) => format!(
+                                        "data hash exclusion cannot be checked: the manifest location in the asset could not be determined ({error})"
+                                    ),
+                                    None => "data hash exclusion does not match the manifest location in the asset".to_string(),
+                                };
+                                exclusion_mismatch = Some((
+                                    description,
                                     Error::HashMismatch(
                                         "data hash exclusion does not match manifest location"
                                             .to_string(),
                                     ),
-                                )?;
+                                ));
                             }
 
                             // there are extra exclusion then log the information code about extra exclusion
@@ -1337,22 +1376,67 @@ impl Claim {
                                     Some(claim.alg()),
                                     &mut cb,
                                 ),
+                            #[cfg(feature = "unstable_asset_io")]
+                            ClaimAssetData::ParsedStream(stream_data, _, structure) => dh
+                                .verify_structure_hash(
+                                    *stream_data,
+                                    structure,
+                                    Some(claim.alg()),
+                                    context,
+                                ),
                             _ => return Err(Error::UnsupportedType), /* this should never happen (coding error) */
                         };
 
                         match hash_result {
                             Ok(_a) => {
-                                log_item!(
-                                    claim.assertion_uri(&hash_binding_assertion.label()),
-                                    "data hash valid",
-                                    "verify_internal"
-                                )
-                                .validation_status(validation_status::ASSERTION_DATAHASH_MATCH)
-                                .success(validation_log);
+                                if let Some((description, error)) = exclusion_mismatch {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        description,
+                                        "verify_internal"
+                                    )
+                                    .validation_status(
+                                        validation_status::ASSERTION_DATAHASH_MISMATCH,
+                                    )
+                                    .failure(validation_log, error)?;
+                                } else {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        "data hash valid",
+                                        "verify_internal"
+                                    )
+                                    .validation_status(validation_status::ASSERTION_DATAHASH_MATCH)
+                                    .success(validation_log);
+                                }
 
                                 continue;
                             }
+                            Err(Error::OperationCancelled) => {
+                                return Err(Error::OperationCancelled)
+                            }
                             Err(e) => {
+                                if Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )? {
+                                    continue;
+                                }
+
+                                if let Some((description, error)) = exclusion_mismatch {
+                                    log_item!(
+                                        claim.assertion_uri(&hash_binding_assertion.label()),
+                                        description,
+                                        "verify_internal"
+                                    )
+                                    .validation_status(
+                                        validation_status::ASSERTION_DATAHASH_MISMATCH,
+                                    )
+                                    .failure(validation_log, error)?;
+                                }
+
                                 log_item!(
                                     claim.assertion_uri(&hash_binding_assertion.label()),
                                     format!("asset hash error, name: {name}, error: {e}"),
@@ -1396,14 +1480,19 @@ impl Claim {
 
                     let name = dh.name().map_or("unnamed".to_string(), default_str);
 
-                    // are there addtional exclusions that are not manifests or ftyp
+                    // Are there additional exclusions beyond the C2PA manifest box, ftyp,
+                    // mfra, and free/skip padding? Padding is not an "additional"
+                    // exclusion (see the matching rule for data hashes in C2PA §15.12.1.1),
+                    // and the SDK's own signer excludes /free and /skip by default
+                    // (`builder.bmff_hash_exclude_free_and_skip_boxes`).
                     if dh.exclusions().iter().any(|e| {
                         if e.xpath == "/uuid" {
                             match &e.data {
                                 Some(dm_vec) if dm_vec.len() == 1 => !(dm_vec[0] == c2pa_dm),
                                 _ => true,
                             }
-                        } else if e.xpath == "/ftyp" || e.xpath == "/mfra" {
+                        } else if matches!(e.xpath.as_str(), "/ftyp" | "/mfra" | "/free" | "/skip")
+                        {
                             false
                         } else {
                             true // not ftyp, mfra or uuid
@@ -1442,6 +1531,14 @@ impl Claim {
                                 Some(claim.alg()),
                                 &mut cb,
                             ),
+                        #[cfg(feature = "unstable_asset_io")]
+                        ClaimAssetData::ParsedStream(stream_data, _, structure) => dh
+                            .verify_structure_hash(
+                                *stream_data,
+                                structure,
+                                Some(claim.alg()),
+                                context,
+                            ),
                         ClaimAssetData::StreamFragment(initseg_data, fragment_data, _) => dh
                             .verify_stream_segment_with_progress(
                                 *initseg_data,
@@ -1471,6 +1568,7 @@ impl Claim {
 
                             continue;
                         }
+                        Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
                         Err(e) => {
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
@@ -1478,6 +1576,18 @@ impl Claim {
                                 None,
                                 validation_status::ASSERTION_BMFFHASH_MISMATCH,
                             );
+
+                            if err_str == validation_status::ASSERTION_BMFFHASH_MISMATCH
+                                && Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )?
+                            {
+                                continue;
+                            }
 
                             log_item!(
                                 claim.assertion_uri(&hash_binding_assertion.label()),
@@ -1538,6 +1648,14 @@ impl Claim {
                                 &mut cb,
                             )
                         }
+                        #[cfg(feature = "unstable_asset_io")]
+                        ClaimAssetData::ParsedStream(stream_data, _, structure) => bh
+                            .verify_structure_hash(
+                                *stream_data,
+                                structure,
+                                Some(claim.alg()),
+                                context,
+                            ),
                         ClaimAssetData::Stream(stream_data, asset_type) => {
                             let box_hash_processor = context
                                 .io()
@@ -1582,6 +1700,7 @@ impl Claim {
 
                             continue;
                         }
+                        Err(Error::OperationCancelled) => return Err(Error::OperationCancelled),
                         Err(e) => {
                             let err_str = Self::classify_hash_verification_error(
                                 &e,
@@ -1589,6 +1708,18 @@ impl Claim {
                                 Some(validation_status::ASSERTION_BOXHASH_UNKNOWN_BOX),
                                 validation_status::ASSERTION_BOXHASH_MISMATCH,
                             );
+
+                            if err_str == validation_status::ASSERTION_BOXHASH_MISMATCH
+                                && Self::verify_multi_asset_hash(
+                                    claim,
+                                    asset_data,
+                                    svi,
+                                    validation_log,
+                                    context,
+                                )?
+                            {
+                                continue;
+                            }
 
                             log_item!(
                                 claim.assertion_uri(&hash_binding_assertion.label()),
@@ -1773,6 +1904,8 @@ impl Claim {
                     }
                 }
             }
+            // A reported profile rejection is not a cryptographic mismatch.
+            Err(Error::CertificateProfileError(_)) if credential_rejected => {}
             Err(parse_err) => {
                 // handle case where lower level failed to log
                 log_item!(
@@ -1856,7 +1989,10 @@ impl Claim {
         if claim.update_manifest() {
             // must be one of the allowed actions
             for aa in claim.action_assertions() {
-                let actions = Actions::from_assertion(aa.assertion())?;
+                // an undecodable actions assertion has already been reported
+                let Ok(actions) = Actions::from_assertion(aa.assertion()) else {
+                    continue;
+                };
                 for action in actions.actions() {
                     if !ALLOWED_UPDATE_MANIFEST_ACTIONS
                         .iter()
@@ -2336,10 +2472,101 @@ impl Claim {
 
     // Perform metadata validation check.
     // Check the structure only.  C2PA 2.4 no longer requires checking against allowed fields.
-    fn verify_metadata(claim: &Claim, _validation_log: &mut StatusTracker) -> Result<()> {
+    //
+    // `Metadata` models `c2pa.metadata`, whose `@context` maps prefixes to IRIs. Other
+    // metadata assertions (such as `cawg.metadata`) aren't subject to its rules and may use
+    // any JSON-LD, such as an `@context` array; one that isn't a JSON object at all is
+    // reported against that assertion rather than failing the whole claim.
+    fn verify_metadata(claim: &Claim, validation_log: &mut StatusTracker) -> Result<()> {
         for metadata_assertion in claim.metadata_assertions() {
-            Metadata::from_assertion(metadata_assertion.assertion())?;
+            let assertion = metadata_assertion.assertion();
+            if assertion.label() == labels::METADATA {
+                Metadata::from_assertion(assertion)?;
+            } else if !assertion.as_json_object().is_ok_and(|v| v.is_object()) {
+                let label = to_assertion_uri(claim.label(), &metadata_assertion.label());
+                log_item!(
+                    label,
+                    "metadata assertion is not a JSON object",
+                    "verify_metadata"
+                )
+                .validation_status(validation_status::ASSERTION_JSON_INVALID)
+                .failure_no_throw(
+                    validation_log,
+                    Error::ClaimDecoding(metadata_assertion.label()),
+                );
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{assertions::User, utils::hash_utils::HashRange};
+
+    #[test]
+    fn test_metadata_assertion_second_standard_instance_is_strict() -> Result<()> {
+        let mut claim = Claim::new("metadata test", None, 2);
+        claim.add_assertion(&User::new(
+            labels::METADATA,
+            r#"{"@context":{"dc":"http://purl.org/dc/elements/1.1/"},"dc:title":"First"}"#,
+        ))?;
+        claim.add_assertion(&User::new(labels::METADATA, r#"{"dc:title":"Second"}"#))?;
+
+        assert_eq!(claim.metadata_assertions()[1].label(), "c2pa.metadata__1");
+
+        let mut validation_log = StatusTracker::default();
+        assert!(matches!(
+            Claim::verify_metadata(&claim, &mut validation_log),
+            Err(Error::AssertionDecoding(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_metadata_assertion_second_cawg_instance_is_tolerant() -> Result<()> {
+        let mut claim = Claim::new("metadata test", None, 2);
+        claim.add_assertion(&User::new(
+            labels::CAWG_METADATA,
+            r#"{"@context":["https://schema.org/"],"name":"First"}"#,
+        ))?;
+        claim.add_assertion(&User::new(labels::CAWG_METADATA, r#"{"name":"Second"}"#))?;
+
+        assert_eq!(claim.metadata_assertions()[1].label(), "cawg.metadata__1");
+
+        let mut validation_log = StatusTracker::default();
+        Claim::verify_metadata(&claim, &mut validation_log)?;
+        assert!(validation_log.logged_items().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn data_hash_exclusions_must_match_a_located_manifest() {
+        let manifest = HashRange::new(100, 50);
+        let exact = [manifest.clone()];
+        let with_extra = [HashRange::new(10, 5), manifest.clone()];
+        let wrong = [HashRange::new(100, 60)];
+        let placeholder = [HashRange::new(0, 0)];
+
+        assert!(data_hash_exclusions_match_manifest(&exact, Some(&manifest)));
+        assert!(data_hash_exclusions_match_manifest(
+            &with_extra,
+            Some(&manifest)
+        ));
+        assert!(!data_hash_exclusions_match_manifest(
+            &wrong,
+            Some(&manifest)
+        ));
+
+        // Nothing excluded: nothing to check, wherever the manifest is.
+        assert!(data_hash_exclusions_match_manifest(&placeholder, None));
+        assert!(data_hash_exclusions_match_manifest(&[], None));
+
+        // Bytes excluded but no manifest located (absent, or the lookup failed):
+        // fails closed, even for a manifest read from the asset itself.
+        assert!(!data_hash_exclusions_match_manifest(&exact, None));
     }
 }

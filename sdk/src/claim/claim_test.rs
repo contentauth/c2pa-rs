@@ -1545,6 +1545,155 @@ fn test_verify_related_assertions_valid() {
     );
 }
 
+// Construction rejects malformed actions, so patch stored bytes to model reader input.
+fn add_undecodable_actions(claim: &mut Claim, payload: &[u8]) {
+    let instance = claim.action_assertions().len();
+
+    claim
+        .add_assertion(&Actions::new().add_action(Action::new(c2pa_action::EDITED)))
+        .unwrap();
+
+    claim
+        .update_assertion(
+            Assertion::from_data_cbor(Actions::LABEL_VERSIONED, payload),
+            |assertion| assertion.instance() == instance,
+            |_, replacement| Ok(replacement),
+        )
+        .unwrap();
+}
+
+#[test]
+fn test_verify_actions_reports_undecodable_shapes_at_the_assertion() {
+    for payload in [json!({}), json!({"actions": "not an array"})] {
+        for with_valid_first in [false, true] {
+            let mut claim = Claim::new("test", Some("test"), 2);
+
+            if with_valid_first {
+                claim
+                    .add_assertion(&Actions::new().add_action(
+                        Action::new(c2pa_action::CREATED).set_source_type(DigitalSourceType::Empty),
+                    ))
+                    .unwrap();
+            }
+
+            add_undecodable_actions(&mut claim, &c2pa_cbor::to_vec(&payload).unwrap());
+
+            let mut log = StatusTracker::default();
+
+            Claim::verify_actions(
+                &claim,
+                &StoreValidationInfo::default(),
+                &mut log,
+                &Settings::default(),
+            )
+            .expect("wrong-shaped CBOR should be reported without aborting validation");
+
+            let label = if with_valid_first {
+                format!("{}__1", Actions::LABEL_VERSIONED)
+            } else {
+                Actions::LABEL_VERSIONED.to_owned()
+            };
+
+            let failures = log.logged_items();
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert_eq!(
+                failures[0].validation_status.as_deref(),
+                Some(validation_status::ASSERTION_ACTION_MALFORMED),
+            );
+            assert_eq!(failures[0].label, to_assertion_uri(claim.label(), &label));
+        }
+    }
+}
+
+#[test]
+fn test_verify_actions_continues_after_an_undecodable_assertion() {
+    let mut claim = Claim::new("test", Some("test"), 2);
+
+    add_undecodable_actions(&mut claim, &c2pa_cbor::to_vec(&json!({})).unwrap());
+
+    claim
+        .add_assertion(&Actions::new().add_action(Action::new("")))
+        .unwrap();
+
+    let mut log = StatusTracker::default();
+
+    Claim::verify_actions(
+        &claim,
+        &StoreValidationInfo::default(),
+        &mut log,
+        &Settings::default(),
+    )
+    .expect("validation should continue to the next actions assertion");
+
+    let failures = log.logged_items();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+
+    for (failure, label) in failures.iter().zip([
+        Actions::LABEL_VERSIONED.to_owned(),
+        format!("{}__1", Actions::LABEL_VERSIONED),
+    ]) {
+        assert_eq!(
+            failure.validation_status.as_deref(),
+            Some(validation_status::ASSERTION_ACTION_MALFORMED),
+        );
+        assert_eq!(failure.label, to_assertion_uri(claim.label(), &label));
+    }
+}
+
+#[test]
+fn test_update_manifest_continues_after_an_undecodable_actions_assertion() {
+    for (payload, well_formed) in [
+        (vec![0xff], false),
+        (c2pa_cbor::to_vec(&json!({})).unwrap(), true),
+    ] {
+        let mut claim = Claim::new("test", Some("test"), 2);
+        claim.set_update_manifest(true);
+        claim.add_claim_generator_info(ClaimGeneratorInfo::new("test"));
+
+        add_undecodable_actions(&mut claim, &payload);
+
+        claim
+            .add_assertion(&Actions::new().add_action(Action::new(c2pa_action::EDITED)))
+            .unwrap();
+
+        let mut log = StatusTracker::default();
+
+        Claim::verify_internal(
+            &claim,
+            &StoreValidationInfo::default(),
+            Err(Error::CoseSignature),
+            &mut log,
+            &Context::new(),
+        )
+        .expect("an undecodable actions assertion should not abort update-manifest validation");
+
+        assert!(
+            log.has_status(validation_status::MANIFEST_UPDATE_INVALID),
+            "the following decodable but disallowed action must still be checked",
+        );
+
+        let malformed: Vec<_> = log
+            .logged_items()
+            .iter()
+            .filter(|item| {
+                item.validation_status.as_deref()
+                    == Some(validation_status::ASSERTION_ACTION_MALFORMED)
+            })
+            .collect();
+
+        if well_formed {
+            assert_eq!(malformed.len(), 1, "{malformed:?}");
+            assert_eq!(
+                malformed[0].label,
+                to_assertion_uri(claim.label(), Actions::LABEL_VERSIONED),
+            );
+        } else {
+            // Store loading reports invalid CBOR before these rule checks run.
+            assert!(malformed.is_empty(), "{malformed:?}");
+        }
+    }
+}
+
 #[test]
 fn test_verify_actions_rejects_multiple_inception_actions_in_one_assertion() {
     use crate::assertions::DigitalSourceType;
@@ -1790,6 +1939,66 @@ fn test_claim_signature_not_validated_after_credential_rejected() {
         .failure_no_throw(&mut validation_log, Error::CoseSignature);
     verify(&mut validation_log);
     assert!(validation_log.has_status(validation_status::CLAIM_SIGNATURE_VALIDATED));
+}
+
+#[test]
+fn test_profile_rejection_is_not_signature_mismatch() {
+    use crate::{crypto::cose::CertificateProfileError, jumbf::labels::to_signature_uri, log_item};
+
+    let claim = create_test_claim().expect("create test claim");
+    let signature_uri = to_signature_uri(claim.label());
+
+    for (label, error, expected_mismatch) in [
+        (
+            signature_uri.clone(),
+            Error::CertificateProfileError(CertificateProfileError::InvalidEku),
+            false,
+        ),
+        (
+            "self#jumbf=/c2pa/other/c2pa.signature".to_owned(),
+            Error::CertificateProfileError(CertificateProfileError::InvalidEku),
+            true,
+        ),
+        (signature_uri.clone(), Error::CoseSignature, true),
+    ] {
+        let mut validation_log =
+            StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+
+        log_item!(label, "signing credential rejected", "test")
+            .validation_status(validation_status::SIGNING_CREDENTIAL_INVALID)
+            .failure_no_throw(&mut validation_log, Error::CoseSignature);
+
+        Claim::verify_internal(
+            &claim,
+            &StoreValidationInfo::default(),
+            Err(error),
+            &mut validation_log,
+            &Context::new(),
+        )
+        .expect("verification should continue to report validation statuses");
+
+        assert!(validation_log.has_status(validation_status::SIGNING_CREDENTIAL_INVALID));
+        assert!(!validation_log.has_status(validation_status::CLAIM_SIGNATURE_VALIDATED));
+
+        assert_eq!(
+            validation_log.has_status(validation_status::CLAIM_SIGNATURE_MISMATCH),
+            expected_mismatch,
+        );
+    }
+
+    let mut validation_log =
+        StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+
+    Claim::verify_internal(
+        &claim,
+        &StoreValidationInfo::default(),
+        Err(Error::CoseSignature),
+        &mut validation_log,
+        &Context::new(),
+    )
+    .expect("verification should report an unaccompanied signature failure");
+
+    assert!(validation_log.has_status(validation_status::CLAIM_SIGNATURE_MISMATCH));
 }
 
 #[test]

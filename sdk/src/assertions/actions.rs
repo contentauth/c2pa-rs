@@ -796,7 +796,7 @@ impl ActionTemplate {
 /// other information such as what software performed the action.
 ///
 /// See [Actions - C2PA Technical Specification](https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#_actions)
-#[derive(Deserialize, Serialize, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Actions {
     /// A list of [`Action`]s.
@@ -858,6 +858,26 @@ impl Actions {
     // Return softwareAgent list if available
     pub fn templates(&self) -> &Option<Vec<ActionTemplate>> {
         &self.templates
+    }
+
+    /// Returns the `digitalSourceType` that applies to `action` once templates are merged.
+    ///
+    /// Per the C2PA spec's _Action Templates_ section, a manifest consumer merges the `*`
+    /// template (if present) and then each template with the same action name, in array
+    /// order, and overlays the action's own values last.
+    pub(crate) fn effective_source_type<'a>(
+        &'a self,
+        action: &'a Action,
+    ) -> Option<&'a DigitalSourceType> {
+        let templates = self.templates.as_deref().unwrap_or_default();
+        action.source_type().or_else(|| {
+            templates
+                .iter()
+                .filter(|t| t.action == "*")
+                .chain(templates.iter().filter(|t| t.action == action.action()))
+                .filter_map(|t| t.source_type.as_ref())
+                .next_back()
+        })
     }
 
     /// Add a top level ClaimGeneratorInfo to the softwareAgent list.  These are
@@ -968,7 +988,43 @@ impl AssertionBase for Actions {
     }
 
     fn to_assertion(&self) -> Result<Assertion> {
-        Self::to_cbor_assertion(self)
+        fn has_string_software_agent(action: &Action) -> bool {
+            matches!(action.software_agent, Some(SoftwareAgent::String(_)))
+                || action
+                    .related
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(has_string_software_agent)
+        }
+
+        fn normalize_software_agents(action: &mut Action) {
+            if let Some(SoftwareAgent::String(name)) = &action.software_agent {
+                action.software_agent = Some(ClaimGeneratorInfo::new(name.as_str()).into());
+            }
+
+            if let Some(related) = &mut action.related {
+                for action in related {
+                    normalize_software_agents(action);
+                }
+            }
+        }
+
+        // This is always written as `c2pa.actions.v2`, where `softwareAgent` is a
+        // `generator-info-map`. The string form is only valid in a v1 `c2pa.actions`
+        // assertion, so write it as a generator-info-map with that name, including
+        // in related actions.
+        if !self.actions.iter().any(has_string_software_agent) {
+            return Self::to_cbor_assertion(self);
+        }
+
+        let mut actions = self.clone();
+
+        for action in &mut actions.actions {
+            normalize_software_agents(action);
+        }
+
+        Self::to_cbor_assertion(&actions)
     }
 
     fn from_assertion(assertion: &Assertion) -> Result<Self> {
@@ -1254,11 +1310,81 @@ pub mod tests {
         let assertion = original.to_assertion().expect("build_assertion");
         let result = Actions::from_assertion(&assertion).expect("extract_assertion");
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
-        assert_eq!(original.actions, result.actions);
-        assert_eq!(
-            result.actions[0].software_agent().unwrap(),
-            &SoftwareAgent::String("TestApp".to_string())
+        // A string softwareAgent is written in the v2 generator-info-map form.
+        let mut expected = original.actions.clone();
+        expected[0].software_agent = Some(ClaimGeneratorInfo::new("TestApp").into());
+        expected[1].software_agent = Some(ClaimGeneratorInfo::new("TestApp 1.0").into());
+        assert_eq!(expected, result.actions);
+    }
+
+    #[test]
+    fn string_software_agent_is_written_as_generator_info_map() {
+        let original = Actions::new().add_action(
+            Action::new(c2pa_action::CREATED)
+                .set_source_type(DigitalSourceType::DigitalCapture)
+                .set_software_agent("Fabrikam Camera 2.0"),
         );
+        let assertion = original.to_assertion().expect("build_assertion");
+        assert_eq!(assertion.label(), Actions::LABEL_VERSIONED);
+
+        let raw: serde_json::Value = c2pa_cbor::from_slice(assertion.data()).expect("decode");
+        assert_eq!(
+            raw["actions"][0]["softwareAgent"],
+            serde_json::json!({ "name": "Fabrikam Camera 2.0" })
+        );
+        // The caller's value is not changed.
+        assert_eq!(
+            original.actions[0].software_agent(),
+            Some(&SoftwareAgent::String("Fabrikam Camera 2.0".to_owned()))
+        );
+    }
+
+    #[test]
+    fn related_string_software_agents_are_written_as_generator_info_maps() {
+        for software_agent in [
+            None,
+            Some(serde_json::json!("Editor 1.0")),
+            Some(serde_json::json!({ "name": "Editor", "version": "1.0" })),
+        ] {
+            let mut json = serde_json::json!({
+                "actions": [{
+                    "action": "c2pa.edited",
+                    "related": [{
+                        "action": "c2pa.filtered",
+                        "softwareAgent": "Filter 1.0",
+                        "related": [{
+                            "action": "c2pa.cropped",
+                            "softwareAgent": "Crop 2.0"
+                        }]
+                    }, {
+                        "action": "c2pa.resized",
+                        "softwareAgent": { "name": "Resizer", "version": "3.0" }
+                    }]
+                }]
+            });
+
+            if let Some(agent) = software_agent {
+                json["actions"][0]["softwareAgent"] = agent;
+            }
+
+            let original = Actions::from_json_value(&json).expect("from json");
+            let assertion = original.to_assertion().expect("build_assertion");
+            let raw: serde_json::Value = c2pa_cbor::from_slice(assertion.data()).expect("decode");
+            let mut expected = json.clone();
+
+            if expected["actions"][0]["softwareAgent"].is_string() {
+                expected["actions"][0]["softwareAgent"] =
+                    serde_json::json!({ "name": "Editor 1.0" });
+            }
+
+            expected["actions"][0]["related"][0]["softwareAgent"] =
+                serde_json::json!({ "name": "Filter 1.0" });
+            expected["actions"][0]["related"][0]["related"][0]["softwareAgent"] =
+                serde_json::json!({ "name": "Crop 2.0" });
+
+            assert_eq!(raw, expected);
+            assert_eq!(serde_json::to_value(&original).expect("to json"), json);
+        }
     }
 
     #[test]
