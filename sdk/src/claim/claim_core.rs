@@ -37,7 +37,6 @@ use crate::{
     cbor_types::map_cbor_to_type,
     claim::{ClaimAssertion, ClaimAssertionType},
     context::Context,
-    crypto::base64,
     error::{Error, Result},
     hashed_uri::HashedUri,
     jumbf::{
@@ -50,6 +49,7 @@ use crate::{
     salt::{DefaultSalt, SaltGenerator},
     settings::MAX_ASSERTIONS,
     utils::{
+        base64,
         hash_utils::{hash_by_alg, vec_compare},
         json_b64::cbor_to_json_b64,
     },

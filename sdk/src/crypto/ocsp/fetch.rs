@@ -34,7 +34,7 @@ use contentauth_sans_io_core::{Step, Workflow};
 use http::header;
 
 #[cfg(test)]
-use crate::crypto::base64;
+use crate::utils::base64;
 use crate::{
     context::{Context, ProgressPhase},
     http::{HttpResolverError, MaxResponseBodySize},

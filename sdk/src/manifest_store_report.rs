@@ -19,8 +19,8 @@ use serde_json::Value;
 use crate::{
     assertion::AssertionData,
     claim::Claim,
-    crypto::{base64, internal},
     store::Store,
+    utils::{self, base64},
     validation_results::ValidationResults,
     validation_status::ValidationStatus,
     Result, ValidationState,
@@ -129,7 +129,7 @@ impl ManifestReport {
                 alg: info.alg.map_or_else(String::new, |a| a.to_string()),
                 issuer: info.issuer_org,
                 common_name: info.common_name,
-                time: info.date.map(internal::time::format_with_offset),
+                time: info.date.map(utils::time::format_with_offset),
             },
             None => SignatureReport::default(),
         };

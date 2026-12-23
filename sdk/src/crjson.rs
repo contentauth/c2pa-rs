@@ -25,21 +25,18 @@ use crate::{
     assertion::{AssertionBase, AssertionData},
     assertions::Ingredient,
     claim::Claim,
-    crypto::{
-        base64,
-        cose::{
-            certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
-            signing_algorithm_from_sign1_for_sdk,
-            signing_time_from_sign1_for_sdk as signing_time_from_sign1,
-            timestamp_token_bytes_from_sign1,
-        },
-        internal,
+    crypto::cose::{
+        certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
+        signing_algorithm_from_sign1_for_sdk,
+        signing_time_from_sign1_for_sdk as signing_time_from_sign1,
+        timestamp_token_bytes_from_sign1,
     },
     error::{Error, Result},
     jumbf::labels::{manifest_label_from_uri, to_absolute_uri, to_assertion_uri},
     pki::time_stamp::tsa_signer_certificate_from_token,
     reader::Reader,
     status_tracker::StatusTracker,
+    utils::{self, base64},
     validation_results::{IngredientDeltaValidationResult, StatusCodes},
     validation_status::ValidationStatus,
 };
@@ -498,7 +495,7 @@ impl<'a> CrJsonExporter<'a> {
                 });
 
         let ts_time = signing_time_from_sign1(&sign1, data.as_ref(), false)
-            .map(internal::time::format_with_offset);
+            .map(utils::time::format_with_offset);
 
         let tsa_cert_info = timestamp_token_bytes_from_sign1(&sign1).and_then(|token_bytes| {
             tsa_signer_certificate_from_token(&token_bytes)
@@ -536,7 +533,7 @@ impl<'a> CrJsonExporter<'a> {
         let validation_time = vr
             .validation_time()
             .map(String::from)
-            .unwrap_or_else(|| internal::time::format_with_offset(internal::time::utc_now()));
+            .unwrap_or_else(|| utils::time::format_with_offset(utils::time::utc_now()));
 
         if let Some(active_label) = self.reader.active_label() {
             let codes = vr.active_manifest().cloned().unwrap_or_default();
@@ -677,7 +674,7 @@ fn build_manifest_validation_results(
     let (codes, validation_time) = validation_map.get(label).cloned().unwrap_or_else(|| {
         (
             StatusCodes::default(),
-            internal::time::format_with_offset(internal::time::utc_now()),
+            utils::time::format_with_offset(utils::time::utc_now()),
         )
     });
     ManifestValidationResults {
@@ -788,8 +785,8 @@ fn parse_certificate_from_der(der: &[u8]) -> Result<Option<CrJsonCertInfo>> {
         issuer: Some(extract_dn_components(cert.issuer())?),
         subject: Some(extract_dn_components(cert.subject())?),
         validity: Some(CrJsonValidity {
-            not_before: internal::time::format_with_offset(not_before),
-            not_after: internal::time::format_with_offset(not_after),
+            not_before: utils::time::format_with_offset(not_before),
+            not_after: utils::time::format_with_offset(not_after),
         }),
     }))
 }

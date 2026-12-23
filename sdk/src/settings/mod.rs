@@ -29,8 +29,7 @@ use serde_json::{Map, Value};
 use signer::SignerSettings;
 
 use crate::{
-    crypto::base64, http::restricted::HostPattern, settings::builder::BuilderSettings, Error,
-    Result,
+    http::restricted::HostPattern, settings::builder::BuilderSettings, utils::base64, Error, Result,
 };
 
 const VERSION: u32 = 1;

@@ -75,7 +75,7 @@ pub(crate) mod rfc3339 {
     use serde::{Deserialize, Deserializer, Serializer};
     use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-    use crate::crypto::internal;
+    use crate::utils;
 
     pub(crate) fn serialize<S: Serializer>(
         timestamp: &OffsetDateTime,
@@ -106,7 +106,7 @@ pub(crate) mod rfc3339 {
             return Err(time::error::Format::InvalidComponent("year"));
         }
 
-        let mut value = internal::time::format_with_offset(timestamp);
+        let mut value = utils::time::format_with_offset(timestamp);
 
         if timestamp.offset().is_utc() {
             value.truncate(value.len() - 6);
@@ -120,7 +120,7 @@ pub(crate) mod rfc3339 {
         use serde::{Deserialize, Deserializer, Serializer};
         use time::OffsetDateTime;
 
-        use crate::crypto::internal;
+        use crate::utils;
 
         pub(crate) fn serialize<S: Serializer>(
             timestamp: &Option<OffsetDateTime>,
@@ -128,8 +128,7 @@ pub(crate) mod rfc3339 {
         ) -> Result<S::Ok, S::Error> {
             match timestamp {
                 Some(timestamp) => serializer.serialize_some(
-                    &internal::time::rfc3339::format(*timestamp)
-                        .map_err(serde::ser::Error::custom)?,
+                    &utils::time::rfc3339::format(*timestamp).map_err(serde::ser::Error::custom)?,
                 ),
                 None => serializer.serialize_none(),
             }
@@ -139,7 +138,7 @@ pub(crate) mod rfc3339 {
             deserializer: D,
         ) -> Result<Option<OffsetDateTime>, D::Error> {
             Option::<String>::deserialize(deserializer)?
-                .map(|value| internal::time::rfc3339::parse(&value))
+                .map(|value| utils::time::rfc3339::parse(&value))
                 .transpose()
         }
     }
@@ -154,13 +153,13 @@ mod tests {
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    use crate::crypto::internal;
+    use crate::utils;
 
     #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
     struct Timestamp {
-        #[serde(with = "internal::time::rfc3339")]
+        #[serde(with = "utils::time::rfc3339")]
         value: time::OffsetDateTime,
-        #[serde(default, with = "internal::time::rfc3339::option")]
+        #[serde(default, with = "utils::time::rfc3339::option")]
         optional: Option<time::OffsetDateTime>,
     }
 
@@ -193,7 +192,7 @@ mod tests {
                     .to_offset(time::UtcOffset::from_whole_seconds(seconds).unwrap());
 
                 assert_eq!(
-                    internal::time::format_with_offset(timestamp),
+                    utils::time::format_with_offset(timestamp),
                     format!("{local}{fraction}{offset}"),
                     "offset {seconds}, nanoseconds {nanoseconds}"
                 );
@@ -283,7 +282,7 @@ mod tests {
         wasm_bindgen_test
     )]
     fn now() {
-        let time_now = internal::time::utc_now();
+        let time_now = utils::time::utc_now();
         let unix_ts = time_now.unix_timestamp();
         dbg!(&unix_ts);
 

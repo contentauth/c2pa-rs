@@ -20,8 +20,8 @@ use contentauth_pki::x509::{eku::Eku, pem::certificate_ders, ParsedCertificate};
 use thiserror::Error;
 
 use crate::{
-    crypto::{base64, hash::sha256},
     settings::TrustListKind,
+    utils::{base64, hash::sha256},
 };
 
 /// Enum to describe the type of trust anchor that validated the certificate.

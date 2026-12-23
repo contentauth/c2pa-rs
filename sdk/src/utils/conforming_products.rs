@@ -177,7 +177,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::crypto::internal;
+    use crate::utils;
 
     // ---------------------------------------------------------------------------
     // Test cert builder
@@ -225,7 +225,7 @@ mod tests {
         }
         let subject = RdnSequence(rdns);
 
-        let now = internal::time::utc_now();
+        let now = utils::time::utc_now();
         let validity = Validity {
             not_before: Time::GeneralTime(
                 GeneralizedTime::from_system_time((now - time::Duration::days(1)).into()).unwrap(),

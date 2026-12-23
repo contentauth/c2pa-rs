@@ -11,6 +11,7 @@
 // specific language governing permissions and limitations under
 // each license.
 
+pub(crate) mod base64;
 pub(crate) mod cbor_types;
 
 mod debug_byte_slice;
@@ -21,6 +22,7 @@ pub mod ephemeral_signer;
 
 #[allow(dead_code)]
 pub(crate) mod conforming_products;
+pub(crate) mod hash;
 #[allow(dead_code)]
 pub(crate) mod hash_utils;
 pub(crate) mod io_utils;
@@ -32,6 +34,7 @@ pub(crate) mod patch;
 pub(crate) mod path_utils;
 #[cfg(feature = "add_thumbnails")]
 pub(crate) mod thumbnail;
+pub(crate) mod time;
 pub(crate) mod time_it;
 #[allow(dead_code)] // for wasm builds
 pub(crate) mod xmp_inmemory_utils;

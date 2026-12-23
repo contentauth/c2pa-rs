@@ -41,7 +41,7 @@ mod tests {
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    use crate::crypto::hash::{sha1, sha256};
+    use crate::utils::hash::{sha1, sha256};
 
     #[test]
     #[cfg_attr(

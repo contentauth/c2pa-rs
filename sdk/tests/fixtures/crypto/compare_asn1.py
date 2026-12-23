@@ -283,8 +283,15 @@ def inject(source):
     crypto = source / "sdk/src/crypto"
     with (crypto / "mod.rs").open("a") as stream:
         stream.write(PROBE)
-    replace_body(crypto / "internal/time.rs", "pub(crate) fn utc_now()", f"""
-    chrono::DateTime::from_timestamp({CLOCK}, 0).unwrap()
+    clock = source / "sdk/src/utils/time.rs"
+    clock_module = "crate::utils::time"
+    clock_value = f"time::OffsetDateTime::from_unix_timestamp({CLOCK}).unwrap()"
+    if not clock.is_file():
+        clock = crypto / "internal/time.rs"
+        clock_module = "crate::crypto::internal::time"
+        clock_value = f"chrono::DateTime::from_timestamp({CLOCK}, 0).unwrap()"
+    replace_body(clock, "pub(crate) fn utc_now()", f"""
+    {clock_value}
 """)
     replace_body(source / "sdk/src/utils/ephemeral_cert.rs", "fn fill_random(", """
     static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
@@ -293,7 +300,7 @@ def inject(source):
 """)
     # The old generator called Utc directly; the new one uses the shared clock.
     path = source / "sdk/src/utils/ephemeral_cert.rs"
-    path.write_text(path.read_text().replace("Utc::now()", "crate::crypto::internal::time::utc_now()"))
+    path.write_text(path.read_text().replace("Utc::now()", f"{clock_module}::utc_now()"))
     replace_once(crypto / "ocsp/mod.rs", "    fn from_der_checked_at(", "    pub(crate) fn from_der_checked_at(")
     with (crypto / "ocsp/mod.rs").open("a") as stream:
         stream.write("""

@@ -34,7 +34,6 @@ use crate::{
     asset_io::ParsedAsset,
     claim::Claim,
     context::Context,
-    crypto::base64,
     error::{Error, Result},
     hashed_uri::HashedUri,
     jumbf::{
@@ -49,6 +48,7 @@ use crate::{
     status_tracker::StatusTracker,
     store::Store,
     utils::{
+        base64,
         mime::{extension_to_mime, format_to_mime},
         xmp_inmemory_utils::XmpInfo,
     },

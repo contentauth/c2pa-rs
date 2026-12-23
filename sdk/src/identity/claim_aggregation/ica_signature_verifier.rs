@@ -21,7 +21,6 @@ use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{validate_cose_tst_info, validate_cose_tst_info_async, CertificateTrustPolicy},
-        internal,
     },
     identity::{
         claim_aggregation::{
@@ -37,6 +36,7 @@ use crate::{
     log_current_item,
     settings::TrustListKind,
     status_tracker::StatusTracker,
+    utils,
     validation_status::{
         TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH, TIMESTAMP_TRUSTED, TIMESTAMP_VALIDATED,
     },
@@ -452,7 +452,7 @@ impl<'a> IcaSignatureVerifier<'a> {
                 let base64_hash =
                     String::from_utf8(a.hash()).unwrap_or_else(|_| "invalid UTF8".to_string());
 
-                let decoded_hash = crate::crypto::base64::decode(&base64_hash)
+                let decoded_hash = crate::utils::base64::decode(&base64_hash)
                     .unwrap_or_else(|_| b"invalid base64".to_vec());
 
                 HashedUri::new(a.url(), a.alg(), &decoded_hash)
@@ -773,7 +773,7 @@ impl<'a> IcaSignatureVerifier<'a> {
             ));
         };
 
-        let now = internal::time::utc_now();
+        let now = utils::time::utc_now();
 
         if now < valid_from {
             return Err((
@@ -814,7 +814,7 @@ impl<'a> IcaSignatureVerifier<'a> {
             return Ok(());
         };
 
-        let now = internal::time::utc_now();
+        let now = utils::time::utc_now();
 
         if now > valid_until {
             return Err((

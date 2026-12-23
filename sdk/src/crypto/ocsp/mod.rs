@@ -16,9 +16,7 @@
 use contentauth_pki::ocsp::{ClaimedStatus, ParsedOcspResponse, VerificationError};
 use thiserror::Error;
 
-use crate::{
-    crypto::internal, log_item, status_tracker::StatusTracker, validation_results::validation_codes,
-};
+use crate::{log_item, status_tracker::StatusTracker, utils, validation_results::validation_codes};
 
 /// RFC 5280 CRL reason code for removing a certificate from the CRL.
 const REMOVE_FROM_CRL_REASON: u8 = cms::x509_cert::ext::pkix::crl::CrlReason::RemoveFromCRL as u8;
@@ -60,7 +58,7 @@ impl Default for OcspResponse {
     fn default() -> Self {
         Self {
             ocsp_der: Vec::new(),
-            next_update: internal::time::utc_now(),
+            next_update: utils::time::utc_now(),
             revoked_at: None,
             ocsp_certs: None,
             certificate_serial_num: String::new(),
@@ -99,7 +97,7 @@ impl OcspResponse {
             der,
             signing_cert_chain,
             signing_time,
-            internal::time::utc_now(),
+            utils::time::utc_now(),
             validation_log,
         )
     }
@@ -369,7 +367,6 @@ mod tests {
     use crate::crypto::tests::ocsp::asn1::{CrlReason, RevokedInfo};
     use crate::{
         crypto::{
-            internal,
             ocsp::OcspResponse,
             tests::ocsp::{
                 asn1::{BasicOcspResponse, CertStatus, ResponderId, Response},
@@ -380,6 +377,7 @@ mod tests {
             },
         },
         status_tracker::{LogKind, StatusTracker},
+        utils,
         validation_status::{
             SIGNING_CREDENTIAL_NOT_REVOKED, SIGNING_CREDENTIAL_OCSP_UNKNOWN,
             SIGNING_CREDENTIAL_REVOKED,
@@ -722,7 +720,7 @@ mod tests {
             .unwrap_or_else(|| {
                 basic.tbs_response_data.produced_at.datetime + time::Duration::hours(24)
             });
-        assert!(internal::time::utc_now() > next_update);
+        assert!(utils::time::utc_now() > next_update);
 
         let mut log = StatusTracker::default();
         OcspResponse::from_der_checked(
@@ -1383,8 +1381,8 @@ mod tests {
         let mut sha256 = original;
         sha256.hash_algorithm.oid = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
         sha256.issuer_name_hash =
-            OctetString::new(crate::crypto::hash::sha256(issuer.subject().as_raw())).unwrap();
-        sha256.issuer_key_hash = OctetString::new(crate::crypto::hash::sha256(
+            OctetString::new(crate::utils::hash::sha256(issuer.subject().as_raw())).unwrap();
+        sha256.issuer_key_hash = OctetString::new(crate::utils::hash::sha256(
             &issuer.public_key().subject_public_key.data,
         ))
         .unwrap();
@@ -1485,7 +1483,7 @@ mod tests {
 
         let mut future = basic_response();
         let tomorrow = time::OffsetDateTime::from_unix_timestamp(
-            (internal::time::utc_now() + time::Duration::days(1)).unix_timestamp(),
+            (utils::time::utc_now() + time::Duration::days(1)).unix_timestamp(),
         )
         .unwrap();
         future.tbs_response_data.responses[0].this_update = ocsp_time(tomorrow);
@@ -1596,7 +1594,7 @@ mod tests {
         ] {
             for future in [false, true] {
                 let revoked_at = if future {
-                    internal::time::utc_now() + time::Duration::days(365)
+                    utils::time::utc_now() + time::Duration::days(365)
                 } else {
                     time::macros::datetime!(2023-02-01 00:00:00 UTC)
                 };
@@ -1645,7 +1643,7 @@ mod tests {
     fn matching_good_response_suppresses_earlier_unknown_diagnostics() {
         let mut basic = basic_response();
         basic.tbs_response_data.produced_at =
-            ocsp_time(internal::time::utc_now() - time::Duration::hours(1));
+            ocsp_time(utils::time::utc_now() - time::Duration::hours(1));
         let good = basic.tbs_response_data.responses[0].clone();
         let mut unknown = good.clone();
         unknown.cert_status = CertStatus::Unknown(());
@@ -1704,7 +1702,7 @@ mod tests {
     fn later_good_response_keeps_earlier_revoked_at_but_discards_its_diagnostic() {
         let mut basic = basic_response();
         basic.tbs_response_data.produced_at =
-            ocsp_time(internal::time::utc_now() - time::Duration::hours(1));
+            ocsp_time(utils::time::utc_now() - time::Duration::hours(1));
         let good = basic.tbs_response_data.responses[0].clone();
         let mut revoked = good.clone();
         let revoked_at = time::macros::datetime!(2023-02-01 00:00:00 UTC);

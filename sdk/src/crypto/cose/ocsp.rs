@@ -28,12 +28,12 @@ use crate::{
             validate_cose_tst_info_async, CertificateTrustError, CertificateTrustPolicy, CoseError,
             TrustAnchorType,
         },
-        internal,
         ocsp::{CheckingAcquisitionReply, CheckingAcquisitionRequest, OcspResponse},
     },
     log_item,
     settings::Settings,
     status_tracker::StatusTracker,
+    utils,
     validation_status::{
         self, SIGNING_CREDENTIAL_NOT_REVOKED, SIGNING_CREDENTIAL_OCSP_INACCESSIBLE,
         SIGNING_CREDENTIAL_OCSP_SKIPPED, SIGNING_CREDENTIAL_REVOKED, SIGNING_CREDENTIAL_UNTRUSTED,
@@ -583,7 +583,7 @@ fn issuer_response_authorized(
         return false;
     };
 
-    issuer.is_valid_at(responder_time.unwrap_or_else(internal::time::utc_now))
+    issuer.is_valid_at(responder_time.unwrap_or_else(utils::time::utc_now))
         && ctp
             .check_certificate_trust(
                 signing_chain,
@@ -2672,7 +2672,7 @@ mod tests {
     /// The fixture's "good" response data, re-dated to be valid at the current time.
     fn fresh_basic_response() -> crate::crypto::tests::ocsp::asn1::BasicOcspResponse {
         let now =
-            time::OffsetDateTime::from_unix_timestamp(internal::time::utc_now().unix_timestamp())
+            time::OffsetDateTime::from_unix_timestamp(utils::time::utc_now().unix_timestamp())
                 .unwrap();
         let mut basic = good_basic_response();
         basic.tbs_response_data.produced_at = ocsp_time(now - time::Duration::hours(1));
@@ -3424,7 +3424,7 @@ mod tests {
         let mut basic = good_basic_response();
         let cert = &mut basic.certs.as_mut().unwrap()[0];
         let mut responder = Certificate::from_der(&cert.to_der().unwrap()).unwrap();
-        let now = internal::time::utc_now();
+        let now = utils::time::utc_now();
         responder.tbs_certificate.validity.not_before = x509_cert::time::Time::UtcTime(
             x509_cert::der::asn1::UtcTime::from_system_time(
                 (now - time::Duration::hours(1)).into(),
@@ -3660,7 +3660,7 @@ mod tests {
             .unwrap();
             cert.tbs_certificate.validity.not_after = x509_cert::time::Time::UtcTime(
                 x509_cert::der::asn1::UtcTime::from_system_time(
-                    (internal::time::utc_now() + time::Duration::days(1)).into(),
+                    (utils::time::utc_now() + time::Duration::days(1)).into(),
                 )
                 .unwrap(),
             );

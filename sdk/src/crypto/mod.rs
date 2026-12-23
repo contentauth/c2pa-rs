@@ -14,10 +14,7 @@
 #![deny(missing_docs)]
 
 pub(crate) use contentauth_pki::sdk_compat as asn1;
-pub(crate) mod base64;
 pub mod cose;
-pub(crate) mod hash;
-pub(crate) mod internal;
 pub mod ocsp;
 #[deprecated(
     since = "0.93.0",

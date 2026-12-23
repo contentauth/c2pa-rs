@@ -722,9 +722,9 @@ mod ocsp_reporting_tests {
 
     use super::*;
     #[cfg(feature = "openssl")]
-    use crate::crypto::internal;
-    #[cfg(feature = "openssl")]
     use crate::crypto::tests::ocsp::test_responder::{ocsp_time, TestResponder};
+    #[cfg(feature = "openssl")]
+    use crate::utils;
     use crate::{
         assertions::DataHash,
         cose_validator::{check_ocsp_status, check_ocsp_status_async, get_signing_cert_serial_num},
@@ -1024,7 +1024,7 @@ mod ocsp_reporting_tests {
         let context = context(true);
         let responder = TestResponder::new();
         let mut basic = good_basic_response();
-        let now = internal::time::utc_now().replace_nanosecond(0).unwrap();
+        let now = utils::time::utc_now().replace_nanosecond(0).unwrap();
         basic.tbs_response_data.produced_at = ocsp_time(now - time::Duration::hours(1));
         basic.tbs_response_data.responses[0].this_update =
             ocsp_time(now - time::Duration::hours(1));

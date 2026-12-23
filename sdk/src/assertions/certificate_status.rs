@@ -17,8 +17,8 @@ use serde_bytes::ByteBuf;
 use crate::{
     assertion::{Assertion, AssertionBase, AssertionCbor},
     assertions::labels,
-    crypto::base64,
     error::Result,
+    utils::base64,
 };
 
 /// Helper class to create Certificate Status assertions

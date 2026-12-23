@@ -27,9 +27,11 @@ use crate::{
         AssetIO, AssetPatch, C2paReader, C2paWriter, ObjectLocations, ObjectType, ReadSeek,
         ReadWriteSeek, RemoteManifestUrl, WriteXmp,
     },
-    crypto::base64,
     error::{Error, Result},
-    utils::io_utils::{patch_stream, stream_len, ReaderUtils},
+    utils::{
+        base64,
+        io_utils::{patch_stream, stream_len, ReaderUtils},
+    },
 };
 
 static SUPPORTED_TYPES: [&str; 3] = ["svg", "application/svg+xml", "image/svg+xml"];
@@ -774,10 +776,10 @@ pub mod tests {
     }
     use crate::{
         builder::Builder,
-        crypto::base64,
         settings::signer::SignerSettings,
         store::Store,
         utils::{
+            base64,
             hash_utils::vec_compare,
             io_utils::tempdirectory,
             test::{fixture_path, temp_dir_path, test_context, test_settings},
