@@ -4,3 +4,8 @@ Unmodified fixture from c2pa-org/conformance PR #504, commit
 https://github.com/c2pa-org/conformance/pull/504
 
 Tests isolate ingredient structure validation from historical times and trust roots.
+
+SDK sync/async and C API regressions require the malformed ingredient to remain
+exportable, without fabricated validation results. Ingredient generation remains
+strict. C API export-error contract coverage separately injects an error into the
+shared result conversion; it does not represent a genuine asset export failure.

@@ -43,6 +43,9 @@ async fn malformed_v3_ingredient_results_export_async() {
         .await
         .unwrap();
     let json = reader.to_crjson_value().unwrap();
+    let ingredient = &json["manifests"][0]["assertions"]["c2pa.ingredient.v3"];
+    assert!(ingredient["activeManifest"].is_object(), "{json}");
+    assert!(ingredient.get("validationResults").is_none(), "{json}");
     assert!(
         json["manifests"][0]["validationResults"]["failure"]
             .as_array()

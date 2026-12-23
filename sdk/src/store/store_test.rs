@@ -6796,14 +6796,9 @@ fn build_asset_with_input_to_ingredient(corrupt_hash: bool) -> (&'static str, Ve
     (format, m2_output.get_ref().clone())
 }
 
-// A well-formed `inputTo` ingredient must actually be hash-validated, not
-// skipped. Regression guard for the vuln where `ingredient_checks` did an
-// unconditional `continue` for `Relationship::InputTo`, so the ingredient
-// manifest was never checked against its signed hash. The success code
-// `ingredient.manifest.validated` is only emitted when that check runs.
 #[test]
 fn test_missing_v3_results_are_enclosing_manifest_failures() {
-    use crate::assertion::AssertionBase;
+    use crate::{assertion::AssertionBase, HashedUri};
 
     for relationship in [
         Relationship::ParentOf,
@@ -6860,6 +6855,11 @@ fn test_missing_v3_results_are_enclosing_manifest_failures() {
     }
 }
 
+// A well-formed `inputTo` ingredient must actually be hash-validated, not
+// skipped. Regression guard for the vuln where `ingredient_checks` did an
+// unconditional `continue` for `Relationship::InputTo`, so the ingredient
+// manifest was never checked against its signed hash. The success code
+// `ingredient.manifest.validated` is only emitted when that check runs.
 #[test]
 fn test_input_to_ingredient_is_validated() {
     let context = Context::new();
