@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use x509_parser::{certificate::X509Certificate, prelude::FromDer};
@@ -32,20 +31,17 @@ use crate::{
             cert_chain_from_sign1, parse_cose_sign1, signing_alg_from_sign1,
             signing_time_from_sign1, timestamp_token_bytes_from_sign1,
         },
+        internal,
         time_stamp::tsa_signer_cert_der_from_token,
     },
     error::{Error, Result},
     jumbf::labels::{manifest_label_from_uri, to_absolute_uri, to_assertion_uri},
     reader::Reader,
+    spec_versions::C2PA_VALIDATOR_VERSION,
     status_tracker::StatusTracker,
     validation_results::{IngredientDeltaValidationResult, StatusCodes},
     validation_status::ValidationStatus,
 };
-
-// ── Constants ───────────────────────────────────────────────────────────────
-
-/// Version of the crJSON specification implemented by this exporter.
-const CRJSON_SPEC_VERSION: &str = "2.3.0";
 
 // ── Output types ────────────────────────────────────────────────────────────
 
@@ -303,7 +299,12 @@ impl<'a> CrJsonExporter<'a> {
 
         Ok(CrJsonClaim {
             instance_id: claim.instance_id().to_string(),
-            signature: format!("self#jumbf=/c2pa/{}/c2pa.signature", claim.label()),
+            // crJSON reports the claim as stored, so a relative or wrong signature reference stays
+            // visible. An unbuilt local claim has no reference, so use the one it will get.
+            signature: claim
+                .signature_ref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| claim.signature_uri()),
             claim_generator_info,
             alg: Some(claim.alg().to_string()),
             alg_soft: claim.alg_soft().map(|s| s.to_string()),
@@ -490,7 +491,8 @@ impl<'a> CrJsonExporter<'a> {
                 .and_then(|der| parse_certificate_from_der(der).ok().flatten())
         });
 
-        let ts_time = signing_time_from_sign1(&sign1, data.as_ref(), false).map(|t| t.to_rfc3339());
+        let ts_time = signing_time_from_sign1(&sign1, data.as_ref(), false)
+            .map(internal::time::format_with_offset);
 
         let tsa_cert_info = timestamp_token_bytes_from_sign1(&sign1).and_then(|token_bytes| {
             tsa_signer_cert_der_from_token(&token_bytes)
@@ -528,7 +530,7 @@ impl<'a> CrJsonExporter<'a> {
         let validation_time = vr
             .validation_time()
             .map(String::from)
-            .unwrap_or_else(|| Utc::now().to_rfc3339());
+            .unwrap_or_else(|| internal::time::format_with_offset(internal::time::utc_now()));
 
         if let Some(active_label) = self.reader.active_label() {
             let codes = vr.active_manifest().cloned().unwrap_or_default();
@@ -666,15 +668,17 @@ fn build_manifest_validation_results(
     label: &str,
     validation_map: &HashMap<String, (StatusCodes, String)>,
 ) -> ManifestValidationResults {
-    let (codes, validation_time) = validation_map
-        .get(label)
-        .cloned()
-        .unwrap_or_else(|| (StatusCodes::default(), Utc::now().to_rfc3339()));
+    let (codes, validation_time) = validation_map.get(label).cloned().unwrap_or_else(|| {
+        (
+            StatusCodes::default(),
+            internal::time::format_with_offset(internal::time::utc_now()),
+        )
+    });
     ManifestValidationResults {
         success: codes.success().clone(),
         informational: codes.informational().clone(),
         failure: codes.failure().clone(),
-        spec_version: CRJSON_SPEC_VERSION,
+        spec_version: C2PA_VALIDATOR_VERSION,
         validation_time,
     }
 }
@@ -773,17 +777,13 @@ fn parse_certificate_from_der(der: &[u8]) -> Result<Option<CrJsonCertInfo>> {
     let (_, cert) = X509Certificate::from_der(der).map_err(|_e| Error::CoseInvalidCert)?;
     let not_before = cert.validity().not_before.to_datetime();
     let not_after = cert.validity().not_after.to_datetime();
-    let not_before_chrono: DateTime<Utc> =
-        DateTime::from_timestamp(not_before.unix_timestamp(), 0).ok_or(Error::CoseInvalidCert)?;
-    let not_after_chrono: DateTime<Utc> =
-        DateTime::from_timestamp(not_after.unix_timestamp(), 0).ok_or(Error::CoseInvalidCert)?;
     Ok(Some(CrJsonCertInfo {
         serial_number: Some(format!("{:x}", cert.serial)),
         issuer: Some(extract_dn_components(cert.issuer())?),
         subject: Some(extract_dn_components(cert.subject())?),
         validity: Some(CrJsonValidity {
-            not_before: not_before_chrono.to_rfc3339(),
-            not_after: not_after_chrono.to_rfc3339(),
+            not_before: internal::time::format_with_offset(not_before),
+            not_after: internal::time::format_with_offset(not_after),
         }),
     }))
 }
@@ -1367,6 +1367,69 @@ mod tests {
             has_icon,
             "claim_generator_info should include icon as hashedUriMap (url, hash)"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_claim_signature_reference_empty_and_unsigned() -> Result<()> {
+        let reader = Reader::default();
+        let exporter = CrJsonExporter::new(&reader);
+
+        for version in [1, 2] {
+            let mut unsigned = Claim::new("test", None, version);
+            unsigned.add_claim_generator_info(crate::ClaimGeneratorInfo::new("test"));
+
+            assert_eq!(
+                exporter.build_claim(&unsigned)?.signature,
+                unsigned.signature_uri()
+            );
+
+            let stored = Claim::from_data(unsigned.label(), &unsigned.data()?)?;
+
+            assert_eq!(stored.signature_ref(), Some(""));
+            assert_eq!(exporter.build_claim(&stored)?.signature, "");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_claim_signature_reference_is_reported_as_stored() -> Result<()> {
+        // (fixture, manifest label, claim key, signature reference stored in the claim)
+        let cases = [
+            (
+                include_bytes!("../tests/fixtures/conformance/sig_es256.jpg").as_slice(),
+                "urn:c2pa:sig_es256",
+                "claim.v2",
+                "self#jumbf=c2pa.signature",
+            ),
+            (
+                include_bytes!("../tests/fixtures/XCA.jpg").as_slice(),
+                "",
+                "claim",
+                "self#jumbf=c2pa.signature",
+            ),
+            (
+                include_bytes!("../tests/fixtures/ocsp.jpg").as_slice(),
+                "adobe:urn:uuid:f3a46a78-8103-4e04-9f98-abcf03ebab19",
+                "claim",
+                "self#jumbf=/c2pa/adobe:urn:uuid:f3a46a78-8103-4e04-9f98-abcf03ebab19/c2pa.signature",
+            ),
+        ];
+
+        for (image, label, claim_key, stored) in cases {
+            let reader =
+                Reader::default().with_stream("image/jpeg", std::io::Cursor::new(image))?;
+            let json_value = reader.to_crjson_value()?;
+            let manifests = json_value["manifests"].as_array().unwrap();
+            let manifest = if label.is_empty() {
+                &manifests[0]
+            } else {
+                manifests.iter().find(|m| m["label"] == label).unwrap()
+            };
+            assert_eq!(manifest[claim_key]["signature"].as_str(), Some(stored));
+        }
 
         Ok(())
     }

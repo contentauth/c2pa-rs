@@ -22,9 +22,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    assertion::{AssertionBase, AssertionData},
+    assertion::{AssertionBase, AssertionCbor, AssertionData},
     assertions::{labels, Actions, AssertionMetadata, EmbeddedData, Metadata, SoftwareAgent},
     claim::{ClaimAssertionType, RemoteManifest},
+    crypto::internal,
     dynamic_assertion::PartialClaim,
     error::{Error, Result},
     hashed_uri::HashedUri,
@@ -588,9 +589,13 @@ impl Manifest {
                             };
                         }
                     }
-                    let manifest_assertion = ManifestAssertion::from_assertion(&actions)?
-                        .set_instance(claim_assertion.instance())
-                        .set_created(created);
+                    // Report the actions as stored. `to_assertion` would rewrite a v1 string
+                    // softwareAgent into the form it writes for new assertions.
+                    let value = actions.to_cbor_assertion()?.as_json_object()?;
+                    let manifest_assertion =
+                        ManifestAssertion::new(actions.label().to_owned(), value)
+                            .set_instance(claim_assertion.instance())
+                            .set_created(created);
                     manifest.assertions.push(manifest_assertion);
                 }
                 base if base.starts_with(labels::INGREDIENT) => {
@@ -620,12 +625,27 @@ impl Manifest {
                     manifest.assertions.push(manifest_assertion);
                 } // all other labels that end in .metadata are Metadata assertions
                 label if label.ends_with(".metadata") => {
-                    let metadata = Metadata::from_assertion(assertion)?;
-                    let manifest_assertion = ManifestAssertion::from_assertion(&metadata)?
-                        .set_kind(ManifestAssertionKind::Json)
-                        .set_instance(claim_assertion.instance())
-                        .set_created(created);
-                    manifest.assertions.push(manifest_assertion);
+                    // `Metadata` needs `@context` to map prefixes to IRIs. JSON-LD also
+                    // allows an IRI or an array there, and the assertion may be malformed:
+                    // report such an assertion as it is rather than failing to load the
+                    // manifest.
+                    let manifest_assertion = match Metadata::from_assertion(assertion) {
+                        Ok(metadata) => ManifestAssertion::from_assertion(&metadata)?,
+                        Err(_) => {
+                            ManifestAssertion::new(label.to_owned(), assertion.as_json_object()?)
+                        }
+                    };
+                    // Report the content type the assertion was stored with.
+                    let kind = match assertion.decode_data() {
+                        AssertionData::Json(_) => ManifestAssertionKind::Json,
+                        _ => ManifestAssertionKind::Cbor,
+                    };
+                    manifest.assertions.push(
+                        manifest_assertion
+                            .set_kind(kind)
+                            .set_instance(claim_assertion.instance())
+                            .set_created(created),
+                    );
                 }
                 label
                     if decode_identity_assertions
@@ -707,7 +727,7 @@ impl Manifest {
                 alg: signature_info.alg,
                 issuer: signature_info.issuer_org,
                 common_name: signature_info.common_name,
-                time: signature_info.date.map(|d| d.to_rfc3339()),
+                time: signature_info.date.map(internal::time::format_with_offset),
                 cert_serial_number: signature_info.cert_serial_number.map(|s| s.to_string()),
                 cert_chain: String::from_utf8(signature_info.cert_chain)
                     .map_err(|_e| Error::CoseInvalidCert)?,

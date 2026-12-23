@@ -19,12 +19,14 @@ use std::{
 };
 
 use async_generic::async_generic;
+use zip::ZipArchive;
 
 #[cfg(feature = "fetch_remote_manifests")]
 use crate::settings::SettingsValidate;
 use crate::{
     assertion::AssertionBase,
     assertions::{BmffHash, BoxHash, CollectionHash, DataHash},
+    asset_handlers::zip_io::opc,
     asset_io::{ObjectLocations, ObjectType, ReadSeek, ReadWriteSeek},
     claim::{Claim, ClaimAssetData, RemoteManifest},
     context::{Context, ProgressPhase},
@@ -184,6 +186,7 @@ impl Store {
     }
 
     #[cfg(feature = "file_io")]
+    #[cfg_attr(feature = "unstable_asset_io", allow(dead_code))]
     fn add_merkmap_for_rendition(
         &mut self,
         fragments: &[std::path::PathBuf],
@@ -266,6 +269,7 @@ impl Store {
 
     /// Embed the claims store as jumbf into fragmented assets.
     #[cfg(feature = "file_io")]
+    #[cfg_attr(feature = "unstable_asset_io", allow(dead_code))]
     pub fn save_to_bmff_fragmented<P: AsRef<Path>>(
         &mut self,
         init_paths: &[PathBuf],
@@ -839,67 +843,91 @@ impl Store {
                 ));
             }
 
-            // hash all of the existing files and embed a placeholder central directory hash.
-            // this is okay because adding new file entries does not change the hashes of existing
-            // file entries. when we insert the real manifest we can go back and hash the central directory.
-            let mut new_collection_hash = None;
-            if pc.collection_hash_assertions().is_empty() {
-                let mut placeholder_collection_hash = CollectionHash::new(pc.alg().to_owned());
-                if source_is_intermediate {
+            // declare "[Content_Types].xml" for OPC packages before hashing
+            if !remove_manifests && pc.collection_hash_assertions().is_empty() {
+                let mut added = io_utils::stream_with_fs_fallback(threshold, input_len)?;
+                let changed = if source_is_intermediate {
                     intermediate_stream.rewind()?;
-                    placeholder_collection_hash.gen_zip_uri_hashes(&mut intermediate_stream)?;
+                    let mut archive = ZipArchive::new(&mut intermediate_stream)
+                        .map_err(|err| Error::InvalidAsset(err.to_string()))?;
+                    opc::add_c2pa_content_type(&mut archive, &mut added, threshold)?
                 } else {
                     input_stream.rewind()?;
-                    placeholder_collection_hash.gen_zip_uri_hashes(input_stream)?;
+                    let mut archive = ZipArchive::new(&mut *input_stream)
+                        .map_err(|err| Error::InvalidAsset(err.to_string()))?;
+                    opc::add_c2pa_content_type(&mut archive, &mut added, threshold)?
+                };
+                if changed {
+                    intermediate_stream = added;
+                    source_is_intermediate = true;
                 }
+            }
 
-                placeholder_collection_hash.set_placeholder_zip_central_directory_hash()?;
-                pc.add_assertion(&placeholder_collection_hash)?;
+            // the zip2 crate does not preserve the original file headers when doing raw copies, so
+            // writing the manifest may change the bytes.
+            // see https://github.com/zip-rs/zip2/issues/1346.
+            //
+            // to work around this, we do a first pass with an empty manifest using zip2, hash
+            // all of the files, use placeholder central directory hash, then insert the manifest
+            // and hash the central directory.
+            let needs_hash = pc.collection_hash_assertions().is_empty();
+            if needs_hash && !remove_manifests {
+                let mut rebuilt = io_utils::stream_with_fs_fallback(threshold, input_len)?;
+                let manifest_writer = io_handler
+                    .and_then(|handler| handler.get_writer(format))
+                    .ok_or(Error::UnsupportedType)?;
+                if source_is_intermediate {
+                    intermediate_stream.rewind()?;
+                    manifest_writer.remove_c2pa(&mut intermediate_stream, &mut rebuilt)?;
+                } else {
+                    input_stream.rewind()?;
+                    manifest_writer.remove_c2pa(input_stream, &mut rebuilt)?;
+                }
+                intermediate_stream = rebuilt;
+                source_is_intermediate = true;
+            }
 
-                new_collection_hash = Some(placeholder_collection_hash);
+            let mut new_collection_hash = None;
+            if needs_hash {
+                let mut collection_hash = CollectionHash::new(pc.alg().to_owned());
+                if source_is_intermediate {
+                    intermediate_stream.rewind()?;
+                    collection_hash.gen_zip_uri_hashes(&mut intermediate_stream)?;
+                } else {
+                    input_stream.rewind()?;
+                    collection_hash.gen_zip_uri_hashes(input_stream)?;
+                }
+                collection_hash.set_placeholder_zip_central_directory_hash()?;
+                pc.add_assertion(&collection_hash)?;
+                new_collection_hash = Some(collection_hash);
             }
 
             data = self.to_jumbf_internal(reserve_size)?;
             jumbf_size = data.len();
 
-            // we only need to compute the central directory hash here because everything else is
-            // already hashed in the previous step.
-            if let Some(mut collection_hash) = new_collection_hash {
-                if !remove_manifests {
-                    let mut scratch = io_utils::stream_with_fs_fallback(threshold, input_len)?;
-                    if source_is_intermediate {
-                        intermediate_stream.rewind()?;
-                        io.write_c2pa(format, &mut intermediate_stream, &mut scratch, &data)?;
-                    } else {
-                        input_stream.rewind()?;
-                        io.write_c2pa(format, input_stream, &mut scratch, &data)?;
-                    }
-
-                    scratch.rewind()?;
-                    collection_hash.gen_zip_central_directory_hash(&mut scratch)?;
+            if !remove_manifests {
+                if source_is_intermediate {
+                    intermediate_stream.rewind()?;
+                    io.write_c2pa(format, &mut intermediate_stream, output_stream, &data)?;
                 } else {
-                    if source_is_intermediate {
-                        intermediate_stream.rewind()?;
-                        collection_hash.gen_zip_central_directory_hash(&mut intermediate_stream)?;
-                    } else {
-                        input_stream.rewind()?;
-                        collection_hash.gen_zip_central_directory_hash(input_stream)?;
-                    }
+                    input_stream.rewind()?;
+                    io.write_c2pa(format, input_stream, output_stream, &data)?;
                 }
-
-                let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
-                pc.replace_assertion(collection_hash.to_assertion()?)?;
-            }
-
-            if source_is_intermediate {
+            } else {
                 intermediate_stream.rewind()?;
                 std::io::copy(&mut intermediate_stream, output_stream)?;
-            } else {
-                input_stream.rewind()?;
-                std::io::copy(input_stream, output_stream)?;
             }
 
             context.check_progress(ProgressPhase::Writing, 2, 2)?;
+
+            if let Some(mut collection_hash) = new_collection_hash {
+                let claim = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
+
+                output_stream.rewind()?;
+                collection_hash.gen_zip_central_directory_hash(output_stream)?;
+
+                claim.replace_assertion(collection_hash.to_assertion()?)?;
+            }
         } else {
             // we will not do automatic hashing if we detect a box hash present
             let mut needs_hashing = false;
@@ -1065,7 +1093,9 @@ impl Store {
         let max_response_size = context.settings().verify.max_manifest_response_size;
         context.check_progress(ProgressPhase::FetchingRemoteManifest, 1, 1)?;
 
-        let request = http::Request::get(url).body(Vec::new())?;
+        let request = http::Request::get(url)
+            .extension(crate::http::MaxResponseBodySize(max_response_size))
+            .body(Vec::new())?;
         let response = if _sync {
             context.resolver().http_resolve(request)
         } else {
@@ -1127,13 +1157,19 @@ impl Store {
                     )))
                 }
             }
+            Err(crate::http::HttpResolverError::Cancelled) => Err(Error::OperationCancelled),
+            Err(crate::http::HttpResolverError::ResponseTooLarge) => {
+                Err(Error::RemoteManifestFetch(format!(
+                    "remote manifest exceeds the {max_response_size} byte response size limit"
+                )))
+            }
             Err(err) => Err(Error::RemoteManifestFetch(err.to_string())),
         }
     }
 
     /// Handles remote manifests when file_io/fetch_remote_manifests feature is enabled
     #[async_generic]
-    fn handle_remote_manifest(ext_ref: &str, _context: &Context) -> Result<Vec<u8>> {
+    pub(super) fn handle_remote_manifest(ext_ref: &str, _context: &Context) -> Result<Vec<u8>> {
         // verify provenance path is remote url
         if Store::is_valid_remote_url(ext_ref) {
             #[cfg(feature = "fetch_remote_manifests")]
@@ -1181,8 +1217,10 @@ impl Store {
             Err(Error::JumbfNotFound) => {
                 stream.rewind()?;
                 if let Some(ext_ref) =
-                    crate::utils::xmp_inmemory_utils::XmpInfo::from_source(stream, asset_type)
-                        .provenance
+                    crate::utils::xmp_inmemory_utils::XmpInfo::from_source_with_context(
+                        stream, asset_type, context,
+                    )
+                    .provenance
                 {
                     let jumbf = if _sync {
                         Store::handle_remote_manifest(&ext_ref, context)?
@@ -1225,6 +1263,33 @@ impl Store {
         validation_log: &mut StatusTracker,
         context: &Context,
     ) -> Result<Self> {
+        #[cfg(feature = "unstable_asset_io")]
+        let structure = context
+            .io()
+            .container_handler_for_read(format)
+            .map(|handler| super::store_asset_io::open_structure_for_read(handler, &mut stream))
+            .transpose()
+            .inspect_err(|e| {
+                log_item!("asset", "error loading file", "load_from_asset")
+                    .failure_no_throw(validation_log, e);
+            })?;
+
+        #[cfg(feature = "unstable_asset_io")]
+        if let Some(structure) = structure.as_ref() {
+            return if _sync {
+                Self::from_stream_asset_io(format, &mut stream, structure, validation_log, context)
+            } else {
+                Self::from_stream_asset_io_async(
+                    format,
+                    &mut stream,
+                    structure,
+                    validation_log,
+                    context,
+                )
+                .await
+            };
+        }
+
         let (manifest_bytes, remote_url) = if _sync {
             Store::load_jumbf_from_stream(format, &mut stream, context)
         } else {
@@ -1310,7 +1375,41 @@ impl Store {
         embedded: bool,
     ) -> Result<Self> {
         stream.rewind()?;
+        let mut asset_data = ClaimAssetData::Stream(&mut stream, format);
+        if _sync {
+            Self::from_manifest_data_and_asset(
+                c2pa_data,
+                &mut asset_data,
+                validation_log,
+                context,
+                embedded,
+            )
+        } else {
+            Self::from_manifest_data_and_asset_async(
+                c2pa_data,
+                &mut asset_data,
+                validation_log,
+                context,
+                embedded,
+            )
+            .await
+        }
+    }
 
+    #[async_generic(async_signature(
+        c2pa_data: &[u8],
+        asset_data: &mut ClaimAssetData<'_>,
+        validation_log: &mut StatusTracker,
+        context: &Context,
+        embedded: bool,
+    ))]
+    pub(crate) fn from_manifest_data_and_asset(
+        c2pa_data: &[u8],
+        asset_data: &mut ClaimAssetData<'_>,
+        validation_log: &mut StatusTracker,
+        context: &Context,
+        embedded: bool,
+    ) -> Result<Self> {
         // First we convert the JUMBF into a usable store.
         let mut store = Store::from_jumbf_with_context(c2pa_data, validation_log, context)
             .inspect_err(|e| {
@@ -1320,13 +1419,10 @@ impl Store {
         store.embedded = embedded;
 
         if context.settings().verify.verify_after_reading {
-            stream.rewind()?;
-            let mut asset_data = ClaimAssetData::Stream(&mut stream, format);
             if _sync {
-                Store::verify_store(&store, Some(&mut asset_data), validation_log, context)
+                Store::verify_store(&store, Some(asset_data), validation_log, context)
             } else {
-                Store::verify_store_async(&store, Some(&mut asset_data), validation_log, context)
-                    .await
+                Store::verify_store_async(&store, Some(asset_data), validation_log, context).await
             }?;
         }
         Ok(store)

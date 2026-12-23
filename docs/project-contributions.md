@@ -18,7 +18,7 @@ On macOS, follow these steps:
 > [!NOTE]
 > Only Wasm targets `wasm32-wasip2` and later can use the `file_io` feature.
 
-As of March 2025, `wasm32-wasip2` still requires the nightly toolchain as tracked by this issue: [wasip2 target should not conditionally feature gate stdlib APIs](https://github.com/rust-lang/rust/issues/130323).
+WASI builds and tests use `wasm32-wasip3`, available as a Tier 2 target on stable Rust 1.100.0 and later. Install the target with `rustup target add --toolchain stable wasm32-wasip3`.
 
 `cargo build -p c2pa --release --target wasm32-unknown-unknown --no-default-features --features "rust_native_crypto"`
 
@@ -26,18 +26,18 @@ As of March 2025, `wasm32-wasip2` still requires the nightly toolchain as tracke
 
 Prerequisites:
 - Testing Wasm for the browser (`wasm32-unknown-unknown`) requires [wasm-pack](https://github.com/rustwasm/wasm-pack).
-- Testing WASI Wasm (`wasm32-wasip1` and later) requires [wasmtime](https://github.com/bytecodealliance/wasmtime).
+- Testing WASI Wasm (`wasm32-wasip3`) requires [wasmtime](https://github.com/bytecodealliance/wasmtime) with WASIp3 support. CI uses Wasmtime 51.0.1; use this tested version locally, since 47.0.3 can trap during HTTP requests on WASIp3. Run `make test-wasi` to use the stable toolchain.
 
 ### Example Cargo configuration
 
-This example `.cargo/config.toml` specifies Homebrew Clang, which can build all targets on macOS, not only Wasm. The test runner is set for `wasm32-wasip2`.
+This example `.cargo/config.toml` specifies Homebrew Clang, which can build all targets on macOS, not only Wasm. The test runner is set for `wasm32-wasip3`.
 
 ```
 [env]
 CC = "/opt/homebrew/opt/llvm/bin/clang"
 
-[target.wasm32-wasip2]
-runner = "wasmtime -S cli -S http --dir ."
+[target.wasm32-wasip3]
+runner = "wasmtime -S cli -S http -S p3 --dir ."
 ```
 
 ## Testing
