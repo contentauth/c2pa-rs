@@ -120,6 +120,7 @@ async fn evaluate(
     request: EvidenceRequest,
 ) -> Result<Evaluation, ProtocolError> {
     let expected = request.expected_reply();
+
     host.ask(request, |id, reply| match reply {
         EvidenceReply::Evaluated(evaluation) => Ok(evaluation),
         _ => Err(ProtocolError::ReplyMismatch { id, expected }),
@@ -140,13 +141,17 @@ async fn live(
             }),
         })
         .await?;
+
     let certs = match certs {
         Ok(certs) => certs,
         Err(evaluation) => return Ok(evaluation),
     };
+
     let mut checking = Nested::<_, EvidenceRequest>::new(checking_acquisition(certs, max_requests));
+
     while let Some(operation) = checking.next().await? {
         let expected = operation.kind.expected_reply();
+
         let reply = host
             .ask(
                 EvidenceRequest::Live(operation.kind),
@@ -156,8 +161,10 @@ async fn live(
                 },
             )
             .await?;
+
         checking.fulfill(operation.id, reply)?;
     }
+
     evaluate(host, EvidenceRequest::FinishLive(checking.finish()?)).await
 }
 
@@ -170,9 +177,11 @@ pub(super) fn select_evidence(policy: SelectionPolicy) -> EvidenceWorkflow {
     CoroutineWorkflow::new(move |host| async move {
         let fallback = if policy.fetch_allowed && policy.live_override {
             let result = live(&host, policy.max_requests).await?;
+
             if result.definitive() {
                 return Ok(result);
             }
+
             Some(result)
         } else {
             None
@@ -184,6 +193,7 @@ pub(super) fn select_evidence(policy: SelectionPolicy) -> EvidenceWorkflow {
                 EvidenceRequest::Evaluate(EvidenceSource::CertificateStatus),
             )
             .await?;
+
             if fallback.is_none() || result.definitive() {
                 return Ok(result);
             }
@@ -191,6 +201,7 @@ pub(super) fn select_evidence(policy: SelectionPolicy) -> EvidenceWorkflow {
 
         let staple = evaluate(&host, EvidenceRequest::Evaluate(EvidenceSource::Staple)).await?;
         let has_staple = !matches!(staple.result, Ok(EvidenceOutcome::Missing));
+
         if matches!(
             staple.result,
             Ok(EvidenceOutcome::Good(_) | EvidenceOutcome::Revoked(_))
@@ -205,10 +216,12 @@ pub(super) fn select_evidence(policy: SelectionPolicy) -> EvidenceWorkflow {
                     EvidenceRequest::Evaluate(EvidenceSource::CertificateStatus),
                 )
                 .await?;
+
                 if result.definitive() {
                     return Ok(result);
                 }
             }
+
             return evaluate(&host, EvidenceRequest::Evaluate(EvidenceSource::Skipped)).await;
         }
 
@@ -219,10 +232,12 @@ pub(super) fn select_evidence(policy: SelectionPolicy) -> EvidenceWorkflow {
                     EvidenceRequest::Evaluate(EvidenceSource::CertificateStatus),
                 )
                 .await?;
+
                 if result.definitive() {
                     return Ok(result);
                 }
             }
+
             return Ok(fallback);
         }
 
@@ -234,6 +249,7 @@ pub(super) fn select_evidence(policy: SelectionPolicy) -> EvidenceWorkflow {
             } else {
                 EvidenceSource::Skipped
             };
+
             evaluate(&host, EvidenceRequest::Evaluate(source)).await
         }
     })
@@ -263,13 +279,16 @@ mod tests {
 
     fn evaluation(verdict: Verdict, marker: &'static str) -> Evaluation {
         let mut log = StatusTracker::default();
+
         log_item!("", "source diagnostic", "selection_test")
             .validation_status(marker)
             .informational(&mut log);
+
         // Deliberately contradict the outcome: reporting must not drive selection.
         log_item!("", "unusable response claims good", "selection_test")
             .validation_status(crate::validation_status::SIGNING_CREDENTIAL_NOT_REVOKED)
             .informational(&mut log);
+
         let response = OcspResponse::default();
         let result = match verdict {
             Verdict::Good => Ok(EvidenceOutcome::Good(response)),
@@ -278,6 +297,7 @@ mod tests {
             Verdict::Missing => Ok(EvidenceOutcome::Missing),
             Verdict::Fatal => Err(CoseError::InternalError("fatal evidence error".into())),
         };
+
         Evaluation { result, log }
     }
 
@@ -287,8 +307,10 @@ mod tests {
     ) {
         assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
         let id = workflow.outstanding_requests()[0].id;
+
         assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
         assert_eq!(workflow.outstanding_requests()[0].id, id);
+
         let wrong = if matches!(
             workflow.outstanding_requests()[0].kind,
             EvidenceRequest::PrepareLive
@@ -297,8 +319,10 @@ mod tests {
         } else {
             EvidenceReply::Prepared(Ok(Vec::new()))
         };
+
         assert!(workflow.fulfill(id, wrong).is_err());
         assert_eq!(workflow.outstanding_requests()[0].id, id);
+
         let reply = reply(&workflow.outstanding_requests()[0].kind);
         workflow.fulfill(id, reply).unwrap();
     }
@@ -311,29 +335,39 @@ mod tests {
     ) -> (Evaluation, Vec<&'static str>) {
         let mut workflow = select_evidence(policy);
         let mut trace = Vec::new();
+
         while workflow.advance().unwrap() == Step::AwaitHost {
             assert!(trace.len() < 10);
+
             fulfill(&mut workflow, |request| match request {
                 EvidenceRequest::PrepareLive => {
                     trace.push("prepare");
+
                     EvidenceReply::Prepared(Ok(vec![vec![0]; 3]))
                 }
+
                 EvidenceRequest::FinishLive(CheckingOutcome::RequestLimitReached { .. }) => {
                     trace.push("live");
+
                     EvidenceReply::Evaluated(evaluation(live, "live"))
                 }
+
                 EvidenceRequest::Evaluate(source) => {
                     let (verdict, marker) = match source {
                         EvidenceSource::Staple => (staple, "staple"),
                         EvidenceSource::CertificateStatus => (assertions, "assertions"),
                         EvidenceSource::Skipped => (Verdict::Unusable, "skipped"),
                     };
+
                     trace.push(marker);
+
                     EvidenceReply::Evaluated(evaluation(verdict, marker))
                 }
+
                 request => panic!("unexpected request: {request:?}"),
             });
         }
+
         (workflow.finish().unwrap(), trace)
     }
 
@@ -386,10 +420,13 @@ mod tests {
                 staple,
                 assertions,
             );
+
             assert_eq!(actual, trace);
+
             for marker in ["live", "staple", "assertions", "skipped"] {
                 assert_eq!(selected.log.has_status(marker), marker == winner);
             }
+
             if matches!(live, Fatal) {
                 assert!(selected.result.is_err());
             }
@@ -449,6 +486,7 @@ mod tests {
                 staple,
                 assertions,
             );
+
             assert_eq!(actual, trace);
             assert!(selected.log.has_status(winner));
             assert!(!selected.log.has_status("live"));
@@ -471,29 +509,37 @@ mod tests {
             has_assertions: true,
             max_requests: 1,
         });
+
         let mut progress = 0;
         let mut http_calls = 0;
         let mut checks = Vec::new();
+
         while workflow.advance().unwrap() == Step::AwaitHost {
             fulfill(&mut workflow, |request| match request {
                 EvidenceRequest::PrepareLive => EvidenceReply::Prepared(Ok(chain())),
+
                 EvidenceRequest::Live(CheckingAcquisitionRequest::Acquisition(request)) => {
                     let reply = match request {
                         AcquisitionRequest::Progress { step, total } => {
                             assert_eq!((*step, *total), (1, 1));
                             progress += 1;
+
                             AcquisitionReply::Continue(progress != 1)
                         }
+
                         AcquisitionRequest::HttpGet(_) => {
                             http_calls += 1;
+
                             AcquisitionReply::Http(Ok(http::Response::builder()
                                 .status(200)
                                 .body(vec![1])
                                 .unwrap()))
                         }
                     };
+
                     EvidenceReply::Live(CheckingAcquisitionReply::Acquisition(reply))
                 }
+
                 EvidenceRequest::Live(CheckingAcquisitionRequest::Check(
                     CheckingRequest::Check {
                         subject_index,
@@ -502,17 +548,22 @@ mod tests {
                 )) => {
                     assert_eq!(response, &[1]);
                     checks.push(*subject_index);
+
                     EvidenceReply::Live(CheckingAcquisitionReply::Checked(CheckingReply::Checked {
                         revoked: false,
                     }))
                 }
+
                 EvidenceRequest::FinishLive(outcome) => {
                     assert_eq!(*outcome, CheckingOutcome::LeafChecked);
+
                     EvidenceReply::Evaluated(evaluation(Verdict::Good, "live"))
                 }
+
                 request => panic!("unexpected request: {request:?}"),
             });
         }
+
         assert_eq!(progress, 2);
         assert_eq!(http_calls, 1);
         assert_eq!(checks, [0]);
@@ -532,23 +583,30 @@ mod tests {
                 has_assertions: false,
                 max_requests: limit,
             });
+
             let mut calls = 0;
+
             while workflow.advance().unwrap() == Step::AwaitHost {
                 fulfill(&mut workflow, |request| match request {
                     EvidenceRequest::PrepareLive => EvidenceReply::Prepared(Ok(chain())),
+
                     EvidenceRequest::Live(CheckingAcquisitionRequest::Acquisition(request)) => {
                         let reply = match request {
                             AcquisitionRequest::Progress { .. } => AcquisitionReply::Continue(true),
+
                             AcquisitionRequest::HttpGet(_) => {
                                 calls += 1;
+
                                 AcquisitionReply::Http(Ok(http::Response::builder()
                                     .status(404)
                                     .body(Vec::new())
                                     .unwrap()))
                             }
                         };
+
                         EvidenceReply::Live(CheckingAcquisitionReply::Acquisition(reply))
                     }
+
                     EvidenceRequest::FinishLive(outcome) => {
                         assert_eq!(
                             *outcome,
@@ -558,14 +616,18 @@ mod tests {
                                 _ => CheckingOutcome::LeafUnavailable,
                             }
                         );
+
                         EvidenceReply::Evaluated(evaluation(Verdict::Unusable, "live"))
                     }
+
                     EvidenceRequest::Evaluate(EvidenceSource::Staple) => {
                         EvidenceReply::Evaluated(evaluation(Verdict::Missing, "staple"))
                     }
+
                     request => panic!("unexpected request: {request:?}"),
                 });
             }
+
             assert_eq!(calls, limit);
             assert!(workflow.finish().unwrap().log.has_status("live"));
         }

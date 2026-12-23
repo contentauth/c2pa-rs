@@ -113,6 +113,7 @@ pub(crate) fn check_ocsp_status(
         has_assertions: ocsp_responses.is_some_and(|responses| !responses.is_empty()),
         max_requests: context.settings().verify.max_ocsp_requests,
     });
+
     if _sync {
         drive_evidence(
             workflow,
@@ -139,27 +140,6 @@ pub(crate) fn check_ocsp_status(
     }
 }
 
-/// Processes a list of OCSP responses and validates them.
-/// Retains the first accepted good response, but checks later entries for revocation.
-#[cfg(test)]
-#[async_generic]
-fn process_ocsp_responses(
-    sign1: &CoseSign1,
-    data: &[u8],
-    ctp: &CertificateTrustPolicy,
-    ocsp_response_ders: &[Vec<u8>],
-    tst_info: Option<&TstInfo>,
-    validation_log: &mut StatusTracker,
-    settings: &Settings,
-) -> Result<OcspResponse, CoseError> {
-    let outcome = if _sync {
-        evaluate_responses(sign1, data, ctp, ocsp_response_ders, tst_info, settings)
-    } else {
-        evaluate_responses_async(sign1, data, ctp, ocsp_response_ders, tst_info, settings).await
-    };
-    finish_evaluation(report_embedded(outcome), validation_log)
-}
-
 #[async_generic]
 fn evaluate_responses(
     sign1: &CoseSign1,
@@ -173,6 +153,7 @@ fn evaluate_responses(
 
     for ocsp_response_der in ocsp_response_ders {
         let mut current_validation_log = StatusTracker::default();
+
         let ocsp_response = if _sync {
             evaluate_stapled(
                 sign1,
@@ -195,13 +176,16 @@ fn evaluate_responses(
             )
             .await
         };
+
         match ocsp_response {
             Ok(EvidenceOutcome::Revoked(response)) => {
                 return Ok(EvidenceOutcome::Revoked(response))
             }
+
             Ok(EvidenceOutcome::Good(ocsp_response)) if not_revoked_response.is_none() => {
                 not_revoked_response = Some(ocsp_response);
             }
+
             _ => {}
         }
     }
@@ -221,42 +205,6 @@ pub enum OcspFetchPolicy {
 
     /// Do not connect and ignore OCSP status if not available.
     DoNotFetch,
-}
-
-#[cfg(test)]
-#[async_generic]
-fn check_stapled_ocsp_response(
-    sign1: &CoseSign1,
-    ocsp_response_der: &[u8],
-    data: &[u8],
-    ctp: &CertificateTrustPolicy,
-    tst_info: Option<&TstInfo>,
-    validation_log: &mut StatusTracker,
-    settings: &Settings,
-) -> Result<OcspResponse, CoseError> {
-    let outcome = if _sync {
-        evaluate_stapled(
-            sign1,
-            ocsp_response_der,
-            data,
-            ctp,
-            tst_info,
-            validation_log,
-            settings,
-        )
-    } else {
-        evaluate_stapled_async(
-            sign1,
-            ocsp_response_der,
-            data,
-            ctp,
-            tst_info,
-            validation_log,
-            settings,
-        )
-        .await
-    };
-    outcome.map(EvidenceOutcome::into_response)
 }
 
 #[async_generic]
@@ -302,18 +250,22 @@ fn evaluate_stapled(
     let (tst_info, signing_time) = match time_stamp_info {
         Ok(tstinfo) => {
             let signing_time = tstinfo.gen_time.clone().into();
+
             (Some(tstinfo), Some(signing_time))
         }
+
         Err(_) => (None, None),
     };
 
     // The OCSP response must pertain to the certificate that signed this
     // manifest, so bind it to that signer's certificate chain.
     let signing_cert_chain = certificate_chain_from_sign1_for_sdk(sign1)?;
+
     // Ensure the issuing CA is present (§14.5 lets the x5chain omit it).
     let signing_cert_chain = ocsp_signing_chain(&signing_cert_chain, ctp);
 
     let mut current_validation_log = StatusTracker::default();
+
     let Ok((ocsp_data, status)) = evaluate_response(
         ocsp_response_der,
         &signing_cert_chain,
@@ -337,6 +289,7 @@ fn evaluate_stapled(
 
     // only append usable OCSP responses to validation_log
     validation_log.append(&current_validation_log);
+
     Ok(accepted_outcome(ocsp_data, status))
 }
 
@@ -365,10 +318,12 @@ fn evaluate_response(
     else {
         return Ok((OcspResponse::default(), CheckedStatus::Unusable));
     };
+
     let revoked_at = match status {
         CheckedStatus::Revoked { at } => Some(at),
         _ => None,
     };
+
     let response = OcspResponse::from_evaluation_fields(
         der,
         metadata.next_update,
@@ -376,11 +331,13 @@ fn evaluate_response(
         metadata.responder_certificates,
         metadata.certificate_serial_number,
     );
+
     Ok((response, status))
 }
 
 fn report_embedded(result: Result<EvidenceOutcome, CoseError>) -> Evaluation {
     let mut log = StatusTracker::default();
+
     match &result {
         Ok(EvidenceOutcome::Good(response)) => {
             log_item!(
@@ -394,6 +351,7 @@ fn report_embedded(result: Result<EvidenceOutcome, CoseError>) -> Evaluation {
             .validation_status(SIGNING_CREDENTIAL_NOT_REVOKED)
             .success(&mut log);
         }
+
         Ok(EvidenceOutcome::Revoked(response)) => {
             log_item!(
                 "",
@@ -406,8 +364,10 @@ fn report_embedded(result: Result<EvidenceOutcome, CoseError>) -> Evaluation {
                 CoseError::CertificateTrustError(CertificateTrustError::CertificateNotTrusted),
             );
         }
+
         _ => {}
     }
+
     Evaluation { result, log }
 }
 
@@ -416,10 +376,12 @@ fn finish_evaluation(
     validation_log: &mut StatusTracker,
 ) -> Result<OcspResponse, CoseError> {
     validation_log.append(&evaluation.log);
+
     match evaluation.result? {
         EvidenceOutcome::Revoked(_) => Err(CoseError::CertificateTrustError(
             CertificateTrustError::CertificateNotTrusted,
         )),
+
         outcome => Ok(outcome.into_response()),
     }
 }
@@ -465,6 +427,7 @@ fn ocsp_responder_authorized(
     }
 
     let responder_chain = extend_ocsp_cert_chain(ocsp_certs, signing_chain);
+
     delegated_response_authorized(&responder_chain, signing_chain, ctp, responder_time)
 }
 
@@ -562,6 +525,7 @@ fn extend_ocsp_cert_chain(ocsp_certs: &[Vec<u8>], signing_cert_chain: &[Vec<u8>]
             }
         }
     }
+
     ocsp_certs.to_vec()
 }
 
@@ -577,6 +541,7 @@ fn ocsp_signing_chain(certs: &[Vec<u8>], ctp: &CertificateTrustPolicy) -> Vec<Ve
     let Some(leaf_der) = certs.first() else {
         return certs.to_vec();
     };
+
     let Ok(leaf) = parse_certificate(leaf_der) else {
         return certs.to_vec();
     };
@@ -598,6 +563,7 @@ fn ocsp_signing_chain(certs: &[Vec<u8>], ctp: &CertificateTrustPolicy) -> Vec<Ve
         chain.push(leaf_der.clone());
         chain.push(issuer.certificate_der().to_vec());
         chain.extend_from_slice(&certs[1..]);
+
         return chain;
     }
 
@@ -623,6 +589,7 @@ pub(crate) fn fetch_and_check_ocsp_response(
     context: &crate::context::Context,
 ) -> Result<OcspResponse, CoseError> {
     let workflow = selection::live_only(context.settings().verify.max_ocsp_requests);
+
     if _sync {
         drive_evidence(
             workflow,
@@ -676,7 +643,9 @@ fn drive_evidence(
                     validation_log,
                 );
             }
+
             Step::AwaitHost => {}
+
             step => {
                 return Err(CoseError::InternalError(format!(
                     "unexpected OCSP evidence workflow step: {step:?}"
@@ -687,12 +656,14 @@ fn drive_evidence(
         let operation = workflow.outstanding_requests().first().ok_or_else(|| {
             CoseError::InternalError("OCSP evidence workflow has no host request".into())
         })?;
+
         let id = operation.id;
 
         let reply = match &operation.kind {
             EvidenceRequest::PrepareLive => {
                 let prepared = certificate_chain_from_sign1_for_sdk(sign1).map(|chain| {
                     certs = ocsp_signing_chain(&chain, ctp);
+
                     // Keep the live path's synchronous timestamp validation and its
                     // diagnostic commitment, including in the asynchronous driver.
                     signing_time = match tst_info {
@@ -707,13 +678,16 @@ fn drive_evidence(
                         .ok()
                         .map(|info| info.gen_time.clone().into()),
                     };
+
                     certs.clone()
                 });
+
                 EvidenceReply::Prepared(prepared.map_err(|error| Evaluation {
                     result: Err(error),
                     log: std::mem::take(&mut live_log),
                 }))
             }
+
             EvidenceRequest::Live(CheckingAcquisitionRequest::Acquisition(request)) => {
                 let reply = if _sync {
                     resolve_ocsp_request(request, context)
@@ -723,6 +697,7 @@ fn drive_evidence(
 
                 EvidenceReply::Live(CheckingAcquisitionReply::Acquisition(reply))
             }
+
             EvidenceRequest::Live(CheckingAcquisitionRequest::Check(CheckingRequest::Check {
                 subject_index,
                 response,
@@ -740,6 +715,7 @@ fn drive_evidence(
                         &mut ca_log,
                     )
                 };
+
                 let revoked = matches!(checked, EvidenceOutcome::Revoked(_));
 
                 if *subject_index == 0 {
@@ -750,6 +726,7 @@ fn drive_evidence(
                     revoked,
                 }))
             }
+
             EvidenceRequest::Live(CheckingAcquisitionRequest::Check(CheckingRequest::Fetch {
                 ..
             })) => {
@@ -757,6 +734,7 @@ fn drive_evidence(
                     "composed OCSP workflow exposed an uncomposed fetch".into(),
                 ));
             }
+
             EvidenceRequest::FinishLive(outcome) => {
                 let result = finish_live(
                     *outcome,
@@ -764,15 +742,18 @@ fn drive_evidence(
                     &mut live_log,
                     context.settings().verify.max_ocsp_requests,
                 );
+
                 EvidenceReply::Evaluated(Evaluation {
                     result,
                     log: std::mem::take(&mut live_log),
                 })
             }
+
             EvidenceRequest::Evaluate(source) => {
                 let evaluation = match source {
                     EvidenceSource::CertificateStatus => {
                         let responses = ocsp_responses.map(Vec::as_slice).unwrap_or_default();
+
                         let result = if _sync {
                             evaluate_responses(
                                 sign1,
@@ -793,11 +774,14 @@ fn drive_evidence(
                             )
                             .await
                         };
+
                         report_embedded(result)
                     }
+
                     EvidenceSource::Staple => {
                         let result = if let Some(der) = ocsp_response(sign1) {
                             let mut discarded_log = StatusTracker::default();
+
                             if _sync {
                                 evaluate_stapled(
                                     sign1,
@@ -823,19 +807,24 @@ fn drive_evidence(
                         } else {
                             Ok(EvidenceOutcome::Missing)
                         };
+
                         report_embedded(result)
                     }
+
                     EvidenceSource::Skipped => {
                         let mut log = StatusTracker::default();
+
                         log_item!("", "OCSP fetching skipped", "check_ocsp_status")
                             .validation_status(SIGNING_CREDENTIAL_OCSP_SKIPPED)
                             .informational(&mut log);
+
                         Evaluation {
                             result: Ok(EvidenceOutcome::Unusable(OcspResponse::default())),
                             log,
                         }
                     }
                 };
+
                 EvidenceReply::Evaluated(evaluation)
             }
         };
@@ -866,6 +855,7 @@ fn finish_live(
 
             return Ok(EvidenceOutcome::Unusable(OcspResponse::default()));
         }
+
         CheckingOutcome::IssuerRevoked { .. } => {
             log_item!("", "issuing CA revoked", "fetch_and_check_ocsp_response")
                 .validation_status(SIGNING_CREDENTIAL_UNTRUSTED)
@@ -875,6 +865,7 @@ fn finish_live(
                 CertificateTrustError::CertificateNotTrusted,
             ));
         }
+
         CheckingOutcome::LeafUnavailable => {
             log_item!(
                 "",
@@ -886,33 +877,11 @@ fn finish_live(
 
             return Ok(EvidenceOutcome::Unusable(OcspResponse::default()));
         }
+
         CheckingOutcome::LeafChecked => {}
     }
 
     Ok(leaf)
-}
-
-/// Validate a fetched OCSP response for the certificate identified by
-/// `subject_chain[0]` (with `subject_chain[1]` its issuer), completing the
-/// responder's path from `subject_chain`. Returns the parsed response only if the
-/// responder is authorized (RFC 6960 section 3.2); status codes are appended to
-/// `validation_log` only on that acceptance.
-#[cfg(test)]
-fn validate_fetched_ocsp(
-    ocsp_response_der: &[u8],
-    subject_chain: &[Vec<u8>],
-    ctp: &CertificateTrustPolicy,
-    signing_time: Option<time::OffsetDateTime>,
-    validation_log: &mut StatusTracker,
-) -> OcspResponse {
-    evaluate_fetched(
-        ocsp_response_der,
-        subject_chain,
-        ctp,
-        signing_time,
-        validation_log,
-    )
-    .into_response()
 }
 
 fn evaluate_fetched(
@@ -952,6 +921,7 @@ fn evaluate_fetched(
 
     // Only append usable OCSP responses to validation_log.
     validation_log.append(&current_validation_log);
+
     accepted_outcome(ocsp_data, status)
 }
 
@@ -1012,6 +982,85 @@ mod tests {
         },
         Reader, ValidationState,
     };
+
+    /// Processes a list of OCSP responses and validates them.
+    /// Retains the first accepted good response, but checks later entries for revocation.
+    #[async_generic]
+    fn process_ocsp_responses(
+        sign1: &CoseSign1,
+        data: &[u8],
+        ctp: &CertificateTrustPolicy,
+        ocsp_response_ders: &[Vec<u8>],
+        tst_info: Option<&TstInfo>,
+        validation_log: &mut StatusTracker,
+        settings: &Settings,
+    ) -> Result<OcspResponse, CoseError> {
+        let outcome = if _sync {
+            evaluate_responses(sign1, data, ctp, ocsp_response_ders, tst_info, settings)
+        } else {
+            evaluate_responses_async(sign1, data, ctp, ocsp_response_ders, tst_info, settings).await
+        };
+
+        finish_evaluation(report_embedded(outcome), validation_log)
+    }
+
+    #[async_generic]
+    fn check_stapled_ocsp_response(
+        sign1: &CoseSign1,
+        ocsp_response_der: &[u8],
+        data: &[u8],
+        ctp: &CertificateTrustPolicy,
+        tst_info: Option<&TstInfo>,
+        validation_log: &mut StatusTracker,
+        settings: &Settings,
+    ) -> Result<OcspResponse, CoseError> {
+        let outcome = if _sync {
+            evaluate_stapled(
+                sign1,
+                ocsp_response_der,
+                data,
+                ctp,
+                tst_info,
+                validation_log,
+                settings,
+            )
+        } else {
+            evaluate_stapled_async(
+                sign1,
+                ocsp_response_der,
+                data,
+                ctp,
+                tst_info,
+                validation_log,
+                settings,
+            )
+            .await
+        };
+
+        outcome.map(EvidenceOutcome::into_response)
+    }
+
+    /// Validate a fetched OCSP response for the certificate identified by
+    /// `subject_chain[0]` (with `subject_chain[1]` its issuer), completing the
+    /// responder's path from `subject_chain`. Returns the parsed response only if the
+    /// responder is authorized (RFC 6960 section 3.2); status codes are appended to
+    /// `validation_log` only on that acceptance.
+    fn validate_fetched_ocsp(
+        ocsp_response_der: &[u8],
+        subject_chain: &[Vec<u8>],
+        ctp: &CertificateTrustPolicy,
+        signing_time: Option<time::OffsetDateTime>,
+        validation_log: &mut StatusTracker,
+    ) -> OcspResponse {
+        evaluate_fetched(
+            ocsp_response_der,
+            subject_chain,
+            ctp,
+            signing_time,
+            validation_log,
+        )
+        .into_response()
+    }
 
     // es256.pub is a two-certificate chain: [signing leaf, intermediate CA]
     fn leaf_and_intermediate() -> Vec<Vec<u8>> {
@@ -2801,6 +2850,7 @@ mod tests {
         let revoked = current_issuer_response(&responder, false, true);
         let sign1 = sign1_with_x5chain(&responder.chain);
         let context = Context::new();
+
         for responses in [
             vec![good.clone(), revoked.clone()],
             vec![revoked.clone(), good.clone()],
@@ -2816,6 +2866,7 @@ mod tests {
                 &mut log,
                 &context,
             );
+
             assert!(matches!(
                 result,
                 Err(CoseError::CertificateTrustError(
@@ -2833,10 +2884,12 @@ mod tests {
         let revoked = current_issuer_response(&responder, false, true);
         let sign1 = sign1_with_x5chain(&responder.chain);
         let settings = Settings::new();
+
         for (der, expected_revoked) in [(good, false), (revoked, true)] {
             let (_, status) =
                 evaluate_response(&der, &responder.chain, None, &mut StatusTracker::default())
                     .unwrap();
+
             assert_eq!(
                 matches!(status, CheckedStatus::Revoked { .. }),
                 expected_revoked
@@ -2845,6 +2898,7 @@ mod tests {
 
             let mut log = StatusTracker::default();
             let outcome = evaluate_fetched(&der, &responder.chain, &ctp, None, &mut log);
+
             assert!(matches!(
                 (status, outcome),
                 (CheckedStatus::Good, EvidenceOutcome::Good(_))
@@ -2852,6 +2906,7 @@ mod tests {
             ));
 
             let untrusted = CertificateTrustPolicy::new();
+
             for fetched in [false, true] {
                 let mut log = StatusTracker::default();
                 let outcome = if fetched {
@@ -2862,6 +2917,7 @@ mod tests {
                     )
                     .unwrap()
                 };
+
                 assert!(matches!(outcome, EvidenceOutcome::Unusable(_)));
                 assert!(!log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
                 assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));

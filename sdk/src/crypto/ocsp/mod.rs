@@ -424,9 +424,11 @@ pub(crate) mod tests {
         let issuer_der = certs.get(subject_index + 1)?;
         let cert = parse_certificate(subject_der).ok()?;
         let responders = cert.ocsp_responder_uris().ok()?;
+
         let request_str = crate::utils::base64::encode(
             &contentauth_pki::ocsp::request_der(subject_der, issuer_der).ok()?,
         );
+
         let requests: Vec<_> = responders
             .into_iter()
             .filter_map(|responder| {
@@ -436,6 +438,7 @@ pub(crate) mod tests {
                 })
             })
             .collect();
+
         if requests.is_empty() {
             None
         } else {
@@ -456,6 +459,7 @@ pub(crate) mod tests {
         };
 
         struct Resolver(Vec<u8>);
+
         impl SyncHttpResolver for Resolver {
             fn http_resolve(
                 &self,
@@ -472,11 +476,13 @@ pub(crate) mod tests {
         let now =
             time::OffsetDateTime::from_unix_timestamp(utils::time::utc_now().unix_timestamp())
                 .unwrap();
+
         let mut basic = responder.basic_response(false);
         basic.tbs_response_data.produced_at = ocsp_time(now - time::Duration::hours(1));
         let good = &mut basic.tbs_response_data.responses[0];
         good.this_update = ocsp_time(now - time::Duration::hours(1));
         good.next_update = Some(ocsp_time(now + time::Duration::hours(1)));
+
         let mut revoked = good.clone();
         let at = now - time::Duration::hours(2);
         revoked.cert_status = CertStatus::Revoked(crate::crypto::tests::ocsp::asn1::RevokedInfo {
@@ -484,10 +490,12 @@ pub(crate) mod tests {
             revocation_reason: None,
         });
         basic.tbs_response_data.responses.insert(0, revoked);
+
         let der = responder.sign(basic);
         let mut log = StatusTracker::default();
         let parsed =
             OcspResponse::from_der_checked_at(&der, &responder.chain, None, now, &mut log).unwrap();
+
         assert_eq!(parsed.revoked_at, Some(at));
         assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
         assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
@@ -500,6 +508,7 @@ pub(crate) mod tests {
             None,
         )
         .unwrap();
+
         let sign1 = CoseSign1 {
             protected: ProtectedHeader::default(),
             unprotected: Header {
@@ -512,6 +521,7 @@ pub(crate) mod tests {
             payload: None,
             signature: Vec::new(),
         };
+
         let context = Context::new().with_resolver(Resolver(der.clone()));
         let policy: crate::pki::ocsp::OcspFetchPolicy = OcspFetchPolicy::FetchAllowed;
         let mut legacy_log = StatusTracker::default();
@@ -526,6 +536,7 @@ pub(crate) mod tests {
             &context,
         )
         .unwrap();
+
         let mut core_log = StatusTracker::default();
         let core = crate::pki::ocsp::check_ocsp_status(
             &sign1,
@@ -538,6 +549,7 @@ pub(crate) mod tests {
             &context,
         )
         .unwrap();
+
         assert_eq!(legacy.ocsp_der, der);
         assert_eq!(legacy.revoked_at, None);
         assert_eq!(core.ocsp_der, legacy.ocsp_der);

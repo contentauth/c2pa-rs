@@ -66,6 +66,7 @@ pub(super) fn evaluate(
 
     let verified = match contentauth_pki::sdk_compat::verify_ocsp_signature(parsed, signing_chain) {
         Ok(verified) => verified,
+
         Err(VerificationError::MissingIssuer | VerificationError::UnauthenticatedResponse) => {
             return Ok(None);
         }
@@ -132,6 +133,7 @@ pub(super) fn evaluate(
                         time.unix_timestamp() <= expires
                             || time.unix_timestamp() < this_update.unix_timestamp()
                     }
+
                     None => now.unix_timestamp() <= expires,
                 };
 
@@ -153,9 +155,11 @@ pub(super) fn evaluate(
                         signing_time.unwrap_or(now).unix_timestamp()
                             < revocation_time.unix_timestamp()
                     }
+
                     Some(_) => signing_time.is_some_and(|time| {
                         time.unix_timestamp() < revocation_time.unix_timestamp()
                     }),
+
                     None => false,
                 };
 

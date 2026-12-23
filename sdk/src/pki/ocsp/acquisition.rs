@@ -97,9 +97,11 @@ impl Request for CheckingAcquisitionRequest {
             (Self::Acquisition(request), CheckingAcquisitionReply::Acquisition(reply)) => {
                 request.accepts(reply)
             }
+
             (Self::Check(request), CheckingAcquisitionReply::Checked(reply)) => {
                 request.accepts(reply)
             }
+
             _ => false,
         }
     }
@@ -110,10 +112,12 @@ fn prepare_ocsp_acquisition(
     subject_index: usize,
 ) -> Option<AcquisitionWorkflow> {
     let subject = parse_certificate(certs.get(subject_index)?).ok()?;
+
     match acquire(&subject, certs.get(subject_index + 1)?) {
         Ok(workflow) => Some(workflow),
         Err(error) => {
             log::debug!("Could not prepare OCSP acquisition: {error}");
+
             None
         }
     }
@@ -125,6 +129,7 @@ async fn acquire_for_checking(
     remaining_requests: &mut usize,
 ) -> Result<Option<Vec<u8>>, AcquisitionError> {
     let mut acquisition = Nested::<_, CheckingAcquisitionRequest>::new(workflow);
+
     while let Some(operation) = acquisition.next().await? {
         let reply = if matches!(operation.kind, AcquisitionRequest::HttpGet(_))
             && *remaining_requests == 0
@@ -145,6 +150,7 @@ async fn acquire_for_checking(
             )
             .await?
         };
+
         acquisition.fulfill(operation.id, reply)?;
     }
 
@@ -157,6 +163,7 @@ pub(crate) fn checking_acquisition(
 ) -> CoroutineWorkflow<CheckingAcquisitionRequest, CheckingOutcome, ProtocolError> {
     CoroutineWorkflow::new(move |host| async move {
         let mut checking = Nested::<_, CheckingAcquisitionRequest>::new(check_chain(&certs));
+
         while let Some(operation) = checking.next().await? {
             let reply = match operation.kind {
                 CheckingRequest::Fetch { subject_index } => {
@@ -174,12 +181,16 @@ pub(crate) fn checking_acquisition(
                             Err(AcquisitionError::RequestLimitReached) => {
                                 CheckingReply::RequestLimitReached
                             }
+
                             Err(AcquisitionError::Protocol(error)) => {
                                 log::error!("OCSP acquisition workflow failed: {error}");
+
                                 return Err(error);
                             }
+
                             Err(error) => {
                                 log::error!("OCSP acquisition workflow failed: {error}");
+
                                 CheckingReply::Fetched(None)
                             }
                         }
@@ -190,6 +201,7 @@ pub(crate) fn checking_acquisition(
                 request @ CheckingRequest::Check { .. } => {
                     host.set_phase("CheckingOCSP");
                     let expected = request.expected_reply();
+
                     host.ask(
                         CheckingAcquisitionRequest::Check(request),
                         |id, reply| match reply {
@@ -200,6 +212,7 @@ pub(crate) fn checking_acquisition(
                     .await?
                 }
             };
+
             checking.fulfill(operation.id, reply)?;
         }
 
@@ -218,8 +231,10 @@ pub(crate) fn resolve_ocsp_request(
                 .check_progress(ProgressPhase::FetchingOCSP, *step, *total)
                 .is_ok(),
         ),
+
         AcquisitionRequest::HttpGet(request) => {
             let mut request = request.clone();
+
             request
                 .extensions_mut()
                 .insert(MaxResponseBodySize(MAX_OCSP_RESPONSE_SIZE as u64));
@@ -232,6 +247,7 @@ pub(crate) fn resolve_ocsp_request(
 
             let response = response.and_then(|response| {
                 let (parts, body) = response.into_parts();
+
                 let bytes = if parts.status == 200 {
                     read_ocsp_response(body)?
                 } else {
@@ -251,6 +267,7 @@ pub(crate) fn resolve_ocsp_request(
                 }
                 error => {
                     log::debug!("Could not fetch OCSP response: {error}");
+
                     FetchFailure::Transport
                 }
             }))
@@ -309,8 +326,10 @@ mod tests {
             while workflow.advance().unwrap() == Step::AwaitHost {
                 let operation = &workflow.outstanding_requests()[0];
                 let id = operation.id;
+
                 let reply = match &operation.kind {
                     AcquisitionRequest::Progress { .. } => AcquisitionReply::Continue(true),
+
                     AcquisitionRequest::HttpGet(request) => {
                         actual_urls.push(request.uri().to_string());
 
@@ -333,6 +352,7 @@ mod tests {
             .map_while(|request| request.url.join(&request.request_str).ok())
             .map(|url| url.to_string())
             .collect();
+
         assert_eq!(actual_urls, expected_urls);
 
         expected
@@ -362,6 +382,7 @@ mod tests {
             Ok(response) => response,
             Err(_) => {
                 log::debug!("OCSP acquisition stopped at the configured request limit");
+
                 None
             }
         }
@@ -401,22 +422,28 @@ mod tests {
                         Ok(response) => Ok(response.map(|response| response.into_der())),
                         Err(error) => {
                             log::error!("OCSP acquisition workflow failed: {error}");
+
                             Ok(None)
                         }
                     };
                 }
+
                 Ok(Step::AwaitHost) => {}
+
                 Err(AcquisitionError::RequestLimitReached) => {
                     return Err(OcspRequestLimitReached);
                 }
+
                 result => {
                     log::error!("Unexpected OCSP acquisition workflow step: {result:?}");
+
                     return Ok(None);
                 }
             }
 
             let Some(operation) = workflow.outstanding_requests().first() else {
                 log::error!("OCSP acquisition workflow has no host request");
+
                 return Ok(None);
             };
 
@@ -439,6 +466,7 @@ mod tests {
 
             if let Err(error) = workflow.fulfill(id, reply) {
                 log::error!("Could not fulfill OCSP acquisition request: {error}");
+
                 return Ok(None);
             }
         }
