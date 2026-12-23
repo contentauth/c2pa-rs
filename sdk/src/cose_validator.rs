@@ -33,12 +33,15 @@ use crate::{
             signing_algorithm_from_sign1_for_sdk,
             signing_time_from_sign1_for_sdk as signing_time_from_sign1,
             signing_time_from_sign1_for_sdk_async as signing_time_from_sign1_async,
-            validate_cose_tst_info, validate_cose_tst_info_async, CertificateTrustPolicy, Verifier,
+            validate_cose_tst_info, validate_cose_tst_info_async, Verifier,
         },
         ocsp::OcspResponse,
     },
     error::{Error, Result},
-    pki::{ocsp::OcspFetchPolicy, x509::CertificateInfo},
+    pki::{
+        ocsp::OcspFetchPolicy,
+        x509::{CertificateInfo, CertificateTrustPolicy},
+    },
     settings::Settings,
     status_tracker::StatusTracker,
 };
@@ -291,9 +294,9 @@ pub mod tests {
     use crate::{
         crypto::{
             cert_chain_pem_to_der,
-            cose::{cose_reserve_size, sign, CertificateProfileError, TimeStampStorage},
+            cose::{cose_reserve_size, sign, TimeStampStorage},
         },
-        pki::cose::RawSignerCoseSigner,
+        pki::{cose::RawSignerCoseSigner, x509::CertificateProfileError},
         settings::Settings,
         status_tracker::StatusTracker,
         utils::test_signer::test_signer,
@@ -411,7 +414,7 @@ pub mod tests {
                         // CAWG still uses the shared identity profile, not the claim-role gate.
                         let identity = Verifier::VerifyTrustPolicyFor(
                             Cow::Borrowed(&policy),
-                            crate::crypto::cose::TrustAnchorType::CAWG,
+                            crate::pki::x509::TrustAnchorType::CAWG,
                         );
 
                         let mut log = StatusTracker::default();

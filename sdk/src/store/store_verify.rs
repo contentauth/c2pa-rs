@@ -19,6 +19,7 @@ use std::{
 use async_generic::async_generic;
 
 use super::store_core::MAX_INGREDIENT_DEPTH;
+use crate::pki::x509::CertificateTrustPolicy;
 #[allow(
     deprecated,
     reason = "Retain COSE verification before reusing CAWG timestamps."
@@ -33,7 +34,7 @@ use crate::{
         asn1::rfc3161::TstInfo,
         cose::{
             certificate_chain_from_sign1_for_sdk, trusted_cawg_timestamp,
-            trusted_cawg_timestamp_token, CertificateTrustPolicy, Verifier,
+            trusted_cawg_timestamp_token, Verifier,
         },
         ocsp::OcspResponse,
     },

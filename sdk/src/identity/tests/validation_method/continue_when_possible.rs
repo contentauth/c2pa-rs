@@ -21,8 +21,9 @@ use c2pa_macros::c2pa_test_async;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use crate::{
-    crypto::cose::{CertificateTrustPolicy, TrustAnchorType, Verifier},
+    crypto::cose::Verifier,
     identity::{x509::X509SignatureVerifier, IdentityAssertion},
+    pki::x509::{CertificateTrustPolicy, TrustAnchorType},
     status_tracker::{LogKind, StatusTracker},
     validation_status::{CAWG_X509_CREDENTIAL_UNTRUSTED, CAWG_X509_SIGNATURE_VALIDATED},
     SigningAlg,

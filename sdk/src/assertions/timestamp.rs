@@ -21,8 +21,8 @@ use crate::{
     assertion::{Assertion, AssertionBase, AssertionCbor},
     assertions::labels,
     context::Context,
-    crypto::cose::CertificateTrustPolicy,
     error::Result,
+    pki::x509::CertificateTrustPolicy,
     status_tracker::StatusTracker,
     Error,
 };

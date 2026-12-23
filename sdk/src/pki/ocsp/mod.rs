@@ -50,12 +50,12 @@ use crate::{
         asn1::rfc3161::TstInfo,
         cose::{
             certificate_chain_from_sign1_for_sdk, validate_cose_tst_info,
-            validate_cose_tst_info_async, CertificateTrustError, CertificateTrustPolicy, CoseError,
-            TrustAnchorType,
+            validate_cose_tst_info_async, CoseError,
         },
         ocsp::OcspResponse,
     },
     log_item,
+    pki::x509::{CertificateTrustError, CertificateTrustPolicy, TrustAnchorType},
     settings::Settings,
     status_tracker::StatusTracker,
     utils,
@@ -414,9 +414,9 @@ fn ocsp_responder_authorized(
     }
 
     // Only delegated responders require the OCSP signing EKU.
-    if crate::crypto::cose::CertificateRole::DelegatedOcspResponder
+    if crate::pki::x509::CertificateRole::DelegatedOcspResponder
         .check_profile(
-            crate::crypto::cose::CertificateInput::Der(first_cert),
+            crate::pki::x509::CertificateInput::Der(first_cert),
             &CertificateTrustPolicy::new(),
             profile_log,
             responder_tst_info,
@@ -963,16 +963,14 @@ mod tests {
         crypto::{
             asn1::{rfc3161::MessageImprint, AlgorithmIdentifier, GeneralizedTime},
             cert_chain_pem_to_der,
-            cose::{
-                parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateTrustPolicy,
-                TrustAnchorType,
-            },
+            cose::parse_cose_sign1_for_sdk as parse_cose_sign1,
             ocsp::OcspResponse,
             tests::ocsp::test_responder::{
                 encode_response, good_basic_response, ocsp_time, IssuerResponder,
             },
         },
         http::{AsyncHttpResolver, HttpResolverError, SyncHttpResolver},
+        pki::x509::{CertificateTrustPolicy, TrustAnchorType},
         settings::Settings,
         status_tracker::StatusTracker,
         store::Store,
@@ -2790,7 +2788,7 @@ mod tests {
         ctp.add_trust_anchors(
             &pem::encode(&pem::Pem::new("CERTIFICATE", responder.chain[1].clone())).into_bytes(),
             "https://c2pa-rs/test",
-            crate::crypto::cose::TrustAnchorType::Manifest,
+            crate::pki::x509::TrustAnchorType::Manifest,
             None,
         )
         .unwrap();
@@ -3217,7 +3215,7 @@ mod tests {
             ctp.add_trust_anchors(
                 pem::encode(&pem::Pem::new("CERTIFICATE", chain[1].clone())).as_bytes(),
                 "https://c2pa-rs/test",
-                crate::crypto::cose::TrustAnchorType::Manifest,
+                crate::pki::x509::TrustAnchorType::Manifest,
                 None,
             )
             .unwrap();
@@ -3290,7 +3288,7 @@ mod tests {
         ctp.add_trust_anchors(
             pem::encode(&pem::Pem::new("CERTIFICATE", responder.chain[1].clone())).as_bytes(),
             "https://c2pa-rs/test",
-            crate::crypto::cose::TrustAnchorType::Manifest,
+            crate::pki::x509::TrustAnchorType::Manifest,
             None,
         )
         .unwrap();

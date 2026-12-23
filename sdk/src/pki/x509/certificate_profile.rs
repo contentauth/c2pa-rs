@@ -21,10 +21,8 @@ use contentauth_pki::x509::{
 use web_time::SystemTime;
 
 use crate::{
-    crypto::{asn1::rfc3161::TstInfo, cose::CertificateTrustPolicy},
-    log_item,
-    status_tracker::StatusTracker,
-    validation_results::validation_codes::*,
+    crypto::asn1::rfc3161::TstInfo, log_item, pki::x509::CertificateTrustPolicy,
+    status_tracker::StatusTracker, validation_results::validation_codes::*,
 };
 
 /// One authoritative certificate input; DER decoding remains lazy.
@@ -211,7 +209,7 @@ mod tests {
 
     use super::CertificateInput;
     use crate::{
-        crypto::cose::CertificateTrustPolicy,
+        pki::x509::CertificateTrustPolicy,
         status_tracker::StatusTracker,
         utils::ephemeral_cert::generate_ephemeral_chain,
         validation_results::validation_codes::{
@@ -290,15 +288,19 @@ mod tests {
             let mut log = StatusTracker::default();
 
             let result = if claim_role {
-                crate::crypto::cose::certificate_profile::CertificateRole::ClaimSigner
-                    .check_profile(CertificateInput::Der(&der), &policy, &mut log, None)
+                crate::pki::x509::CertificateRole::ClaimSigner.check_profile(
+                    CertificateInput::Der(&der),
+                    &policy,
+                    &mut log,
+                    None,
+                )
             } else {
                 policy.check_profile(CertificateInput::Der(&der), &mut log, None, true)
             };
 
             assert_eq!(
                 result,
-                Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate)
+                Err(crate::pki::x509::CertificateProfileError::InvalidCertificate)
             );
 
             assert_eq!(log.logged_items().len(), 1);
@@ -732,8 +734,13 @@ mod tests {
         let mut validation_log = StatusTracker::default();
 
         assert_eq!(
-            ctp.check_profile(CertificateInput::Der(&DerEncode::to_der(&cert).unwrap()), &mut validation_log, None, true),
-            Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate)
+            ctp.check_profile(
+                CertificateInput::Der(&DerEncode::to_der(&cert).unwrap()),
+                &mut validation_log,
+                None,
+                true
+            ),
+            Err(crate::pki::x509::CertificateProfileError::InvalidCertificate)
         );
 
         let item = &validation_log.logged_items()[0];
@@ -791,7 +798,7 @@ mod tests {
 
     fn assert_profile_error(
         cert: &Certificate,
-        expected: crate::crypto::cose::certificate_profile::CertificateProfileError,
+        expected: crate::pki::x509::CertificateProfileError,
     ) {
         // These mutations test profile validation, not certificate signature verification.
         let der = DerEncode::to_der(cert).unwrap();
@@ -812,8 +819,13 @@ mod tests {
         let mut log = StatusTracker::default();
 
         assert_eq!(
-            CertificateTrustPolicy::default().check_profile(CertificateInput::Der(b"invalid DER"), &mut log, None, true),
-            Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate)
+            CertificateTrustPolicy::default().check_profile(
+                CertificateInput::Der(b"invalid DER"),
+                &mut log,
+                None,
+                true
+            ),
+            Err(crate::pki::x509::CertificateProfileError::InvalidCertificate)
         );
 
         assert!(log.has_status(SIGNING_CREDENTIAL_INVALID));
@@ -823,7 +835,7 @@ mod tests {
 
         assert_profile_error(
             &cert,
-            crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificateVersion,
+            crate::pki::x509::CertificateProfileError::InvalidCertificateVersion,
         );
 
         let mut cert = profile_cert();
@@ -832,7 +844,7 @@ mod tests {
 
         assert_profile_error(
             &cert,
-            crate::crypto::cose::certificate_profile::CertificateProfileError::UnsupportedAlgorithm,
+            crate::pki::x509::CertificateProfileError::UnsupportedAlgorithm,
         );
 
         for issuer in [false, true] {
@@ -844,7 +856,10 @@ mod tests {
                 cert.tbs_certificate.subject_unique_id = Some(BitString::from_bytes(&[1]).unwrap());
             }
 
-            assert_profile_error(&cert, crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate);
+            assert_profile_error(
+                &cert,
+                crate::pki::x509::CertificateProfileError::InvalidCertificate,
+            );
         }
 
         for parameters in [
@@ -860,7 +875,10 @@ mod tests {
                     parameters,
                 };
 
-            assert_profile_error(&cert, crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate);
+            assert_profile_error(
+                &cert,
+                crate::pki::x509::CertificateProfileError::InvalidCertificate,
+            );
         }
     }
 
@@ -886,7 +904,10 @@ mod tests {
                 DerEncode::to_der(&ekus).unwrap(),
             );
 
-            assert_profile_error(&cert, crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate);
+            assert_profile_error(
+                &cert,
+                crate::pki::x509::CertificateProfileError::InvalidCertificate,
+            );
         }
 
         for removed in [&[2, 5, 29, 35][..], &[2, 5, 29, 15], &[2, 5, 29, 37]] {
@@ -898,14 +919,20 @@ mod tests {
                 .unwrap()
                 .retain(|e| e.extn_id != oid(removed));
 
-            assert_profile_error(&cert, crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate);
+            assert_profile_error(
+                &cert,
+                crate::pki::x509::CertificateProfileError::InvalidCertificate,
+            );
         }
 
         for usage in [vec![3, 2, 2, 0x84], vec![3, 2, 0, 0]] {
             let mut cert = profile_cert();
             extension(&mut cert, &[2, 5, 29, 15], usage);
 
-            assert_profile_error(&cert, crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate);
+            assert_profile_error(
+                &cert,
+                crate::pki::x509::CertificateProfileError::InvalidCertificate,
+            );
         }
 
         for critical in [false, true] {
@@ -950,7 +977,7 @@ mod tests {
                 None,
                 true
             ),
-            Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidEku)
+            Err(crate::pki::x509::CertificateProfileError::InvalidEku)
         );
 
         assert!(log.has_status(SIGNING_CREDENTIAL_INVALID));
@@ -975,7 +1002,7 @@ mod tests {
 
         assert_eq!(
             ctp.check_profile(CertificateInput::Der(&der), &mut log, None, true),
-            Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidEku)
+            Err(crate::pki::x509::CertificateProfileError::InvalidEku)
         );
 
         assert!(log.has_status(SIGNING_CREDENTIAL_INVALID));
@@ -990,7 +1017,7 @@ mod tests {
 
         assert_eq!(
             ctp.check_profile(CertificateInput::Der(&der), &mut log, None, true),
-            Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate)
+            Err(crate::pki::x509::CertificateProfileError::InvalidCertificate)
         );
 
         assert!(log
@@ -1000,7 +1027,10 @@ mod tests {
 
         cert.tbs_certificate.issuer = cert.tbs_certificate.subject.clone();
 
-        assert_profile_error(&cert, crate::crypto::cose::certificate_profile::CertificateProfileError::SelfSignedCertificate);
+        assert_profile_error(
+            &cert,
+            crate::pki::x509::CertificateProfileError::SelfSignedCertificate,
+        );
     }
 
     #[test]
@@ -1042,7 +1072,10 @@ mod tests {
                     assert_eq!(result, Ok(()));
                     assert!(!log.has_status(SIGNING_CREDENTIAL_INVALID));
                 } else {
-                    assert_eq!(result, Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidEku));
+                    assert_eq!(
+                        result,
+                        Err(crate::pki::x509::CertificateProfileError::InvalidEku)
+                    );
                     assert!(log.has_status(SIGNING_CREDENTIAL_INVALID));
 
                     assert!(log
@@ -1106,7 +1139,7 @@ mod tests {
 
                     let mut log = StatusTracker::default();
 
-                    let result = crate::crypto::cose::CertificateRole::ClaimSigner.check_profile(
+                    let result = crate::pki::x509::CertificateRole::ClaimSigner.check_profile(
                         CertificateInput::Der(&der),
                         &policy,
                         &mut log,
@@ -1135,13 +1168,13 @@ mod tests {
                     if specialty {
                         assert_eq!(
                             result,
-                            Err(crate::crypto::cose::CertificateProfileError::InvalidEku)
+                            Err(crate::pki::x509::CertificateProfileError::InvalidEku)
                         );
                     }
 
                     let mut identity_log = StatusTracker::default();
 
-                    let identity_result = crate::crypto::cose::CertificateRole::CawgIdentity
+                    let identity_result = crate::pki::x509::CertificateRole::CawgIdentity
                         .check_profile(
                             CertificateInput::Der(&der),
                             &policy,
@@ -1167,11 +1200,11 @@ mod tests {
 
                     for (role, required) in [
                         (
-                            crate::crypto::cose::CertificateRole::TimestampSigner,
+                            crate::pki::x509::CertificateRole::TimestampSigner,
                             &timestamp,
                         ),
                         (
-                            crate::crypto::cose::CertificateRole::DelegatedOcspResponder,
+                            crate::pki::x509::CertificateRole::DelegatedOcspResponder,
                             &ocsp,
                         ),
                     ] {
@@ -1192,7 +1225,7 @@ mod tests {
                         if purposes.len() == 1 && purposes[0] == email {
                             assert_eq!(
                                 result,
-                                Err(crate::crypto::cose::CertificateProfileError::InvalidEku)
+                                Err(crate::pki::x509::CertificateProfileError::InvalidEku)
                             );
                         }
                     }
@@ -1223,8 +1256,13 @@ mod tests {
             let der = DerEncode::to_der(&cert).unwrap();
 
             assert_eq!(
-                CertificateTrustPolicy::default().check_profile(CertificateInput::Der(&der), &mut StatusTracker::default(), None, false),
-                Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate)
+                CertificateTrustPolicy::default().check_profile(
+                    CertificateInput::Der(&der),
+                    &mut StatusTracker::default(),
+                    None,
+                    false
+                ),
+                Err(crate::pki::x509::CertificateProfileError::InvalidCertificate)
             );
         }
 
@@ -1259,7 +1297,7 @@ mod tests {
 
         assert_profile_error(
             &cert,
-            crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate,
+            crate::pki::x509::CertificateProfileError::InvalidCertificate,
         );
     }
 
@@ -1397,7 +1435,7 @@ mod tests {
 
         assert_profile_error(
             &cert,
-            crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate,
+            crate::pki::x509::CertificateProfileError::InvalidCertificate,
         );
     }
 
@@ -1476,7 +1514,7 @@ mod tests {
             } else {
                 assert_eq!(
                     result,
-                    Err(crate::crypto::cose::certificate_profile::CertificateProfileError::CertificateNotValidAtTime)
+                    Err(crate::pki::x509::CertificateProfileError::CertificateNotValidAtTime)
                 );
 
                 assert!(log.has_status(SIGNING_CREDENTIAL_EXPIRED));
@@ -1536,7 +1574,7 @@ mod tests {
 
             assert_eq!(
                 result,
-                Err(crate::crypto::cose::certificate_profile::CertificateProfileError::InvalidCertificate)
+                Err(crate::pki::x509::CertificateProfileError::InvalidCertificate)
             );
         }
     }

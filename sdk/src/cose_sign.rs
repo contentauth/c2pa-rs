@@ -27,10 +27,11 @@ use crate::crypto::cose::TimeStampStorage;
 use crate::{
     claim::Claim,
     cose_validator::verify_cose,
-    crypto::cose::{sign, sign_async, CertificateRole, CertificateTrustPolicy},
+    crypto::cose::{sign, sign_async},
     pki::{
         cose::{AsyncCoseSigner, CoseSigner},
         time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
+        x509::{CertificateRole, CertificateTrustPolicy},
     },
     settings::Settings,
     status_tracker::{ErrorBehavior, StatusTracker},
@@ -178,7 +179,7 @@ fn signing_cert_valid(signing_cert: &[u8], settings: &Settings) -> Result<()> {
     }
 
     Ok(CertificateRole::ClaimSigner.check_profile(
-        crate::crypto::cose::CertificateInput::Der(signing_cert),
+        crate::pki::x509::CertificateInput::Der(signing_cert),
         &passthrough_cap,
         &mut cose_log,
         None,

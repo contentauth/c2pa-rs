@@ -27,7 +27,7 @@ use c2pa_raw_crypto::{RawSignatureValidationError, RawSignerError, SigningAlg};
 use contentauth_pki::{
     cose::{CertificateHeaderPolicy, VerificationError},
     sdk_compat::cose as pki_cose,
-    x509::{pem::certificate_chain, profile::CertificateProfileError},
+    x509::pem::certificate_chain,
 };
 use coset::CoseSign1;
 use thiserror::Error;
@@ -38,17 +38,17 @@ use crate::crypto::cose::certificate_chain_from_sign1_for_sdk;
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
-        cose::{
-            parse_cose_sign1_for_sdk, sign1, sigtst, CertificateInput, CertificateRole,
-            CertificateTrustError, CertificateTrustPolicy, TrustAnchorType,
-        },
+        cose::{parse_cose_sign1_for_sdk, sign1, sigtst},
         ocsp::OcspResponse,
     },
     log_item,
     pki::{
         ocsp::{self, OcspFetchPolicy},
         time_stamp::TimeStampError,
-        x509::CertificateInfo,
+        x509::{
+            CertificateInfo, CertificateInput, CertificateProfileError, CertificateRole,
+            CertificateTrustError, CertificateTrustPolicy, TrustAnchorType,
+        },
     },
     status_tracker::StatusTracker,
     validation_results::validation_codes::{
@@ -1083,8 +1083,8 @@ mod verifier_tests {
 
         use super::*;
         use crate::{
-            crypto::cose::{sign, CertificateProfileError, TimeStampStorage},
-            pki::cose::TestSigner,
+            crypto::cose::{sign, TimeStampStorage},
+            pki::{cose::TestSigner, x509::CertificateProfileError},
         };
 
         let signer = TestSigner::new(SigningAlg::Es256);
@@ -1587,10 +1587,8 @@ mod verifier_tests {
 
         use super::Verifier;
         use crate::{
-            crypto::{
-                cert_chain_pem_to_der,
-                cose::{CertificateTrustPolicy, TrustAnchorType},
-            },
+            crypto::cert_chain_pem_to_der,
+            pki::x509::{CertificateTrustPolicy, TrustAnchorType},
             settings::Settings,
             signer::RawSignerWrapper,
             status_tracker::StatusTracker,
@@ -1827,8 +1825,11 @@ mod verifier_tests {
 
         use super::Verifier;
         use crate::{
-            crypto::cose::{sign, CertificateTrustPolicy, TimeStampStorage, TrustAnchorType},
-            pki::cose::RawSignerCoseSigner,
+            crypto::cose::{sign, TimeStampStorage},
+            pki::{
+                cose::RawSignerCoseSigner,
+                x509::{CertificateTrustPolicy, TrustAnchorType},
+            },
             status_tracker::StatusTracker,
             utils::ephemeral_cert::generate_ephemeral_chain_with_ee_skip,
             validation_results::validation_codes::{

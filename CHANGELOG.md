@@ -19,6 +19,28 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ### Deprecated
 
+* Low-level `pki::x509::CertificateTrustPolicy` methods
+  `check_certificate_trust` and `check_certificate_trust_for` (including their
+  async variants), `add_trust_anchors`, `retain_trust_anchors`,
+  `signing_trust_anchors`, `tsa_trust_anchors`, and `cawg_trust_anchors`, plus
+  `pki::x509::TrustAnchor::trust_anchor_type`, are deprecated in 0.93.0 for
+  planned crate-private visibility in 0.94.0 (scheduled for mid-March 2027).
+  Configure SDK trust through `Settings`/`Context` and use high-level validation
+  instead; low-level trust policy is not an intended public SDK use case.
+  Current visibility, behavior and identities remain unchanged. The
+  `From<settings::TrustListKind>` conversion into `TrustAnchorType` is retained
+  with a documentation-only public-contract transition notice on the same
+  schedule: Rust cannot effectively deprecate trait implementations or make
+  them crate-private independently. Unlisted APIs and canonical types are not
+  blanket-deprecated. See the [migration guidance](contentauth-pki/README.md#x509-boundary).
+* `crypto::cose::{CertificateTrustPolicy, TrustAnchorType, CertificateTrustError,
+  InvalidCertificateError, CertificateProfileError}` are deprecated in 0.93.0
+  for removal in 0.94.0 (scheduled for mid-March 2027). Use the same names in
+  `pki::x509` instead. The canonical SDK policy and error types are nondeprecated;
+  the old paths directly reexport them without changing identity or behavior.
+  `pki::x509::TrustAnchor` names the existing type returned by policy getters.
+  Rust currently does not reliably emit downstream warnings for direct reexport
+  deprecations. See the [migration guidance](contentauth-pki/README.md#x509-boundary).
 * `crypto::cose::{AsyncCoseSigner, CertificateInfo}` are deprecated in 0.93.0
   for removal in 0.94.0 (scheduled for mid-March 2027). Use
   `pki::cose::AsyncCoseSigner` and `pki::x509::CertificateInfo` instead. These canonical SDK APIs

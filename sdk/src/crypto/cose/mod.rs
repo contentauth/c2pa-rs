@@ -24,22 +24,36 @@ pub use crate::pki::x509::CertificateInfo;
 mod cawg;
 pub(crate) use cawg::{trusted_cawg_timestamp, trusted_cawg_timestamp_token};
 
-mod certificate_trust;
-
 #[deprecated(
     since = "0.93.0",
     note = "Use c2pa::pki::cose::AsyncCoseSigner instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
 pub use crate::pki::cose::AsyncCoseSigner;
-
-mod certificate_trust_policy;
-pub use certificate_trust_policy::{
-    CertificateTrustError, CertificateTrustPolicy, InvalidCertificateError, TrustAnchorType,
-};
-
-mod certificate_profile;
-pub(crate) use certificate_profile::{CertificateInput, CertificateRole};
-pub use contentauth_pki::x509::profile::CertificateProfileError;
+#[deprecated(
+    since = "0.93.0",
+    note = "Use c2pa::pki::x509::CertificateProfileError instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
+pub use crate::pki::x509::CertificateProfileError;
+#[deprecated(
+    since = "0.93.0",
+    note = "Use c2pa::pki::x509::CertificateTrustError instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
+pub use crate::pki::x509::CertificateTrustError;
+#[deprecated(
+    since = "0.93.0",
+    note = "Use c2pa::pki::x509::CertificateTrustPolicy instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
+pub use crate::pki::x509::CertificateTrustPolicy;
+#[deprecated(
+    since = "0.93.0",
+    note = "Use c2pa::pki::x509::InvalidCertificateError instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
+pub use crate::pki::x509::InvalidCertificateError;
+#[deprecated(
+    since = "0.93.0",
+    note = "Use c2pa::pki::x509::TrustAnchorType instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
+pub use crate::pki::x509::TrustAnchorType;
 
 mod deprecated;
 #[allow(deprecated, unused_imports)]

@@ -52,13 +52,11 @@ use thiserror::Error;
 
 use crate::{
     context::Context,
-    crypto::{
-        asn1::rfc3161::{TimeStampReq, TstInfo},
-        cose::{CertificateInput, CertificateRole, CertificateTrustPolicy, TrustAnchorType},
-    },
+    crypto::asn1::rfc3161::{TimeStampReq, TstInfo},
     http::{HttpResolverError, MaxResponseBodySize, RequestTimeout},
     log_item,
     maybe_send_sync::MaybeSync,
+    pki::x509::{CertificateInput, CertificateRole, CertificateTrustPolicy, TrustAnchorType},
     status_tracker::StatusTracker,
     validation_status::{
         TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH, TIMESTAMP_OUTSIDE_VALIDITY, TIMESTAMP_TRUSTED,
@@ -714,6 +712,7 @@ fn report_crypto_failure(error: &VerificationError, log: &mut StatusTracker) {
 /// Legacy callers may explicitly skip profile/trust checks as before. Both APIs
 /// perform deterministic cryptography synchronously; async does not add I/O.
 #[async_generic]
+#[allow(deprecated, reason = "Apply SDK-owned TSA trust policy internally.")]
 pub fn verify_time_stamp(
     ts: &[u8],
     data: &[u8],
@@ -2374,6 +2373,10 @@ mod rsa_pss_ski_regression {
     }
 
     #[test]
+    #[allow(
+        deprecated,
+        reason = "Exercise SDK TSA policy through retained low-level configuration."
+    )]
     fn rsa_profiles_and_ski_signers_reach_normal_tsa_trust_validation() {
         for token in [PS256, PS384, PS512, PKCS1] {
             let mut sd = decode(token);
@@ -2570,6 +2573,10 @@ mod verification_tests {
 /// Builds a signed RFC 3161 token locally so `verify_time_stamp` is exercised end to end.
 #[cfg(all(test, feature = "openssl", not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(
+    deprecated,
+    reason = "Exercise SDK TSA policy through retained low-level configuration."
+)]
 pub(crate) mod message_imprint_regression {
     use contentauth_pki::sdk_compat::{SignedData, SignerIdentifier, SignerInfos};
     use der::{asn1::ObjectIdentifier, Any, Decode, Encode};
@@ -2592,8 +2599,10 @@ pub(crate) mod message_imprint_regression {
         generalized_time_to_datetime, tsa_signer_certificate_from_token, verify_time_stamp,
     };
     use crate::{
-        crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
-        pki::time_stamp::TimeStampError,
+        pki::{
+            time_stamp::TimeStampError,
+            x509::{CertificateTrustPolicy, TrustAnchorType},
+        },
         status_tracker::StatusTracker,
         validation_status::{
             SIGNING_CREDENTIAL_INVALID, TIMESTAMP_MALFORMED, TIMESTAMP_MISMATCH,
@@ -3679,9 +3688,9 @@ pub(crate) mod message_imprint_regression {
         use crate::{
             crypto::cose::{
                 parse_cose_sign1_for_sdk as parse_cose_sign1, sign, trusted_cawg_timestamp,
-                TimeStampStorage, TrustAnchorType,
+                TimeStampStorage,
             },
-            pki::cose::RawSignerCoseSigner,
+            pki::{cose::RawSignerCoseSigner, x509::TrustAnchorType},
             utils::{
                 test::{create_test_store, create_test_streams},
                 test_signer::test_signer,

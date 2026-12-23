@@ -16,8 +16,14 @@
 use std::{collections::HashSet, error::Error, fmt, io::BufRead};
 
 use async_generic::async_generic;
-use contentauth_pki::x509::{eku::Eku, pem::certificate_ders, ParsedCertificate};
+use contentauth_pki::x509::{
+    chain::{AnchorList, ChainError, ParsedChain},
+    eku::Eku,
+    pem::certificate_ders,
+    ParsedCertificate,
+};
 use thiserror::Error;
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     settings::TrustListKind,
@@ -44,6 +50,13 @@ pub enum TrustAnchorType {
     NoCheck,
 }
 
+/// Retained for SDK 0.93 compatibility, not an intended public configuration API.
+///
+/// Configure trust through [`crate::Settings`] and [`crate::Context`] instead.
+/// This conversion is planned to leave the public SDK contract in 0.94.0
+/// (scheduled for mid-March 2027). Rust cannot effectively deprecate `From`/`Into`
+/// implementations or make an individual trait implementation crate-private;
+/// this notice does not produce a compiler warning.
 impl From<TrustListKind> for TrustAnchorType {
     fn from(kind: TrustListKind) -> Self {
         match kind {
@@ -54,6 +67,7 @@ impl From<TrustListKind> for TrustAnchorType {
     }
 }
 
+/// A configured X.509 trust-anchor list and its SDK policy metadata.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TrustAnchor {
     /// Trust anchors (root X.509 certificates) in DER format.
@@ -61,6 +75,10 @@ pub struct TrustAnchor {
     /// URI of the trust list
     pub trust_anchor_uri: String,
     /// Kind of trust list
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
     pub trust_anchor_type: TrustAnchorType,
     /// Optional trust configuration data
     pub trust_config: Option<String>,
@@ -69,6 +87,12 @@ pub struct TrustAnchor {
 /// A `CertificateTrustPolicy` is configured with information about trust
 /// anchors, privately-accepted end-entity certificates, and allowed EKUs. It
 /// can be used to evaluate a signing certificate against those policies.
+///
+/// Low-level trust-policy evaluation, anchor configuration and getters are
+/// retained for 0.93 compatibility, not an intended public SDK use case.
+/// Configure SDK trust through [`crate::Settings`] and [`crate::Context`] and
+/// use high-level manifest validation instead. The deprecated methods are
+/// planned to become crate-private in 0.94.0 (scheduled for mid-March 2027).
 #[derive(Clone, Debug)]
 pub struct CertificateTrustPolicy {
     /// Anchors Map
@@ -103,6 +127,10 @@ impl Default for CertificateTrustPolicy {
         // In testing configs, also add debug/trust anchors.
         #[cfg(test)]
         {
+            #[allow(
+                deprecated,
+                reason = "Load internal test trust anchors during SDK 0.93."
+            )]
             let _ = this.add_trust_anchors(
                 include_bytes!(
                     "../../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
@@ -146,6 +174,14 @@ impl CertificateTrustPolicy {
     }
 
     /// Returns trust anchors whose trust_anchor_type is `Signing`
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal access to the trust-list kind during SDK 0.93."
+    )]
     pub fn signing_trust_anchors(&self) -> Vec<&TrustAnchor> {
         self.trust_anchors
             .iter()
@@ -154,6 +190,14 @@ impl CertificateTrustPolicy {
     }
 
     /// Returns trust anchors whose trust_anchor_type is `TSA'
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal access to the trust-list kind during SDK 0.93."
+    )]
     pub fn tsa_trust_anchors(&self) -> Vec<&TrustAnchor> {
         self.trust_anchors
             .iter()
@@ -162,6 +206,14 @@ impl CertificateTrustPolicy {
     }
 
     /// Returns trust anchors whose trust_anchor_type is `CAWG`
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal access to the trust-list kind during SDK 0.93."
+    )]
     pub fn cawg_trust_anchors(&self) -> Vec<&TrustAnchor> {
         self.trust_anchors
             .iter()
@@ -181,7 +233,15 @@ impl CertificateTrustPolicy {
     /// must be in Unix seconds since the epoch) against the certificate's
     /// period of validity.
     #[allow(unused)] // parameters may be unused in some cases
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context and use high-level validation instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
     #[async_generic]
+    #[allow(
+        deprecated,
+        reason = "Delegate to the retained SDK trust-policy implementation."
+    )]
     pub fn check_certificate_trust(
         &self,
         chain_der: &[Vec<u8>],
@@ -215,6 +275,10 @@ impl CertificateTrustPolicy {
     /// signer to a TSA trust anchor; an anchor on the other list does not make
     /// the certificate trusted.
     #[allow(unused)] // parameters may be unused in some cases
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context and use high-level validation instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
     #[async_generic]
     pub fn check_certificate_trust_for(
         &self,
@@ -270,6 +334,14 @@ impl CertificateTrustPolicy {
     ///  The function can be called multiple times to add multiple trust anchors. For example,
     ///  the C2PA trust anchors and timestamping trust anchors can be added separately.
     /// [§14.4.1, C2PA Signers]: <https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#_c2pa_signers>
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal trust-list metadata during SDK 0.93."
+    )]
     pub fn add_trust_anchors(
         &mut self,
         trust_anchor_pems: &[u8],
@@ -446,6 +518,14 @@ impl CertificateTrustPolicy {
     /// time-stamping authorities; callers validating time-stamps use this to
     /// keep only [`TrustAnchorType::TSA`] anchors so a signer anchor cannot
     /// vouch for a time-stamp.
+    #[deprecated(
+        since = "0.93.0",
+        note = "Configure SDK trust through Settings/Context instead of low-level trust policy. Planned to become crate-private in 0.94.0 (scheduled for mid-March 2027)."
+    )]
+    #[allow(
+        deprecated,
+        reason = "Retain internal access to the trust-list kind during SDK 0.93."
+    )]
     pub fn retain_trust_anchors(&mut self, kind: TrustAnchorType) {
         self.trust_anchors.retain(|a| a.trust_anchor_type == kind);
     }
@@ -468,6 +548,10 @@ impl CertificateTrustPolicy {
 
     /// Returns the anchor sets of type `anchor_type`, or every anchor set when
     /// it is `None`.
+    #[allow(
+        deprecated,
+        reason = "Select SDK trust lists using retained internal metadata."
+    )]
     pub(crate) fn anchor_sets_of_type(
         &self,
         anchor_type: Option<TrustAnchorType>,
@@ -516,6 +600,10 @@ impl CertificateTrustPolicy {
     }
 
     /// Returns the anchors set by name and type
+    #[allow(
+        deprecated,
+        reason = "Select SDK trust lists using retained internal metadata."
+    )]
     pub(crate) fn get_anchor_set(&self, kind: TrustAnchorType, uri: &str) -> Option<&TrustAnchor> {
         self.trust_anchors
             .iter()
@@ -644,7 +732,96 @@ impl fmt::Display for InvalidCertificateError {
 
 impl Error for InvalidCertificateError {}
 
+impl CertificateTrustPolicy {
+    #[allow(deprecated, reason = "Report the SDK-selected trust-list association.")]
+    pub(super) fn check_chain_trust(
+        &self,
+        anchor_type: Option<TrustAnchorType>,
+        chain_der: &[Vec<u8>],
+        cert_der: &[u8],
+        signing_time_epoch: Option<i64>,
+    ) -> Result<(TrustAnchorType, String), CertificateTrustError> {
+        if self.anchor_sets_of_type(anchor_type).next().is_none() {
+            return Err(CertificateTrustError::CertificateNotTrusted);
+        }
+
+        let certificate = contentauth_pki::sdk_compat::parse_certificate(cert_der)
+            .map_err(|_| CertificateTrustError::InvalidCertificate)?;
+
+        let anchors = self.anchor_sets_for_certificate(anchor_type, &certificate)?;
+
+        let time = match signing_time_epoch {
+            Some(time) => time,
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| CertificateTrustError::InternalError("system time invalid".into()))?
+                .as_secs() as i64,
+        };
+
+        let mut ca_outside_validity = false;
+        let mut context = None;
+
+        for anchor in anchors {
+            let context = match &context {
+                Some(context) => context,
+                None => context.insert(
+                    ParsedChain::from_leaf(certificate.clone(), chain_der)
+                        .map_err(|error| CertificateTrustError::from(error.kind))?,
+                ),
+            };
+
+            let anchor_list = AnchorList::from_der(&anchor.trust_anchor_ders);
+
+            let result = match time::OffsetDateTime::from_unix_timestamp(time) {
+                Ok(time) => context
+                    .validate_chain_to_anchors(&anchor_list, time)
+                    .map(|_| ()),
+                Err(_) => contentauth_pki::sdk_compat::check_chain_at_legacy_time(
+                    context,
+                    &anchor_list,
+                    time,
+                ),
+            };
+
+            match result {
+                Ok(_) => return Ok((anchor.trust_anchor_type, anchor.trust_anchor_uri.clone())),
+                Err(error) => match error.kind {
+                    ChainError::NoAnchorAssociation => {}
+                    ChainError::CaCertificateOutsideValidity => ca_outside_validity = true,
+                    error => return Err(error.into()),
+                },
+            }
+        }
+
+        if ca_outside_validity {
+            return Err(CertificateTrustError::CaCertificateOutsideValidity);
+        }
+
+        Err(CertificateTrustError::CertificateNotTrusted)
+    }
+}
+
+impl From<ChainError> for CertificateTrustError {
+    fn from(error: ChainError) -> Self {
+        match error {
+            ChainError::NoAnchorAssociation | ChainError::SignatureMismatch => {
+                Self::CertificateNotTrusted
+            }
+
+            ChainError::CaCertificateOutsideValidity => Self::CaCertificateOutsideValidity,
+            ChainError::InvalidCertificate => Self::InvalidCertificate,
+            ChainError::CryptoLibraryError(error) => Self::CryptoLibraryError(error),
+            ChainError::InternalError(error) => Self::InternalError(error),
+            error => Self::InternalError(format!("unrecognized X.509 chain error: {error}")),
+        }
+    }
+}
+
 #[cfg(test)]
+#[allow(
+    deprecated,
+    reason = "Verify retained low-level trust-policy compatibility during SDK 0.93."
+)]
 mod tests {
     #![allow(clippy::expect_used)]
     #![allow(clippy::panic)]
@@ -657,7 +834,7 @@ mod tests {
     use x509_parser::pem::Pem;
 
     use crate::{
-        crypto::cose::{
+        pki::x509::{
             CertificateTrustError, CertificateTrustPolicy, InvalidCertificateError, TrustAnchorType,
         },
         Settings,
@@ -1979,5 +2156,135 @@ zGxQnM2hCA==
         assert!(!ctp.cawg_trust_anchors().is_empty());
         // we did not add any signing trust anchors
         assert!(ctp.signing_trust_anchors().is_empty());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[allow(
+    deprecated,
+    reason = "Verify retained low-level trust-policy compatibility during SDK 0.93."
+)]
+mod trust_tests {
+    use c2pa_raw_crypto::SigningAlg;
+    use x509_cert::{
+        der::{
+            asn1::{ObjectIdentifier, OctetString},
+            Decode as DerDecode, Encode as DerEncode,
+        },
+        Certificate,
+    };
+
+    use super::*;
+    use crate::{
+        crypto::cert_chain_pem_to_der, utils::test_signer::cert_chain_and_private_key_for_alg,
+    };
+
+    fn oid(value: &[u32]) -> ObjectIdentifier {
+        ObjectIdentifier::new(
+            &value
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("."),
+        )
+        .unwrap()
+    }
+
+    fn certificate() -> Certificate {
+        let (pem, _) = cert_chain_and_private_key_for_alg(SigningAlg::Ed25519);
+
+        DerDecode::from_der(&cert_chain_pem_to_der(pem).unwrap()[0]).unwrap()
+    }
+
+    #[test]
+    fn leaf_eku_failures_are_distinct_from_untrusted_chain() {
+        let mut policy = CertificateTrustPolicy::new();
+        policy
+            .add_trust_anchors(
+                include_bytes!(
+                    "../../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
+                ),
+                "urn:test:roots",
+                TrustAnchorType::Manifest,
+                None,
+            )
+            .unwrap();
+
+        for mode in ["unconfigured", "missing", "empty", "malformed", "duplicate"] {
+            let mut cert = certificate();
+            let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
+
+            if mode == "missing" {
+                extensions.retain(|ext| ext.extn_id != oid(&[2, 5, 29, 37]));
+            } else {
+                let index = extensions
+                    .iter()
+                    .position(|ext| ext.extn_id == oid(&[2, 5, 29, 37]))
+                    .unwrap();
+
+                match mode {
+                    "empty" => extensions[index].extn_value = OctetString::new([0x30, 0]).unwrap(),
+                    "malformed" => {
+                        extensions[index].extn_value = OctetString::new([0x05, 0]).unwrap()
+                    }
+                    "duplicate" => extensions.push(extensions[index].clone()),
+                    _ => {
+                        extensions[index].extn_value =
+                            OctetString::new(DerEncode::to_der(&vec![oid(&[1, 2, 3, 4])]).unwrap())
+                                .unwrap()
+                    }
+                }
+            }
+
+            assert_eq!(
+                policy.check_chain_trust(None, &[], &DerEncode::to_der(&cert).unwrap(), None),
+                Err(CertificateTrustError::InvalidEku),
+                "{mode}"
+            );
+        }
+
+        assert_eq!(
+            policy.check_chain_trust(None, &[], &[0], None),
+            Err(CertificateTrustError::InvalidCertificate)
+        );
+
+        assert_eq!(
+            CertificateTrustPolicy::new().check_chain_trust(None, &[], &[0], None),
+            Err(CertificateTrustError::CertificateNotTrusted)
+        );
+    }
+
+    #[test]
+    fn anchor_configuration_remains_additive_and_list_specific() {
+        let mut policy = CertificateTrustPolicy::new();
+        let root = include_bytes!(
+            "../../../tests/fixtures/crypto/raw_signature/test_cert_root_bundle.pem"
+        );
+
+        for (uri, config) in [
+            ("urn:fallback", None),
+            ("urn:custom", Some("1.2.3.4".into())),
+            ("urn:spelling", Some("1.3.6.1.5.5.7.3.04".into())),
+        ] {
+            policy
+                .add_trust_anchors(root, uri, TrustAnchorType::Manifest, config)
+                .unwrap();
+        }
+
+        let cert = DerEncode::to_der(&certificate()).unwrap();
+        let parsed = contentauth_pki::sdk_compat::parse_certificate(&cert).unwrap();
+        let selected = policy.anchor_sets_for_certificate(None, &parsed).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].trust_anchor_uri, "urn:fallback");
+
+        policy.add_valid_ekus(b"1.3.6.1.5.5.7.3.4");
+        assert_eq!(
+            policy
+                .anchor_sets_for_certificate(None, &parsed)
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }

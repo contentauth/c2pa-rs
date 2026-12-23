@@ -143,13 +143,13 @@ mod tests {
             .validation_status(validation_status::CLAIM_SIGNATURE_OUTSIDE_VALIDITY)
             .failure_no_throw(
                 &mut st,
-                crate::crypto::cose::CertificateTrustError::CaCertificateOutsideValidity,
+                crate::pki::x509::CertificateTrustError::CaCertificateOutsideValidity,
             );
         log_item!("l", "d", "f")
             .validation_status(validation_status::SIGNING_CREDENTIAL_UNTRUSTED)
             .failure_no_throw(
                 &mut st,
-                crate::crypto::cose::CertificateTrustError::CaCertificateOutsideValidity,
+                crate::pki::x509::CertificateTrustError::CaCertificateOutsideValidity,
             );
 
         remap_x509_cose_status_codes(&mut st, 0);

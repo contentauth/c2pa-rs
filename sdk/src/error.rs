@@ -300,13 +300,13 @@ pub enum Error {
     RawSignerError(#[from] c2pa_raw_crypto::RawSignerError),
 
     #[error(transparent)]
-    CertificateProfileError(#[from] crate::crypto::cose::CertificateProfileError),
+    CertificateProfileError(#[from] crate::pki::x509::CertificateProfileError),
 
     #[error(transparent)]
-    CertificateTrustError(#[from] crate::crypto::cose::CertificateTrustError),
+    CertificateTrustError(#[from] crate::pki::x509::CertificateTrustError),
 
     #[error(transparent)]
-    InvalidCertificateError(#[from] crate::crypto::cose::InvalidCertificateError),
+    InvalidCertificateError(#[from] crate::pki::x509::InvalidCertificateError),
 
     /// An unexpected internal error occured while requesting the time stamp
     /// response.

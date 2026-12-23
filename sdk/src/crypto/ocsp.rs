@@ -453,8 +453,11 @@ pub(crate) mod tests {
         use coset::{cbor::value::Value, CoseSign1, Header, Label, ProtectedHeader};
 
         use crate::{
-            crypto::cose::{CertificateTrustPolicy, OcspFetchPolicy, TrustAnchorType},
             http::{HttpResolverError, SyncHttpResolver},
+            pki::{
+                ocsp::OcspFetchPolicy,
+                x509::{CertificateTrustPolicy, TrustAnchorType},
+            },
             Context,
         };
 

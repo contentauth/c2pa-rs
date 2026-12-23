@@ -501,13 +501,54 @@ still apply host policy beyond the extracted primitives.
 These three compatibility APIs are deprecated since 0.93.0 and will be removed
 in 0.94.0, scheduled for mid-March 2027.
 
+The SDK's certificate-policy family now lives in the directory module
+`c2pa::pki::x509`: `CertificateTrustPolicy`, `TrustAnchorType`, `TrustAnchor`,
+`CertificateTrustError`, `InvalidCertificateError`, and `CertificateProfileError`,
+alongside `CertificateInfo`. Replace the old `c2pa::crypto::cose` imports with
+these canonical paths. The externally public old names remain direct,
+identity-preserving aliases, deprecated since 0.93.0 for removal in 0.94.0
+(scheduled for mid-March 2027). Rust currently does not reliably propagate
+deprecations on direct `pub use` aliases to downstream uses; the canonical types
+are not deprecated and no wrappers are introduced to force warnings.
+`TrustAnchor` is the existing type returned by all three public policy getters;
+it now has a canonical name, not a newly invented legacy reexport.
+`CertificateProfileError` remains the exact
+`contentauth_pki::x509::profile::CertificateProfileError` type.
+
+This is a namespace/organization move only. Application trust, EKU roles and
+configuration, settings defaults, `Context`, and reporting remain SDK-owned.
+Private profile and trust adapters and their source-local tests move with the
+policy; shared crypto test fixtures remain in place. Legacy `CoseError`,
+`Verifier`, signing, parsing, and timestamp wrappers remain in `crypto::cose`.
+
+Low-level trust policy is not an intended public SDK use case. Configure trust
+through `c2pa::Settings`/`c2pa::Context` and use high-level manifest validation.
 `CertificateTrustPolicy::check_certificate_trust` and
-`check_certificate_trust_for`, including their async variants, are not replaced
-by the chain APIs below and are not deprecated. They still select eligible
+`check_certificate_trust_for` (including both generated async variants),
+`add_trust_anchors`, `retain_trust_anchors`, `signing_trust_anchors`,
+`tsa_trust_anchors`, and `cawg_trust_anchors` are deprecated since 0.93.0,
+with the intention of making them crate-private in 0.94.0 (scheduled for
+mid-March 2027), after the 0.93 release. The public `TrustAnchor::trust_anchor_type`
+field has the same deprecation and intended visibility transition.
+Their current public visibility, behavior, return identities and errors remain
+unchanged during the compatibility period. These canonical method/field
+deprecations are separate from the old namespace-alias deprecations and do
+produce compiler warnings.
+
+The `From<settings::TrustListKind>` conversion into `TrustAnchorType` is retained
+and its intended departure from the public SDK contract in 0.94.0 is documented.
+Rust cannot effectively deprecate `From`/`Into` implementations or make a trait
+implementation crate-private independently, so no compiler warning is claimed
+and the implementation is not removed in this change.
+
+Relocation to `pki::x509` does not endorse these low-level methods as new public
+SDK APIs. Constructors, unlisted methods, canonical types and SDK error
+constituents are not blanket-deprecated by this transition.
+The retained trust methods are not replaced by the chain APIs below: they select eligible
 anchor sets, apply passthrough and private-credential policy, and return SDK
-trust-list associations. Trust-anchor and EKU configuration APIs, `c2pa::pki::x509::CertificateInfo`,
-and `CertificateProfileError` likewise remain SDK contracts, not relocated
-mechanics to replace with a chain result.
+trust-list associations. Application trust, EKU configuration and reporting
+remain SDK-owned, not relocated mechanics to replace with a chain result.
+`c2pa::pki::x509::CertificateInfo` and `CertificateProfileError` are unchanged.
 
 The SDK carries `CertificateInfo` and `AsyncCoseSigner` forward at
 `c2pa::pki::x509::CertificateInfo` and `c2pa::pki::cose::AsyncCoseSigner`.

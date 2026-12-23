@@ -59,13 +59,13 @@ use crate::{
     asset_io::ReadWriteSeek,
     claim::{AssertionStoreJsonFormat, Claim, ClaimAssertion, ClaimAssetData},
     context::Context,
-    crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
     dynamic_assertion::{
         AsyncDynamicAssertion, DynamicAssertion, DynamicAssertionContent, PartialClaim,
     },
     error::{Error, Result},
     jumbf::{boxes::C2PA_REDACTION_UUID, labels::to_assertion_uri},
     jumbf_io::load_jumbf_from_stream,
+    pki::x509::{CertificateTrustPolicy, TrustAnchorType},
     settings::{Settings, SettingsValidate, TrustAnchor, TrustListKind},
     status_tracker::{ErrorBehavior, LogItem, StatusTracker},
     store::{InvalidClaimError, Store, StoreValidationInfo},
@@ -2460,8 +2460,10 @@ fn test_v1_timestamp_rejects_sha1_message_imprint() {
     use openssl::hash::MessageDigest;
 
     use crate::{
-        crypto::cose::CertificateTrustPolicy,
-        pki::time_stamp::message_imprint_regression::{build_token, OID_SHA1, OID_SHA256},
+        pki::{
+            time_stamp::message_imprint_regression::{build_token, OID_SHA1, OID_SHA256},
+            x509::CertificateTrustPolicy,
+        },
         utils::test::create_test_store_v1,
     };
 
@@ -7094,6 +7096,10 @@ fn test_from_context_without_default_ekus() {
 }
 
 #[test]
+#[allow(
+    deprecated,
+    reason = "Verify SDK Settings/Context trust-policy behavior."
+)]
 fn test_from_context_allowed_list_is_manifest_only() {
     // C2PA 2.5 13.4.3: only the private credential store, a manifest entry's allowed list,
     // trusts a claim signer directly.
@@ -7145,6 +7151,10 @@ fn test_from_context_allowed_list_is_manifest_only() {
 }
 
 #[test]
+#[allow(
+    deprecated,
+    reason = "Verify SDK Settings/Context trust-policy behavior."
+)]
 fn test_from_context_allowed_list_authorizes_ocsp_responder_for_manifest_only() {
     // An allowed-list hit is an explicitly trusted responder (RFC 6960 section 3.2 case 2),
     // which `delegated_response_authorized` checks with an untyped trust check.

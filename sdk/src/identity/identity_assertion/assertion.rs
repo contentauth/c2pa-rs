@@ -22,16 +22,14 @@ use c2pa_raw_crypto::RawSignatureValidationError;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
+use crate::pki::x509::{CertificateTrustPolicy, TrustAnchorType};
 #[allow(
     deprecated,
     reason = "Retain legacy COSE verification for identity assertions."
 )]
 use crate::{
     context::Context,
-    crypto::cose::{
-        parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateTrustPolicy, CoseError,
-        TrustAnchorType, Verifier,
-    },
+    crypto::cose::{parse_cose_sign1_for_sdk as parse_cose_sign1, CoseError, Verifier},
     dynamic_assertion::PartialClaim,
     identity::{
         claim_aggregation::IcaSignatureVerifier,
@@ -308,6 +306,10 @@ impl IdentityAssertion {
     /// The async variant (`validate_partial_claim_async`) handles all known
     /// signature types.
     #[async_generic]
+    #[allow(
+        deprecated,
+        reason = "Apply Settings/Context CAWG trust policy internally."
+    )]
     pub(crate) fn validate_partial_claim(
         &self,
         partial_claim: &PartialClaim,

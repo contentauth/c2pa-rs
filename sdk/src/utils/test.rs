@@ -32,9 +32,9 @@ use crate::{
     },
     claim::Claim,
     context::Context,
-    crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
     hash_utils::Hasher,
     jumbf_io::get_assetio_handler,
+    pki::x509::{CertificateTrustPolicy, TrustAnchorType},
     read_seek::ReadWriteSeek,
     resource_store::UriOrResource,
     store::Store,
@@ -651,7 +651,11 @@ pub fn temp_signer_file() -> Box<dyn crate::Signer> {
 
 /// Create a [`CertificateTrustPolicy`] instance that has the test certificate bundles included.
 ///
-/// [`CertificateTrustPolicy`]: crate::crypto::cose::CertificateTrustPolicy
+/// [`CertificateTrustPolicy`]: crate::pki::x509::CertificateTrustPolicy
+#[allow(
+    deprecated,
+    reason = "Build retained low-level trust-policy test fixtures."
+)]
 pub fn test_certificate_acceptance_policy() -> CertificateTrustPolicy {
     let mut ctp = CertificateTrustPolicy::default();
     ctp.add_trust_anchors(
