@@ -450,6 +450,21 @@ impl Claim {
         let gathered_actions = claim.gathered_action_assertions();
         let claim_label = claim.label().to_owned();
 
+        // Whether `url` refers to an assertion of this claim that a later claim redacted. Per
+        // the spec's _Validate Assertions_ section, an ingredient reference from c2pa.opened,
+        // c2pa.placed, c2pa.transcoded or c2pa.repackaged may resolve to such a redacted
+        // ingredient assertion.
+        let is_redacted = |url: &str| {
+            let Some(target) = Self::ingredient_reference_label(claim.label(), url) else {
+                return false;
+            };
+
+            svi.redactions.iter().any(|r| {
+                manifest_label_from_uri(r).is_some_and(|m| m == claim.label())
+                    && Self::ingredient_reference_label(claim.label(), r).as_ref() == Some(&target)
+            })
+        };
+
         // for v1 claims check the single actions assertion
         if claim.version() < 2 && all_actions.len() > 1 {
             log_item!(
@@ -747,14 +762,16 @@ impl Claim {
                     // 2.b.iv.A opened must have a parentOf
                     if action.action() == c2pa_action::OPENED {
                         let found_good = if let Some(h) = &params.ingredient {
-                            Self::references_ingredient(claim, h, &Relationship::ParentOf)?
+                            is_redacted(&h.url())
+                                || Self::references_ingredient(claim, h, &Relationship::ParentOf)?
                         } else if let Some(ingredients) = &params.ingredients {
                             ingredients.len() == 1
-                                && Self::references_ingredient(
-                                    claim,
-                                    &ingredients[0],
-                                    &Relationship::ParentOf,
-                                )?
+                                && (is_redacted(&ingredients[0].url())
+                                    || Self::references_ingredient(
+                                        claim,
+                                        &ingredients[0],
+                                        &Relationship::ParentOf,
+                                    )?)
                         } else {
                             false
                         };
@@ -780,19 +797,26 @@ impl Claim {
                         || action.action() == c2pa_action::REMOVED
                     {
                         let mut found_good = false;
+                        let placed_redacted =
+                            |url: &str| action.action() == c2pa_action::PLACED && is_redacted(url);
 
                         if let Some(h) = &params.ingredient {
-                            found_good =
-                                Self::references_ingredient(claim, h, &Relationship::ComponentOf)?;
-                        } else if let Some(h_vec) = &params.ingredients {
-                            found_good = !h_vec.is_empty();
-
-                            for h in h_vec {
-                                found_good &= Self::references_ingredient(
+                            found_good = placed_redacted(&h.url())
+                                || Self::references_ingredient(
                                     claim,
                                     h,
                                     &Relationship::ComponentOf,
                                 )?;
+                        } else if let Some(h_vec) = &params.ingredients {
+                            found_good = !h_vec.is_empty();
+
+                            for h in h_vec {
+                                found_good &= placed_redacted(&h.url())
+                                    || Self::references_ingredient(
+                                        claim,
+                                        h,
+                                        &Relationship::ComponentOf,
+                                    )?;
                             }
                         }
 
@@ -867,17 +891,24 @@ impl Claim {
                 {
                     if let Some(params) = action.parameters() {
                         let parent_tested = if let Some(h) = &params.ingredient {
-                            Some(Self::references_ingredient(
-                                claim,
-                                h,
-                                &Relationship::ParentOf,
-                            )?)
+                            Some(
+                                is_redacted(&h.url())
+                                    || Self::references_ingredient(
+                                        claim,
+                                        h,
+                                        &Relationship::ParentOf,
+                                    )?,
+                            )
                         } else if let Some(h_vec) = &params.ingredients {
                             let mut valid = !h_vec.is_empty();
 
                             for h in h_vec {
-                                valid &=
-                                    Self::references_ingredient(claim, h, &Relationship::ParentOf)?;
+                                valid &= is_redacted(&h.url())
+                                    || Self::references_ingredient(
+                                        claim,
+                                        h,
+                                        &Relationship::ParentOf,
+                                    )?;
                             }
 
                             Some(valid)
