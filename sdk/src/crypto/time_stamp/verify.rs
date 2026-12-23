@@ -1426,6 +1426,7 @@ pub(crate) mod message_imprint_regression {
         signer_eku: Option<&'a str>,
         omit_eku: bool,
         cms_digest: Option<(&'a [u8], MessageDigest)>,
+        signer_curve: Option<Nid>,
     }
 
     fn test_certificate(
@@ -1434,8 +1435,9 @@ pub(crate) mod message_imprint_regression {
         not_before: i64,
         not_after: i64,
         serial: Option<&openssl::bn::BigNumRef>,
+        curve: Nid,
     ) -> (PKey<openssl::pkey::Private>, openssl::x509::X509) {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let group = EcGroup::from_curve_name(curve).unwrap();
         let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
 
         let mut name = X509NameBuilder::new().unwrap();
@@ -1517,6 +1519,7 @@ pub(crate) mod message_imprint_regression {
             not_before,
             not_after,
             options.certificate_serial,
+            options.signer_curve.unwrap_or(Nid::X9_62_PRIME256V1),
         );
 
         let imprint_hash = hash(imprint_md, data).unwrap();
@@ -1933,11 +1936,33 @@ pub(crate) mod message_imprint_regression {
 
     #[test]
     fn signed_attributes_validate_all_supported_cms_digests() {
-        for (oid, md) in [
-            (OID_SHA1, MessageDigest::sha1()),
-            (OID_SHA256, MessageDigest::sha256()),
-            (OID_SHA384, MessageDigest::sha384()),
-            (OID_SHA512, MessageDigest::sha512()),
+        for (oid, md, curve, valid) in [
+            (
+                OID_SHA1,
+                MessageDigest::sha1(),
+                Nid::X9_62_PRIME256V1,
+                false,
+            ),
+            (
+                OID_SHA256,
+                MessageDigest::sha256(),
+                Nid::X9_62_PRIME256V1,
+                true,
+            ),
+            (OID_SHA384, MessageDigest::sha384(), Nid::SECP384R1, true),
+            (OID_SHA512, MessageDigest::sha512(), Nid::SECP521R1, true),
+            (
+                OID_SHA384,
+                MessageDigest::sha384(),
+                Nid::X9_62_PRIME256V1,
+                false,
+            ),
+            (
+                OID_SHA512,
+                MessageDigest::sha512(),
+                Nid::X9_62_PRIME256V1,
+                false,
+            ),
         ] {
             let token = build_token_with(
                 OID_SHA256,
@@ -1946,6 +1971,7 @@ pub(crate) mod message_imprint_regression {
                 TokenOptions {
                     signed_attrs: true,
                     cms_digest: Some((oid, md)),
+                    signer_curve: Some(curve),
                     ..Default::default()
                 },
             );
@@ -1959,12 +1985,12 @@ pub(crate) mod message_imprint_regression {
                     false
                 )
                 .is_ok(),
-                oid != OID_SHA1,
+                valid,
                 "{log:?}"
             );
             // SHA-1 is accepted as a CMS content digest, but EC/SHA-1
-            // signatures are not supported by the signature validator.
-            assert_eq!(log.has_status(TIMESTAMP_VALIDATED), oid != OID_SHA1);
+            // signatures and mismatched EC curves are not supported.
+            assert_eq!(log.has_status(TIMESTAMP_VALIDATED), valid);
         }
     }
 
@@ -2393,7 +2419,15 @@ pub(crate) mod message_imprint_regression {
             } else {
                 "1.3.6.1.4.1.62558.2.1"
             };
-            let (key, cert) = test_certificate(Some(purpose), true, not_before, not_after, None);
+            let (key, cert) = test_certificate(
+                Some(purpose),
+                true,
+                not_before,
+                not_after,
+                None,
+                Nid::X9_62_PRIME256V1,
+            );
+
             let raw_signer = c2pa_raw_crypto::signer_from_private_key(
                 &key.private_key_to_pem_pkcs8().unwrap(),
                 SigningAlg::Es256,
