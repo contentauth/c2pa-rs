@@ -24,7 +24,7 @@ use crate::{
         Actions, BmffHash, BoxHash, CollectionHash, DataHash, DataMap, Ingredient, Metadata,
         Relationship,
     },
-    claim::Claim,
+    claim::{Claim, ClaimAssertion},
     context::{Context, ProgressPhase},
     cose_validator::{
         check_ocsp_status, check_ocsp_status_async, get_signing_cert_serial_num, verify_cose,
@@ -36,7 +36,7 @@ use crate::{
     jumbf,
     jumbf::labels::{
         assertion_label_from_uri, manifest_label_from_uri, manifest_label_to_parts,
-        to_absolute_uri, to_assertion_uri, to_manifest_uri, to_signature_uri,
+        to_absolute_uri, to_assertion_uri, to_manifest_uri, to_relative_uri, to_signature_uri,
     },
     log_item,
     read_seek::ReadSeek,
@@ -338,10 +338,13 @@ impl Claim {
                             Ingredient::from_assertion(i.assertion()).ok().map(|ing| {
                                 let rel = ing.relationship.as_str();
                                 let title = ing.title.as_deref().unwrap_or("<no title>");
-                                let hash = if vec_compare(i.hash(), &h.hash()) {
-                                    ""
-                                } else {
+                                let hash = if h.alg().as_deref().unwrap_or(claim.alg())
+                                    == i.hash_alg()
+                                    && !vec_compare(i.hash(), &h.hash())
+                                {
                                     ", hash mismatch"
+                                } else {
+                                    ""
                                 };
                                 format!(
                                     "'{}' (title='{}', relationship='{}'{})",
@@ -370,19 +373,68 @@ impl Claim {
         )
     }
 
+    fn ingredient_reference_label(manifest: &str, url: &str) -> Option<(String, usize)> {
+        let (label, instance) = Self::assertion_label_from_link(url);
+        if labels::parse_label(&label).0 != labels::INGREDIENT {
+            return None;
+        }
+
+        let absolute = to_assertion_uri(manifest, &Self::label_with_instance(&label, instance));
+        if url != absolute && url != to_relative_uri(&absolute) {
+            return None;
+        }
+
+        Some((label, instance))
+    }
+
+    fn ingredient_reference_hash_matches(
+        assertion: &ClaimAssertion,
+        reference: &HashedUri,
+        default_alg: &str,
+    ) -> Result<bool> {
+        let alg = reference.alg().unwrap_or_else(|| default_alg.to_owned());
+        if !matches!(alg.as_str(), "sha256" | "sha384" | "sha512") {
+            return Ok(false);
+        }
+
+        if alg == assertion.hash_alg() {
+            return Ok(vec_compare(assertion.hash(), &reference.hash()));
+        }
+
+        let hash = Self::calc_assertion_box_hash(
+            &assertion.label(),
+            assertion.assertion(),
+            assertion.salt().clone(),
+            &alg,
+        )?;
+
+        Ok(vec_compare(&hash, &reference.hash()))
+    }
+
     /// Whether `h` is a valid hashed URI to an ingredient assertion of `claim` with
     /// `relationship`: it names that assertion and carries its hash, per the spec's
     /// _Validation of References_ section.
-    fn references_ingredient(claim: &Claim, h: &HashedUri, relationship: &Relationship) -> bool {
-        let Some(target) = assertion_label_from_uri(&h.url()) else {
-            return false;
+    fn references_ingredient(
+        claim: &Claim,
+        h: &HashedUri,
+        relationship: &Relationship,
+    ) -> Result<bool> {
+        let Some((label, instance)) = Self::ingredient_reference_label(claim.label(), &h.url())
+        else {
+            return Ok(false);
         };
-        claim.ingredient_assertions().iter().any(|i| {
-            i.label() == target
-                && vec_compare(i.hash(), &h.hash())
-                && Ingredient::from_assertion(i.assertion())
-                    .is_ok_and(|ingredient| &ingredient.relationship == relationship)
-        })
+
+        let Some(assertion) = claim.get_claim_assertion(&label, instance) else {
+            return Ok(false);
+        };
+
+        if !Ingredient::from_assertion(assertion.assertion())
+            .is_ok_and(|ingredient| &ingredient.relationship == relationship)
+        {
+            return Ok(false);
+        }
+
+        Self::ingredient_reference_hash_matches(assertion, h, claim.alg())
     }
 
     // Perform 2.x action validation check. An action's ingredient references must resolve
@@ -694,27 +746,20 @@ impl Claim {
 
                     // 2.b.iv.A opened must have a parentOf
                     if action.action() == c2pa_action::OPENED {
-                        let mut found_good = 0usize;
-
-                        if let Some(h) = &params.ingredient {
-                            // can we find a reference in the ingredient list
-                            // is it referenced from this manifest
-                            if Self::references_ingredient(claim, h, &Relationship::ParentOf) {
-                                found_good = 1;
-                            }
+                        let found_good = if let Some(h) = &params.ingredient {
+                            Self::references_ingredient(claim, h, &Relationship::ParentOf)?
                         } else if let Some(ingredients) = &params.ingredients {
-                            for h in ingredients {
-                                // can we find a reference in the ingredient list
-                                // is it referenced from this manifest
-                                found_good = usize::from(Self::references_ingredient(
+                            ingredients.len() == 1
+                                && Self::references_ingredient(
                                     claim,
-                                    h,
+                                    &ingredients[0],
                                     &Relationship::ParentOf,
-                                ));
-                            }
-                        }
+                                )?
+                        } else {
+                            false
+                        };
 
-                        if found_good != 1 {
+                        if !found_good {
                             let msg = Self::ingredient_mismatch_msg(
                                 claim,
                                 action_index,
@@ -734,26 +779,24 @@ impl Claim {
                     if action.action() == c2pa_action::PLACED
                         || action.action() == c2pa_action::REMOVED
                     {
-                        let mut found_good = 0usize;
+                        let mut found_good = false;
 
                         if let Some(h) = &params.ingredient {
-                            // can we find a reference in the ingredient list
-                            // is it referenced from this manifest
-                            if Self::references_ingredient(claim, h, &Relationship::ComponentOf) {
-                                found_good = 1;
-                            }
+                            found_good =
+                                Self::references_ingredient(claim, h, &Relationship::ComponentOf)?;
                         } else if let Some(h_vec) = &params.ingredients {
+                            found_good = !h_vec.is_empty();
+
                             for h in h_vec {
-                                // can we find a reference in the ingredient list
-                                // is it referenced from this manifest
-                                if Self::references_ingredient(claim, h, &Relationship::ComponentOf)
-                                {
-                                    found_good = 1;
-                                }
+                                found_good &= Self::references_ingredient(
+                                    claim,
+                                    h,
+                                    &Relationship::ComponentOf,
+                                )?;
                             }
                         }
 
-                        if found_good != 1 {
+                        if !found_good {
                             let msg = Self::ingredient_mismatch_msg(
                                 claim,
                                 action_index,
@@ -823,32 +866,25 @@ impl Claim {
                     || action.action() == c2pa_action::REPACKAGED
                 {
                     if let Some(params) = action.parameters() {
-                        let mut parent_tested = None; // on exists if action actually pointed to an ingredient
-                        if let Some(h) = &params.ingredient {
-                            // can we find a reference in the ingredient list
-                            // is it referenced from this manifest
-                            if Self::references_ingredient(claim, h, &Relationship::ParentOf) {
-                                parent_tested = Some(true);
+                        let parent_tested = if let Some(h) = &params.ingredient {
+                            Some(Self::references_ingredient(
+                                claim,
+                                h,
+                                &Relationship::ParentOf,
+                            )?)
+                        } else if let Some(h_vec) = &params.ingredients {
+                            let mut valid = !h_vec.is_empty();
+
+                            for h in h_vec {
+                                valid &=
+                                    Self::references_ingredient(claim, h, &Relationship::ParentOf)?;
                             }
 
-                            match parent_tested {
-                                Some(v) => parent_tested = Some(v),
-                                None => parent_tested = Some(false),
-                            }
-                        } else if let Some(h_vec) = &params.ingredients {
-                            for h in h_vec {
-                                // can we find a reference in the ingredient list
-                                // is it referenced from this manifest
-                                if Self::references_ingredient(claim, h, &Relationship::ParentOf) {
-                                    parent_tested = Some(true);
-                                }
-                            }
-                            match parent_tested {
-                                Some(v) => parent_tested = Some(v),
-                                None => parent_tested = Some(false),
-                            }
-                        }
-                        // will only exist if we actual tested for an ingredient
+                            Some(valid)
+                        } else {
+                            None
+                        };
+
                         if let Some(false) = parent_tested {
                             let msg = Self::ingredient_mismatch_msg(
                                 claim,
