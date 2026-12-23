@@ -25,12 +25,9 @@ use coset::CoseSign1;
 use serde::Serialize;
 
 use crate::{
-    crypto::{
-        cose::{
-            parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateInfo, CertificateTrustPolicy,
-            CoseError, TrustAnchorType, Verifier,
-        },
-        internal,
+    crypto::cose::{
+        parse_cose_sign1_for_sdk as parse_cose_sign1, CertificateInfo, CertificateTrustPolicy,
+        CoseError, TrustAnchorType, Verifier,
     },
     identity::{
         identity_assertion::signature_verifier::ToCredentialSummary, SignatureVerifier,
@@ -38,6 +35,7 @@ use crate::{
     },
     log_current_item,
     status_tracker::StatusTracker,
+    utils,
     validation_status::{CAWG_X509_SIGNATURE_MISMATCH, CAWG_X509_SIGNATURE_VALIDATED},
 };
 
@@ -266,7 +264,7 @@ impl X509SignatureReport {
                 alg: info.cert_info.alg,
                 issuer: info.cert_info.issuer_org.clone(),
                 common_name: info.cert_info.common_name.clone(),
-                time: info.cert_info.date.map(internal::time::format_with_offset),
+                time: info.cert_info.date.map(utils::time::format_with_offset),
                 cert_serial_number: info
                     .cert_info
                     .cert_serial_number

@@ -19,12 +19,13 @@ use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    crypto::{asn1::rfc3161::TstInfo, internal},
+    crypto::asn1::rfc3161::TstInfo,
     identity::{
         claim_aggregation::w3c_vc::credential::{CredentialV2, VerifiableCredentialSubtype},
         identity_assertion::signature_verifier::ToCredentialSummary,
         SignerPayload,
     },
+    utils,
 };
 
 /// TO DO: Doc -- looks like CredentialV2 for our specific use
@@ -159,7 +160,7 @@ pub struct VerifiedIdentity {
     /// time when the relationship between the _named actor_ and the _identity
     /// provider_ was verified by the _identity assertion generator._
     /// Leap-second inputs (`:60`) are rejected.
-    #[serde(rename = "verifiedAt", with = "internal::time::rfc3339")]
+    #[serde(rename = "verifiedAt", with = "utils::time::rfc3339")]
     pub verified_at: time::OffsetDateTime,
 
     /// ## Identity provider details
@@ -214,11 +215,11 @@ pub struct IcaCredentialSummary {
 
     issuer: UriBuf,
 
-    #[serde(rename = "validFrom", with = "internal::time::rfc3339::option")]
+    #[serde(rename = "validFrom", with = "utils::time::rfc3339::option")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     valid_from: Option<time::OffsetDateTime>,
 
-    #[serde(rename = "validUntil", with = "internal::time::rfc3339::option")]
+    #[serde(rename = "validUntil", with = "utils::time::rfc3339::option")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     valid_until: Option<time::OffsetDateTime>,
 

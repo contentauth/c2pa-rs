@@ -16,9 +16,11 @@
 
 use crate::{
     asset_io::{ObjectLocations, ObjectType, ReadSeek},
-    crypto::base64,
     error::{Error, Result},
-    utils::io_utils::{stream_len, ReaderUtils},
+    utils::{
+        base64,
+        io_utils::{stream_len, ReaderUtils},
+    },
 };
 
 /// `c2pa.hash.data` layout: excluded manifest region, plus content before/after.

@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::{
     assertion::{AssertionBase, AssertionData, AssertionDecodeError},
     assertions::labels,
-    crypto::base64::decode_b64_wrapped,
     error::{Error, Result},
+    utils::base64::decode_b64_wrapped,
 };
 
 /// Assertions in C2PA can be stored in several formats

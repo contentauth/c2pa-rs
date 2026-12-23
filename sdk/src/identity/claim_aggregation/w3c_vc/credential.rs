@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::{
-    crypto::internal,
     identity::claim_aggregation::w3c_vc::serialization::{not_null, one_or_many},
+    utils,
 };
 
 pub const VERIFIABLE_CREDENTIAL_CONTEXT: &Iri =
@@ -56,12 +56,12 @@ where
     pub issuer: UriBuf,
 
     /// Beginning of the validity period. Leap-second inputs (`:60`) are rejected.
-    #[serde(rename = "validFrom", with = "internal::time::rfc3339::option")]
+    #[serde(rename = "validFrom", with = "utils::time::rfc3339::option")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_from: Option<OffsetDateTime>,
 
     /// End of the validity period. Leap-second inputs (`:60`) are rejected.
-    #[serde(rename = "validUntil", with = "internal::time::rfc3339::option")]
+    #[serde(rename = "validUntil", with = "utils::time::rfc3339::option")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<OffsetDateTime>,
 

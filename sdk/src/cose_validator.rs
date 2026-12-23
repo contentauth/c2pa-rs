@@ -364,7 +364,7 @@ pub mod tests {
 
                         let certificate_pem = format!(
                             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-                            crate::crypto::base64::encode(&certificates[0])
+                            crate::utils::base64::encode(&certificates[0])
                         );
 
                         policy

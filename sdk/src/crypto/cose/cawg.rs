@@ -30,12 +30,11 @@ use crate::{
             parse_cose_sign1_for_sdk as parse_cose_sign1, validate_cose_tst_info, CertificateInfo,
             CertificateTrustError, CertificateTrustPolicy, CoseError, TimeStampStorage, Verifier,
         },
-        internal,
     },
     log_item,
     pki::time_stamp::{verify_time_stamp, TimeStampError},
     status_tracker::StatusTracker,
-    validation_status,
+    utils, validation_status,
 };
 
 // The first instant outside 31 December 2027, in UTC.
@@ -323,7 +322,7 @@ impl Verifier<'_> {
 
             let acceptable = interim_certificate_is_acceptable(
                 &certificates[0],
-                internal::time::utc_now(),
+                utils::time::utc_now(),
                 timestamp,
                 &effective_policy,
             );
@@ -649,7 +648,7 @@ mod tests {
     fn pem(der: &[u8]) -> Vec<u8> {
         format!(
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-            crate::crypto::base64::encode(der),
+            crate::utils::base64::encode(der),
         )
         .into_bytes()
     }

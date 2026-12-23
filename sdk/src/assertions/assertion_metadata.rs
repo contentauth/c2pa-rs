@@ -21,9 +21,9 @@ use serde_json::Value;
 use crate::{
     assertion::{Assertion, AssertionBase, AssertionCbor},
     assertions::{labels, region_of_interest::RegionOfInterest},
-    crypto::internal,
     error::Result,
     hashed_uri::HashedUri,
+    utils,
     utils::cbor_types::DateT,
 };
 
@@ -58,7 +58,7 @@ impl AssertionMetadata {
     pub const LABEL: &'static str = labels::ASSERTION_METADATA;
 
     pub fn new() -> Self {
-        let now = internal::time::utc_now();
+        let now = utils::time::utc_now();
         let date_time = format!(
             "{}T{:02}:{:02}:{:02}.{:03}Z",
             now.date(),

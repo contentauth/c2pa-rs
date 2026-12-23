@@ -1845,7 +1845,7 @@ mod verifier_tests {
         ctp.add_trust_anchors(
             format!(
                 "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-                crate::crypto::base64::encode(&chain.ca_der)
+                crate::utils::base64::encode(&chain.ca_der)
             )
             .as_bytes(),
             "http://some_trust_list",

@@ -23,11 +23,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     assertion::AssertionBase,
     assertions::Ingredient,
-    crypto::internal,
     jumbf::labels::{self, manifest_label_from_uri},
     spec_versions::C2PA_VALIDATOR_VERSION,
     status_tracker::{LogKind, StatusTracker},
     store::Store,
+    utils,
     validation_status::{self, log_kind, ValidationStatus},
 };
 
@@ -366,8 +366,7 @@ impl ValidationResults {
                 results.add_status(status);
             }
         }
-        results.validation_time =
-            Some(internal::time::format_with_offset(internal::time::utc_now()));
+        results.validation_time = Some(utils::time::format_with_offset(utils::time::utc_now()));
         results
     }
 

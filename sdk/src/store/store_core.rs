@@ -27,10 +27,7 @@ use crate::{
     },
     claim::{Claim, ClaimAssertion},
     context::{Context, ProgressPhase},
-    crypto::{
-        cose::{CertificateTrustPolicy, TrustAnchorType},
-        hash::sha256,
-    },
+    crypto::cose::{CertificateTrustPolicy, TrustAnchorType},
     dynamic_assertion::{
         AsyncDynamicAssertion, DynamicAssertion, DynamicAssertionContent, PartialClaim,
     },
@@ -51,7 +48,7 @@ use crate::{
     settings::{TrustListKind, MAX_ASSERTIONS},
     status_tracker::{ErrorBehavior, StatusTracker},
     store::{InvalidClaimError, StoreValidationInfo},
-    utils::is_zero,
+    utils::{hash::sha256, is_zero},
     validation_results::validation_codes::{
         ASSERTION_CBOR_INVALID, ASSERTION_JSON_INVALID, ASSERTION_MISSING, CLAIM_MALFORMED,
     },

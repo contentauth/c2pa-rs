@@ -152,7 +152,7 @@ impl IssuerResponder {
             )
         } else {
             ResponderId::ByKey(
-                OctetString::new(crate::crypto::hash::sha1(
+                OctetString::new(crate::utils::hash::sha1(
                     issuer
                         .tbs_certificate
                         .subject_public_key_info
@@ -164,7 +164,7 @@ impl IssuerResponder {
         };
 
         basic.tbs_response_data.responses[0].cert_id.issuer_key_hash =
-            OctetString::new(crate::crypto::hash::sha1(
+            OctetString::new(crate::utils::hash::sha1(
                 issuer
                     .tbs_certificate
                     .subject_public_key_info

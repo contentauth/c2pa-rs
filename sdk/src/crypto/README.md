@@ -8,6 +8,9 @@ Its Rust-native ECDSA backend uses `ecdsa` 0.17 and `p256`, `p384`, and `p521`
 zeroization support. P-521 signing now uses deterministic RFC6979, like P-256
 and P-384.
 
+Crate-private Base64, hash, and time helpers live in `utils::base64`,
+`utils::hash`, and `utils::time`, respectively.
+
 ## Signing
 
 | C2PA `SigningAlg` | Default (*) | `feature = "rust_native_crypto"` (*) | WASM |

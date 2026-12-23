@@ -648,7 +648,7 @@ pub mod tests {
     use super::*;
     use crate::{
         assertions::{Action, Actions},
-        crypto::base64::encode_b64_wrapped,
+        utils::base64::encode_b64_wrapped,
     };
 
     #[test]

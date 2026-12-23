@@ -4477,7 +4477,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 reference["hash"],
-                json!(crate::crypto::base64::encode_b64_wrapped(&original.hash()))
+                json!(crate::utils::base64::encode_b64_wrapped(&original.hash()))
             );
         }
     }
@@ -4768,7 +4768,7 @@ mod tests {
                 "alg": "com.example.watermark.1",
                 "blocks": [{
                     "scope": {},
-                    "value": crate::crypto::base64::encode_b64_wrapped(&payload)
+                    "value": crate::utils::base64::encode_b64_wrapped(&payload)
                 }]
             },
         }))

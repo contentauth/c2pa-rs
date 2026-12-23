@@ -18,8 +18,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    crypto::base64::{decode_b64_wrapped, encode_b64_wrapped},
     error::Result,
+    utils::base64::{decode_b64_wrapped, encode_b64_wrapped},
 };
 
 /// Converts serializable data to json_b64, representing byte strings as `b64'<base64>'`.
