@@ -100,7 +100,7 @@ impl OcspResponse {
 
     /// As [`from_der_checked`](Self::from_der_checked), evaluated at the
     /// current time `now`.
-    fn from_der_checked_at(
+    pub(crate) fn from_der_checked_at(
         der: &[u8],
         signing_cert_chain: &[Vec<u8>],
         signing_time: Option<time::OffsetDateTime>,
