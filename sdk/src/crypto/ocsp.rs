@@ -402,7 +402,7 @@ pub(crate) mod tests {
     /// `response_*.der` fixtures were issued for. Used to satisfy the RFC 6960
     /// certId binding check.
     fn signing_cert_chain() -> Vec<Vec<u8>> {
-        let pem = include_bytes!("../../../tests/fixtures/crypto/ocsp/ocsp_chain.pem");
+        let pem = include_bytes!("../../tests/fixtures/crypto/ocsp/ocsp_chain.pem");
         pem::parse_many(pem)
             .unwrap()
             .into_iter()
@@ -585,7 +585,7 @@ pub(crate) mod tests {
 
     #[test]
     fn trailing_bytes_after_response_preserve_legacy_status() {
-        let original = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let original = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
         let signing_time = Some(time::macros::datetime!(2023-02-01 08:00:00 UTC));
 
         for suffix in [b"\0".as_slice(), b"\x30\x00".as_slice()] {
@@ -612,7 +612,7 @@ pub(crate) mod tests {
         wasm_bindgen_test
     )]
     fn good() {
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -637,7 +637,7 @@ pub(crate) mod tests {
         wasm_bindgen_test
     )]
     fn revoked() {
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_revoked.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -663,7 +663,7 @@ pub(crate) mod tests {
     fn revoked_status_uses_current_uri() {
         // OCSP status codes must identify the claim signature box (the
         // tracker's current URI), not a placeholder label.
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_revoked.der");
         let signature_uri = "self#jumbf=/c2pa/urn:c2pa:test/c2pa.signature";
 
         let mut validation_log = StatusTracker::default();
@@ -693,7 +693,7 @@ pub(crate) mod tests {
         wasm_bindgen_test
     )]
     fn unknown() {
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_unknown.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_unknown.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -779,7 +779,7 @@ pub(crate) mod tests {
     )]
     fn response_from_the_future_is_ignored() {
         // response_good.der has thisUpdate 2025-03-07T14:53:24Z.
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
         let signing_time = time::macros::datetime!(2023-02-01 08:00:00 UTC);
 
         let this_update = time::macros::datetime!(2025-03-07 14:53:24 UTC);
@@ -815,7 +815,7 @@ pub(crate) mod tests {
         wasm_bindgen_test
     )]
     fn validity() {
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -846,7 +846,7 @@ pub(crate) mod tests {
         // Regression test for VULN-34623: a validly-signed "good" OCSP response
         // whose certId does not identify the signing certificate must not
         // produce a SIGNING_CREDENTIAL_NOT_REVOKED attestation.
-        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
+        let rsp_data = include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der");
 
         let mut validation_log = StatusTracker::default();
 
@@ -888,7 +888,7 @@ pub(crate) mod tests {
 
         let mut log = StatusTracker::default();
         OcspResponse::from_der_checked(
-            include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der"),
+            include_bytes!("../../tests/fixtures/crypto/ocsp/response_good.der"),
             &signing_cert_chain(),
             None,
             &mut log,
@@ -905,7 +905,7 @@ pub(crate) mod tests {
     fn uninterpretable_responses_preserve_der_without_asserting_status() {
         let mut responses = vec![Vec::new(), vec![0xde, 0xad]];
         let mut response = Response::from_der(include_bytes!(
-            "../../../tests/fixtures/crypto/ocsp/response_good.der"
+            "../../tests/fixtures/crypto/ocsp/response_good.der"
         ))
         .unwrap();
         response.response_status =
@@ -1215,7 +1215,7 @@ pub(crate) mod tests {
         let chain = signing_cert_chain();
         let mut leaf = Certificate::from_der(&chain[0]).unwrap();
         let mut issuer = Certificate::from_der(&chain[1]).unwrap();
-        let rsa_cert = pem::parse_many(include_bytes!("../../../tests/fixtures/certs/ps256.pub"))
+        let rsa_cert = pem::parse_many(include_bytes!("../../tests/fixtures/certs/ps256.pub"))
             .unwrap()
             .remove(0);
 
@@ -1249,7 +1249,7 @@ pub(crate) mod tests {
 
             leaf.tbs_certificate.signature = leaf.signature_algorithm.clone();
             let signer = c2pa_raw_crypto::signer_from_private_key(
-                include_bytes!("../../../tests/fixtures/certs/ps256.pem"),
+                include_bytes!("../../tests/fixtures/certs/ps256.pem"),
                 alg,
             )
             .unwrap();
@@ -1419,7 +1419,7 @@ pub(crate) mod tests {
     fn issuer_signed_revoked_and_unknown_responses_preserve_status_codes() {
         let responder = IssuerResponder::new();
         let outer = Response::from_der(include_bytes!(
-            "../../../tests/fixtures/crypto/ocsp/response_revoked.der"
+            "../../tests/fixtures/crypto/ocsp/response_revoked.der"
         ))
         .unwrap();
 
