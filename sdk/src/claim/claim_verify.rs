@@ -312,6 +312,51 @@ impl Claim {
         result
     }
 
+    /// Whether `h`, from a `c2pa.deleted` action's `ingredients`, is a valid hashed URI to a
+    /// `componentOf` ingredient assertion in a manifest other than `claim`'s, or to a redacted
+    /// ingredient assertion in one, per the spec's _Validate Assertions_ section.
+    fn is_deleted_ingredient_ref(
+        claim: &Claim,
+        svi: &StoreValidationInfo<'_>,
+        h: &HashedUri,
+    ) -> Result<bool> {
+        let url = h.url();
+        let Some(target) = manifest_label_from_uri(&url) else {
+            return Ok(false); // a relative reference is to this manifest
+        };
+        if target == claim.label() {
+            return Ok(false);
+        }
+
+        let Some((label, instance)) = Self::ingredient_reference_label(&target, &url) else {
+            return Ok(false);
+        };
+
+        let Some(target_claim) = svi.manifest_map.get(&target) else {
+            return Ok(false);
+        };
+
+        let redacted = svi.redactions.iter().any(|r| {
+            manifest_label_from_uri(r).is_some_and(|m| m == target)
+                && Self::ingredient_reference_label(&target, r).as_ref()
+                    == Some(&(label.clone(), instance))
+        });
+        if redacted {
+            return Ok(true);
+        }
+        let Some(ca) = target_claim.get_claim_assertion(&label, instance) else {
+            return Ok(false);
+        };
+
+        if !Ingredient::from_assertion(ca.assertion())
+            .is_ok_and(|i| i.relationship == Relationship::ComponentOf)
+        {
+            return Ok(false);
+        }
+
+        Self::ingredient_reference_hash_matches(ca, h, claim.alg())
+    }
+
     // Build a diagnostic message for ingredientMismatch errors, showing the failing
     // action's index, type, each referenced ingredient URL, the actual relationship
     // found (vs. the expected one), and whether the reference's hash matches.
@@ -827,6 +872,31 @@ impl Claim {
                                 action.action(),
                                 params,
                                 "componentOf",
+                            );
+                            log_item!(label.clone(), msg.clone(), "verify_actions")
+                                .validation_status(
+                                    validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH,
+                                )
+                                .failure_no_throw(validation_log, Error::ValidationRule(msg));
+                        }
+                    }
+                }
+
+                // c2pa.deleted: an `ingredients` parameter must reference componentOf ingredient
+                // assertions in another manifest, with matching hashes, or redacted ones
+                if action.action() == c2pa_action::DELETED {
+                    if let Some(refs) = action.parameters().and_then(|p| p.ingredients.as_ref()) {
+                        let mut bad = Vec::new();
+
+                        for reference in refs {
+                            if !Self::is_deleted_ingredient_ref(claim, svi, reference)? {
+                                bad.push(reference.url());
+                            }
+                        }
+
+                        if refs.is_empty() || !bad.is_empty() {
+                            let msg = format!(
+                                "action[{action_index}] ('c2pa.deleted') must reference componentOf ingredient(s) in another manifest; invalid: {bad:?}"
                             );
                             log_item!(label.clone(), msg.clone(), "verify_actions")
                                 .validation_status(
