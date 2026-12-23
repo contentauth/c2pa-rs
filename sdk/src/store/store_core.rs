@@ -1415,6 +1415,7 @@ impl Store {
         let dynamic_assertions = signer.dynamic_assertions();
         let _da_uris = self.add_dynamic_assertion_placeholders(&dynamic_assertions)?;
 
+        context.check_progress(ProgressPhase::SerializingPlaceholder, 1, 1)?;
         self.to_jumbf_internal(signer.reserve_size())
     }
 

@@ -2650,6 +2650,8 @@ impl Builder {
     /// This method automatically adds an appropriate hash assertion if none exists,
     /// based on the asset format. For BMFF formats, it adds a BmffHash; otherwise,
     /// it adds a DataHash. If a hash assertion already exists, it is used as-is.
+    /// An added hash assertion stays on the Builder, also when a later step fails
+    /// or is cancelled.
     ///
     /// # Workflow
     /// 1. (Optional) Add a pre-sized hash assertion to the Builder
@@ -2694,6 +2696,11 @@ impl Builder {
             return Err(Error::BadParam(
                 "Builder cannot have multiple hash binding assertions (DataHash, BmffHash, or BoxHash)".to_string()
             ));
+        }
+
+        if hash_count > 0 || self.needs_placeholder(format) {
+            self.context
+                .check_progress(ProgressPhase::BuildingPlaceholder, 1, 1)?;
         }
 
         // If no hash exists, add an appropriate placeholder based on format
@@ -4065,6 +4072,7 @@ mod tests {
     #![allow(deprecated)]
     use std::{
         io::{self, Cursor},
+        sync::Mutex,
         vec,
     };
 
@@ -12597,6 +12605,77 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_progress_placeholder_phases_go_in_order() {
+        let run = |cancel_at: Option<ProgressPhase>| {
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let callback_received = received.clone();
+            let ctx = test_context()
+                .with_progress_callback(move |phase, _, _| {
+                    let keep_going = cancel_at.as_ref() != Some(&phase);
+                    callback_received.lock().unwrap().push(phase);
+                    keep_going
+                })
+                .into_shared();
+            let mut builder = Builder::from_shared_context(&ctx)
+                .with_definition(simple_manifest_json())
+                .unwrap();
+            let result = builder.placeholder("image/jpeg").map(|_| ());
+            let phases = received.lock().unwrap().clone();
+            let has_data_hash = builder.find_assertion::<DataHash>(DataHash::LABEL).is_ok();
+            (result, phases, has_data_hash)
+        };
+        let position = |phases: &[ProgressPhase], phase: ProgressPhase| {
+            phases.iter().position(|reported| *reported == phase)
+        };
+
+        let (result, phases, has_data_hash) = run(None);
+        result.unwrap();
+        assert!(has_data_hash);
+        let building_at = position(&phases, ProgressPhase::BuildingPlaceholder).unwrap();
+        let serializing_at = position(&phases, ProgressPhase::SerializingPlaceholder).unwrap();
+        assert!(building_at < serializing_at, "{phases:?}");
+
+        for phase in [
+            ProgressPhase::BuildingPlaceholder,
+            ProgressPhase::SerializingPlaceholder,
+        ] {
+            let (result, phases, _) = run(Some(phase.clone()));
+            assert!(
+                matches!(result, Err(Error::OperationCancelled)),
+                "cancel at {phase:?}: {result:?}"
+            );
+            assert_eq!(phases.last(), Some(&phase));
+        }
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let callback_received = received.clone();
+        let ctx = Context::new()
+            .with_settings(serde_json::json!({"builder": {"prefer_box_hash": true}}).to_string())
+            .unwrap()
+            .with_progress_callback(move |phase, _, _| {
+                callback_received.lock().unwrap().push(phase);
+                true
+            });
+        let mut builder = Builder::from_context(ctx)
+            .with_definition(simple_manifest_json())
+            .unwrap();
+        assert!(builder.placeholder("image/jpeg").unwrap().is_empty());
+        assert!(received.lock().unwrap().is_empty());
+
+        let mut data_hash = DataHash::new("jumbf manifest", "sha256");
+        data_hash.add_exclusion(HashRange::new(0u64, 2u64));
+        data_hash
+            .gen_hash_from_stream(&mut std::io::Cursor::new(vec![0u8; 10]))
+            .unwrap();
+        builder.add_assertion(DataHash::LABEL, &data_hash).unwrap();
+        builder.placeholder("image/jpeg").unwrap();
+        let phases = received.lock().unwrap().clone();
+        let building_at = position(&phases, ProgressPhase::BuildingPlaceholder).unwrap();
+        let serializing_at = position(&phases, ProgressPhase::SerializingPlaceholder).unwrap();
+        assert!(building_at < serializing_at, "{phases:?}");
     }
 
     #[test]

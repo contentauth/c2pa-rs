@@ -75,7 +75,57 @@ pub enum ProgressPhase {
     FetchingOCSP,
     /// Fetching a timestamp from a remote TSA over the network.
     FetchingTimestamp,
+    /// Building the manifest store for the placeholder.
+    BuildingPlaceholder,
+    /// Serializing the placeholder manifest store to JUMBF.
+    SerializingPlaceholder,
+    /// A phase named by a key, reported by code outside c2pa.
+    Named(NamedPhase),
 }
+
+/// A progress phase named by a unique key.
+///
+/// Two named phases are equal when their keys and slots are equal. A received phase has the
+/// slot of the reporting context, so compare received phases by [`NamedPhase::key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedPhase {
+    key: Arc<str>,
+    slot: Option<u8>,
+}
+
+impl NamedPhase {
+    /// Creates the phase named by `key`.
+    ///
+    /// # Errors
+    /// Returns [`Error::BadParam`] if `key` is empty, contains NUL, or is longer than
+    /// 255 bytes.
+    pub fn new(key: &str) -> Result<Self> {
+        if key.is_empty() || key.len() > MAX_PHASE_KEY_LEN || key.contains('\0') {
+            return Err(Error::BadParam(format!(
+                "progress phase key must be 1 to {MAX_PHASE_KEY_LEN} bytes without NUL"
+            )));
+        }
+        Ok(Self {
+            key: key.into(),
+            slot: None,
+        })
+    }
+
+    /// Returns the key of this phase.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Returns the slot of this key on the reporting context, or `None` if that context did
+    /// not register the key. A phase from [`NamedPhase::new`] has no slot. The C API derives
+    /// the phase number from the slot.
+    #[doc(hidden)]
+    pub fn slot(&self) -> Option<u8> {
+        self.slot
+    }
+}
+
+const MAX_PHASE_KEY_LEN: usize = 255;
 
 /// Progress callback function type.
 ///
@@ -85,8 +135,9 @@ pub enum ProgressPhase {
 /// * `phase` – the current [`ProgressPhase`], which fully describes what the SDK
 ///   is doing.  No separate message string is provided; callers should derive any
 ///   user-visible text from `phase` in whatever language they need.
-/// * `step`  – monotonically increasing counter within the current phase, starting
-///   at `1`.  Resets to `1` at the start of each new phase.  Use it as a liveness
+/// * `step`  – non-decreasing counter within the current phase, starting
+///   at `1`.  Resets to `1` at the start of each new phase.  A named phase can resume
+///   after other phases report, and a new run of it restarts at `1`.  Use it as a liveness
 ///   signal: as long as `step` keeps rising, the SDK is making forward progress.
 ///   The unit is phase-specific (e.g. chunk index for [`ProgressPhase::Hashing`],
 ///   ingredient index for [`ProgressPhase::VerifyingIngredient`]) and should
@@ -358,6 +409,8 @@ pub struct Context {
     /// Custom handlers are searched first; last-registered wins when two handlers claim the
     /// same format.
     io: HandlerRegistry,
+    /// Keys of the named phases registered with `register_progress_phase`, by slot.
+    progress_phases: Vec<Arc<str>>,
 }
 
 impl Default for Context {
@@ -378,6 +431,7 @@ impl Default for Context {
             #[cfg(not(target_arch = "wasm32"))]
             scheduler: None,
             io: HandlerRegistry::with_fallback(crate::jumbf_io::default_handler_registry()),
+            progress_phases: Vec::new(),
         }
     }
 }
@@ -391,6 +445,10 @@ impl std::fmt::Debug for Context {
 }
 
 impl Context {
+    /// The maximum number of keys [`Context::register_progress_phase`] accepts on one context.
+    #[doc(hidden)]
+    pub const PROGRESS_PHASE_SLOTS: usize = 32;
+
     /// Creates a new Context with default settings.
     ///
     /// The default Context will load settings from environment variables or configuration
@@ -990,8 +1048,8 @@ impl Context {
     /// Register a progress callback that will be invoked at key phases of
     /// long-running operations (signing, hashing, embedding, etc.).
     ///
-    /// The callback receives the current [`ProgressPhase`], a monotonically
-    /// increasing step counter, and an optional total (see [`ProgressCallbackFunc`]
+    /// The callback receives the current [`ProgressPhase`], a
+    /// non-decreasing step counter, and an optional total (see [`ProgressCallbackFunc`]
     /// for the full `step`/`total` semantics).  Returning `false` from the callback
     /// will cause the operation to return [`Error::OperationCancelled`] at the next
     /// safe checkpoint.
@@ -1026,6 +1084,51 @@ impl Context {
     /// Returns the progress callback, if any.
     pub fn progress_callback(&self) -> Option<Arc<ProgressCallbackFunc>> {
         self.progress_callback.clone()
+    }
+
+    /// Registers the named phase `key` on this context and returns its slot.
+    /// A key registered before keeps its slot.
+    ///
+    /// A clone copies the registered keys but shares the progress callback,
+    /// so register every key before cloning.
+    ///
+    /// # Errors
+    /// Returns [`Error::BadParam`] for a key [`NamedPhase::new`] rejects, or for a new key
+    /// when [`Context::PROGRESS_PHASE_SLOTS`] keys are registered.
+    #[doc(hidden)]
+    pub fn register_progress_phase(&mut self, key: &str) -> Result<u8> {
+        if let Some(slot) = self.progress_phase_slot(key) {
+            return Ok(slot);
+        }
+        let key = NamedPhase::new(key)?.key;
+        if self.progress_phases.len() >= Self::PROGRESS_PHASE_SLOTS {
+            return Err(Error::BadParam(format!(
+                "this context already has the maximum of {} progress phase keys registered",
+                Self::PROGRESS_PHASE_SLOTS
+            )));
+        }
+        self.progress_phases.push(key);
+        Ok((self.progress_phases.len() - 1) as u8)
+    }
+
+    /// Returns the slot of `key` on this context, if `key` is registered.
+    fn progress_phase_slot(&self, key: &str) -> Option<u8> {
+        self.progress_phases
+            .iter()
+            .position(|known| **known == *key)
+            .map(|slot| slot as u8)
+    }
+
+    /// Returns the named phase registered in `slot` on this context, if any.
+    /// `c2pa_context_check_progress` calls this method.
+    #[doc(hidden)]
+    pub fn progress_phase_by_slot(&self, slot: u8) -> Option<NamedPhase> {
+        self.progress_phases
+            .get(usize::from(slot))
+            .map(|key| NamedPhase {
+                key: key.clone(),
+                slot: Some(slot),
+            })
     }
 
     /// Request cancellation of any in-progress operation on this context and its clones.
@@ -1063,11 +1166,15 @@ impl Context {
     /// embedded cancel flag.  Returns [`Error::OperationCancelled`] if either
     /// signals a stop.
     ///
-    /// `step` is a monotonically increasing counter within `phase` (resets to `1`
+    /// `step` is a non-decreasing counter within `phase` (resets to `1`
     /// at each new phase).  `total` is `0` for indeterminate, `1` for single-shot,
     /// or `> 1` for a determinate phase where `step / total` gives a completion
     /// fraction.  See [`ProgressCallbackFunc`] for the full semantics.
     pub(crate) fn check_progress(&self, phase: ProgressPhase, step: u32, total: u32) -> Result<()> {
+        let mut phase = phase;
+        if let ProgressPhase::Named(named) = &mut phase {
+            named.slot = self.progress_phase_slot(&named.key);
+        }
         log::info!("progress: phase={phase:?} step={step}/{total}");
         if let Some(cb) = self.progress_callback.as_deref() {
             if !cb(phase, step, total) {
@@ -1079,11 +1186,78 @@ impl Context {
         }
         Ok(())
     }
+
+    /// Reports a checkpoint of a named `phase`, then checks for cancellation.
+    ///
+    /// `step` and `total` follow the [`ProgressCallbackFunc`] contract.
+    /// Use a [`ProgressReporter`] to count the steps.
+    ///
+    /// If the progress callback calls this method, the callback runs again inside itself.
+    /// A callback that does this on every call recurses until the stack overflows.
+    ///
+    /// # Errors
+    /// Returns [`Error::BadParam`] if `step` is `0` or greater than a non-zero `total`.
+    /// Returns [`Error::OperationCancelled`] if the progress callback returns `false`
+    /// or the context was cancelled.
+    pub fn report_progress(&self, phase: &NamedPhase, step: u32, total: u32) -> Result<()> {
+        if step == 0 || (total > 0 && step > total) {
+            return Err(Error::BadParam(format!(
+                "progress step {step} of {total} must be at least 1 and at most a non-zero total"
+            )));
+        }
+        self.check_progress(ProgressPhase::Named(phase.clone()), step, total)
+    }
+
+    /// Returns a [`ProgressReporter`] for a run of `phase`.
+    /// `total` is the step count, or `0` when it is not known.
+    pub fn progress_reporter(&self, phase: &NamedPhase, total: u32) -> ProgressReporter<'_> {
+        ProgressReporter {
+            context: self,
+            phase: phase.clone(),
+            step: 0,
+            total,
+        }
+    }
+}
+
+/// Reports the checkpoints of one run of one [`NamedPhase`], with steps from 1.
+///
+/// Created by [`Context::progress_reporter`].
+#[derive(Debug)]
+#[must_use = "a ProgressReporter reports nothing until advance_progress() is called"]
+pub struct ProgressReporter<'a> {
+    context: &'a Context,
+    phase: NamedPhase,
+    step: u32,
+    total: u32,
+}
+
+impl ProgressReporter<'_> {
+    /// Reports the next step and checks for cancellation.
+    ///
+    /// A determinate run stays at its last step when advanced past `total`.
+    ///
+    /// # Errors
+    /// Returns [`Error::OperationCancelled`] if the progress callback returns `false`
+    /// or the context was cancelled. The reporter counts the step even when this call
+    /// returns an error.
+    pub fn advance_progress(&mut self) -> Result<()> {
+        if self.total == 0 || self.step < self.total {
+            self.step = self.step.saturating_add(1);
+        }
+        self.context
+            .report_progress(&self.phase, self.step, self.total)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    };
+
     use http::Request;
 
     use super::*;
@@ -1168,6 +1342,7 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             scheduler: None,
             io: HandlerRegistry::new(),
+            progress_phases: Vec::new(),
         };
 
         // Update settings to ensure no signer configuration
@@ -1247,6 +1422,7 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             scheduler: None,
             io: HandlerRegistry::new(),
+            progress_phases: Vec::new(),
         };
 
         // Verify that async_signer() returns an error when no async signer settings are present
@@ -1342,6 +1518,129 @@ mod tests {
             context.check_progress(ProgressPhase::Hashing, 2, 0),
             Err(Error::OperationCancelled)
         ));
+    }
+
+    #[test]
+    fn test_named_phase_carries_the_registered_slot() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let callback_received = received.clone();
+        let mut context = Context::new().with_progress_callback(move |phase, _, _| {
+            if let ProgressPhase::Named(phase) = phase {
+                callback_received.lock().unwrap().push(phase);
+            }
+            true
+        });
+        let key = "org.example.test.registered";
+        let mut other = Context::new();
+        other.register_progress_phase(key).unwrap();
+        let other_phase = other.progress_phase_by_slot(0).unwrap();
+        context.report_progress(&other_phase, 1, 1).unwrap();
+        assert_eq!(context.register_progress_phase(key).unwrap(), 0);
+        assert_eq!(context.register_progress_phase(key).unwrap(), 0);
+        let registered = NamedPhase::new(key).unwrap();
+        let unregistered = NamedPhase::new("org.example.test.unregistered").unwrap();
+        context.report_progress(&registered, 1, 1).unwrap();
+        context.report_progress(&unregistered, 1, 1).unwrap();
+        Context::clone(&context)
+            .report_progress(&registered, 1, 1)
+            .unwrap();
+        let received = received.lock().unwrap();
+        let slots: Vec<_> = received.iter().map(NamedPhase::slot).collect();
+        assert_eq!(slots, [None, Some(0), None, Some(0)]);
+        assert_eq!(received[1], context.progress_phase_by_slot(0).unwrap());
+        assert_ne!(received[1], registered);
+    }
+
+    #[test]
+    fn test_progress_reporter_counts_a_cancelled_step() {
+        let refused_once = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (callback_refused, callback_received) = (refused_once.clone(), received.clone());
+        let context = Context::new().with_progress_callback(move |_, step, _| {
+            callback_received.lock().unwrap().push(step);
+            callback_refused.swap(true, Ordering::Relaxed)
+        });
+        let mut reporter =
+            context.progress_reporter(&NamedPhase::new("org.example.test.retry").unwrap(), 2);
+        assert!(matches!(
+            reporter.advance_progress(),
+            Err(Error::OperationCancelled)
+        ));
+        reporter.advance_progress().unwrap();
+        assert_eq!(*received.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn test_invalid_custom_phase_registrations_are_rejected() {
+        for key in ["", "a\0b", &"k".repeat(MAX_PHASE_KEY_LEN + 1)] {
+            assert!(matches!(NamedPhase::new(key), Err(Error::BadParam(_))));
+        }
+        let multibyte = format!("{}k", "é".repeat((MAX_PHASE_KEY_LEN - 1) / 2));
+        assert_eq!(multibyte.len(), MAX_PHASE_KEY_LEN);
+        assert_eq!(NamedPhase::new(&multibyte).unwrap().key(), multibyte);
+        let mut context = Context::new();
+        for slot in 0..Context::PROGRESS_PHASE_SLOTS {
+            context
+                .register_progress_phase(&format!("org.example.test.slot{slot}"))
+                .unwrap();
+        }
+        assert!(matches!(
+            context.register_progress_phase("org.example.test.one_too_many"),
+            Err(Error::BadParam(_))
+        ));
+        let last_phase = context.progress_phase_by_slot(31).unwrap();
+        assert_eq!(
+            (last_phase.key(), last_phase.slot()),
+            ("org.example.test.slot31", Some(31))
+        );
+        assert_eq!(context.progress_phase_by_slot(32), None);
+    }
+
+    #[test]
+    fn test_valid_progress_reporter_counts_steps_and_report_progress() {
+        let named = NamedPhase::new("org.example.test.reporter").unwrap();
+        let phase = ProgressPhase::Named(named.clone());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let callback_received = received.clone();
+        let context = Context::new().with_progress_callback(move |phase, step, total| {
+            callback_received.lock().unwrap().push((phase, step, total));
+            true
+        });
+        let mut determinate = context.progress_reporter(&named, 2);
+        determinate.advance_progress().unwrap();
+        determinate.advance_progress().unwrap();
+        determinate.advance_progress().unwrap();
+        let mut indeterminate = context.progress_reporter(&named, 0);
+        indeterminate.advance_progress().unwrap();
+        indeterminate.advance_progress().unwrap();
+        let mut near_max = ProgressReporter {
+            context: &context,
+            phase: named.clone(),
+            step: u32::MAX - 1,
+            total: 0,
+        };
+        near_max.advance_progress().unwrap();
+        near_max.advance_progress().unwrap();
+        context.report_progress(&named, 7, 9).unwrap();
+        for (step, total) in [(0, 3), (4, 3)] {
+            assert!(matches!(
+                context.report_progress(&named, step, total),
+                Err(Error::BadParam(_))
+            ));
+        }
+        assert_eq!(
+            *received.lock().unwrap(),
+            [
+                (phase.clone(), 1, 2),
+                (phase.clone(), 2, 2),
+                (phase.clone(), 2, 2),
+                (phase.clone(), 1, 0),
+                (phase.clone(), 2, 0),
+                (phase.clone(), u32::MAX, 0),
+                (phase.clone(), u32::MAX, 0),
+                (phase, 7, 9)
+            ]
+        );
     }
 
     #[test]
@@ -1581,6 +1880,7 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             scheduler: None,
             io: HandlerRegistry::new(),
+            progress_phases: Vec::new(),
         };
         assert!(matches!(source.signer(), Err(Error::MissingSignerSettings)));
         let _ = source.resolver();
