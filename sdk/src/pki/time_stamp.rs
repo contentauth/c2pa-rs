@@ -1600,7 +1600,8 @@ mod request_tests {
         wasm_bindgen_test
     )]
     #[test]
-    fn retry_workflow_yields_correlated_delays_and_replays_deterministically() {
+    fn retry_workflow_yields_correlated_delays_and_replays_deterministically(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // Drive the same host transcript twice, without a clock, network, or sleep.
         let mut traces = Vec::new();
 
@@ -1618,7 +1619,7 @@ mod request_tests {
                 let operation = &workflow.outstanding_requests()[0];
                 let RetryRequest::Http(AcquisitionRequest::HttpPost(request)) = &operation.kind
                 else {
-                    panic!("expected exposed HTTP request");
+                    return Err("expected exposed HTTP request".into());
                 };
                 assert_eq!(request.method(), http::Method::POST);
                 assert_eq!(request.uri(), "https://tsa.example/");
@@ -1671,7 +1672,7 @@ mod request_tests {
             assert_eq!(workflow.advance().unwrap(), Step::AwaitHost);
             let operation = &workflow.outstanding_requests()[0];
             let RetryRequest::Http(AcquisitionRequest::HttpPost(request)) = &operation.kind else {
-                panic!("expected exposed HTTP request");
+                return Err("expected exposed HTTP request".into());
             };
             bodies.push(request.body().clone());
             let id = operation.id;
@@ -1689,6 +1690,7 @@ mod request_tests {
         }
 
         assert_eq!(traces[0], traces[1]);
+        Ok(())
     }
 
     #[cfg_attr(
