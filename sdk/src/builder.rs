@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, Write},
+    str::FromStr,
     sync::Arc,
 };
 
@@ -202,14 +203,21 @@ fn default_format() -> String {
     "application/octet-stream".to_owned()
 }
 
-// TryFrom implementations for ManifestDefinition
+/// Parses a manifest definition from a JSON string.
+impl FromStr for ManifestDefinition {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        serde_json::from_str(value).map_err(Error::JsonError)
+    }
+}
 
 /// Implement TryFrom for &str (JSON string).
 impl TryFrom<&str> for ManifestDefinition {
     type Error = Error;
 
     fn try_from(value: &str) -> Result<Self> {
-        serde_json::from_str(value).map_err(Error::JsonError)
+        value.parse()
     }
 }
 
@@ -1619,6 +1627,9 @@ impl Builder {
             claim_generator_info.push(info);
         }
 
+        for info in &mut claim_generator_info {
+            info.normalize_spec_version()?;
+        }
         claim_generator_info[0].insert("org.contentauth.c2pa_rs", env!("CARGO_PKG_VERSION"));
 
         // `claim_generator` is not used in version 2 claims.
@@ -4654,6 +4665,87 @@ mod tests {
     }
 
     #[test]
+    fn test_claim_generator_info_spec_version_insert_roundtrip() {
+        for typed in [Some("2.4.0"), None] {
+            let mut info = ClaimGeneratorInfo::new("test app");
+            info.spec_version = typed.map(str::to_owned);
+            info.insert("specVersion", "2.4.0");
+            let mut builder = Builder::default();
+            builder.definition.claim_generator_info = vec![info];
+            let claim = builder.to_claim().unwrap();
+            let info = &claim.claim_generator_info().unwrap()[0];
+            let info_bytes = c2pa_cbor::to_vec(info).unwrap();
+            assert_eq!(
+                c2pa_cbor::from_slice::<ClaimGeneratorInfo>(&info_bytes).unwrap(),
+                *info
+            );
+            assert_eq!(claim.spec_version().map(String::as_str), Some("2.4.0"));
+            let bytes = c2pa_cbor::to_vec(&claim).unwrap();
+            let restored = Claim::from_data(claim.label(), &bytes).unwrap();
+            assert_eq!(restored.spec_version().map(String::as_str), Some("2.4.0"));
+        }
+    }
+
+    #[test]
+    fn test_manifest_definition_from_str() {
+        let json = manifest_json();
+        let definitions = [
+            json.parse::<ManifestDefinition>(),
+            ManifestDefinition::try_from(json.as_str()),
+            ManifestDefinition::try_from(json.clone()),
+            ManifestDefinition::try_from(&json),
+        ];
+
+        for definition in definitions {
+            let definition = definition.unwrap();
+            assert_eq!(definition.title.as_deref(), Some("Test_Manifest"));
+            assert_eq!(definition.format, "image/jpeg");
+            assert_eq!(definition.instance_id, "1234");
+        }
+    }
+
+    #[test]
+    fn test_claim_generator_info_spec_version_rejects_invalid_insert() {
+        for typed in [None, Some("2.4.0")] {
+            for value in [
+                json!(null),
+                json!(24),
+                json!(true),
+                json!([]),
+                json!({}),
+                json!("2.3.0"),
+            ] {
+                if typed.is_none() && value.is_string() {
+                    continue; // A string is only invalid here if it conflicts with the typed field.
+                }
+                let mut info = ClaimGeneratorInfo::new("test app");
+                info.spec_version = typed.map(str::to_owned);
+                info.insert("specVersion", value);
+                let mut builder = Builder::default();
+                builder.definition.claim_generator_info = vec![info];
+                assert!(matches!(builder.to_claim(), Err(Error::BadParam(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn test_manifest_definition_from_str_invalid_json() {
+        for json in ["not JSON", r#"{"title": 42}"#] {
+            let owned = json.to_owned();
+            let definitions = [
+                json.parse::<ManifestDefinition>(),
+                ManifestDefinition::try_from(json),
+                ManifestDefinition::try_from(owned.clone()),
+                ManifestDefinition::try_from(&owned),
+            ];
+
+            for definition in definitions {
+                assert!(matches!(definition, Err(Error::JsonError(_))));
+            }
+        }
+    }
+
+    #[test]
     fn test_omitted_claim_generator_info_is_empty_vec() {
         let json = json!({
             "title": "Test_Manifest",
@@ -4898,6 +4990,104 @@ mod tests {
         assert_eq!(sb.blocks[0].value, payload);
     }
 
+    /// A `cawg.metadata` assertion that `Metadata` can't parse (JSON-LD `@context` as an
+    /// array, or no `@context`) is reported as stored, and doesn't stop the manifest
+    /// from loading. Each is reported with the content type it was stored with.
+    #[test]
+    fn test_unparseable_metadata_assertion_still_reads() {
+        let cases = [
+            (
+                serde_json::json!({
+                    "@context": ["https://schema.org/", { "dc": "http://purl.org/dc/elements/1.1/" }],
+                    "dc:title": "Hills",
+                }),
+                true,
+            ),
+            (serde_json::json!({ "dc:title": "Hills" }), true),
+            (
+                serde_json::json!({
+                    "@context": { "dc": "http://purl.org/dc/elements/1.1/" },
+                    "dc:title": "Hills",
+                }),
+                false,
+            ),
+        ];
+        for (metadata, as_json) in cases {
+            let mut builder = Builder::default();
+            builder.set_intent(BuilderIntent::Create(DigitalSourceType::DigitalCapture));
+            if as_json {
+                builder
+                    .add_assertion_json("cawg.metadata", &metadata)
+                    .unwrap();
+            } else {
+                builder.add_assertion("cawg.metadata", &metadata).unwrap();
+            }
+            let mut source = Cursor::new(TEST_IMAGE_CLEAN);
+            let mut dest = Cursor::new(Vec::new());
+            let signer = test_signer(SigningAlg::Ps256);
+            builder
+                .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
+                .unwrap();
+
+            dest.set_position(0);
+            let reader = Reader::default()
+                .with_stream("image/jpeg", &mut dest)
+                .unwrap();
+            let assertion = reader
+                .active_manifest()
+                .unwrap()
+                .assertions()
+                .iter()
+                .find(|a| a.label() == "cawg.metadata")
+                .unwrap();
+            assert_eq!(assertion.value().unwrap(), &metadata);
+            let expected_kind = if as_json {
+                ManifestAssertionKind::Json
+            } else {
+                ManifestAssertionKind::Cbor
+            };
+            assert_eq!(assertion.kind(), &expected_kind);
+        }
+    }
+
+    /// A metadata assertion other than `c2pa.metadata` that isn't a JSON object is
+    /// reported as `assertion.json.invalid`; the manifest still loads.
+    #[test]
+    fn test_metadata_assertion_not_an_object() {
+        // Verifying after signing would reject the asset this test needs to write.
+        let context = Context::new()
+            .with_settings(r#"{"verify": {"verify_after_sign": false}}"#)
+            .unwrap();
+        let mut builder = Builder::from_context(context);
+        builder.set_intent(BuilderIntent::Create(DigitalSourceType::DigitalCapture));
+        builder
+            .add_assertion_json("cawg.metadata", &serde_json::json!(["not", "a", "map"]))
+            .unwrap();
+        let mut source = Cursor::new(TEST_IMAGE_CLEAN);
+        let mut dest = Cursor::new(Vec::new());
+        let signer = test_signer(SigningAlg::Ps256);
+        builder
+            .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
+            .unwrap();
+
+        dest.set_position(0);
+        let reader = Reader::default()
+            .with_stream("image/jpeg", &mut dest)
+            .unwrap();
+        let failures = reader
+            .validation_results()
+            .unwrap()
+            .active_manifest()
+            .unwrap()
+            .failure();
+        assert!(
+            failures.iter().any(|s| s.code() == "assertion.json.invalid"
+                && s.url()
+                    .is_some_and(|u| u.ends_with("/c2pa.assertions/cawg.metadata"))),
+            "{failures:?}"
+        );
+    }
+
     #[test]
     fn test_builder_sign() {
         #[derive(Serialize, Deserialize)]
@@ -5091,6 +5281,99 @@ mod tests {
             .filter(|action| action.action() == c2pa_action::PLACED)
             .count();
         assert_eq!(num_placed_actions, 2);
+    }
+
+    // Per the spec's _Validation of References_ section, an action's ingredient reference must
+    // carry the hash of the ingredient assertion it names, not only its label.
+    #[test]
+    fn test_action_ingredient_references_check_hashes() {
+        let context = test_context().into_shared();
+        let signer = test_signer(SigningAlg::Ps256);
+        let format = "image/jpeg";
+
+        // Signs a manifest with one ingredient, labelled "i", and `actions`.
+        let sign = |relationship: &str, actions: Vec<Action>| {
+            let mut builder = Builder::from_shared_context(&context);
+            builder
+                .add_ingredient_from_stream(
+                    json!({ "title": "ingredient", "relationship": relationship, "label": "i" })
+                        .to_string(),
+                    format,
+                    &mut Cursor::new(TEST_IMAGE_CLEAN),
+                )
+                .unwrap();
+            for action in actions {
+                builder.add_action(action).unwrap();
+            }
+            let mut output = Cursor::new(Vec::new());
+            builder.sign(
+                signer.as_ref(),
+                format,
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut output,
+            )
+        };
+        let by_id = |action: &str| {
+            Action::new(action)
+                .set_parameter("ingredientIds", vec!["i"])
+                .unwrap()
+        };
+        // Names the ingredient assertion, with a hash that is not its own.
+        let wrong_hash = |action: &str| {
+            let reference = HashedUri::new(
+                "self#jumbf=c2pa.assertions/c2pa.ingredient.v3".to_owned(),
+                None,
+                &[0; 32],
+            );
+            Action::new(action)
+                .set_parameter("ingredients", vec![reference])
+                .unwrap()
+        };
+        let created =
+            || Action::new(c2pa_action::CREATED).set_source_type(DigitalSourceType::DigitalCapture);
+        let hash_mismatch = |result: Result<Vec<u8>>| match result {
+            Err(Error::InvalidManifest(results)) => results
+                .active_manifest()
+                .unwrap()
+                .failure()
+                .iter()
+                .any(|s| {
+                    s.code() == crate::validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH
+                        && s.explanation().is_some_and(|e| e.contains("hash mismatch"))
+                }),
+            _ => false,
+        };
+
+        sign("parentOf", vec![by_id(c2pa_action::OPENED)]).expect("opened");
+        assert!(
+            hash_mismatch(sign("parentOf", vec![wrong_hash(c2pa_action::OPENED)])),
+            "opened"
+        );
+
+        sign("componentOf", vec![created(), by_id(c2pa_action::PLACED)]).expect("placed");
+        assert!(
+            hash_mismatch(sign(
+                "componentOf",
+                vec![created(), wrong_hash(c2pa_action::PLACED)]
+            )),
+            "placed"
+        );
+
+        sign(
+            "parentOf",
+            vec![by_id(c2pa_action::OPENED), by_id(c2pa_action::TRANSCODED)],
+        )
+        .expect("transcoded");
+        assert!(
+            hash_mismatch(sign(
+                "parentOf",
+                vec![
+                    by_id(c2pa_action::OPENED),
+                    wrong_hash(c2pa_action::TRANSCODED)
+                ]
+            )),
+            "transcoded"
+        );
     }
 
     #[test]

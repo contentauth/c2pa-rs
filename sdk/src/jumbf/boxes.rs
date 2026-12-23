@@ -803,10 +803,8 @@ impl BMFFBox for JUMBFUUIDContentBox {
     }
 
     fn write_box_payload(&self, writer: &mut dyn Write) -> IoResult<()> {
-        if !self.data.is_empty() {
-            write_all!(writer, &self.uuid);
-            write_all!(writer, &self.data);
-        }
+        write_all!(writer, &self.uuid);
+        write_all!(writer, &self.data);
         Ok(())
     }
 
@@ -3359,6 +3357,17 @@ pub mod tests {
             BoxReader::read_super_box(&mut reader),
             Err(JumbfParseError::InvalidBoxHeader)
         ));
+    }
+
+    #[test]
+    fn test_uuid_box_with_empty_data() {
+        let uuid = [0x42; 16];
+        let uuid_box = JUMBFUUIDContentBox::new(&uuid, Vec::new());
+        let mut bytes = Vec::new();
+        uuid_box.write_box(&mut bytes).unwrap();
+
+        assert_eq!(bytes.len(), uuid_box.box_size().unwrap() as usize);
+        assert_eq!(&bytes[8..], &uuid);
     }
 
     #[test]

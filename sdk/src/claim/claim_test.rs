@@ -1253,6 +1253,164 @@ fn test_verify_cloud_data_zero_size_rejected() {
     );
 }
 
+fn verify_ingredient_action(
+    mut claim: Claim,
+    action: Action,
+    svi: &StoreValidationInfo<'_>,
+) -> StatusTracker {
+    let actions = if action.action() == c2pa_action::OPENED {
+        Actions::new()
+    } else {
+        Actions::new().add_action(
+            Action::new(c2pa_action::CREATED).set_source_type(DigitalSourceType::AlgorithmicMedia),
+        )
+    }
+    .add_action(action);
+
+    claim.add_assertion(&actions).unwrap();
+
+    let mut settings = Settings::default();
+    settings.verify.strict_v1_validation = true;
+
+    let mut log = StatusTracker::with_error_behavior(ErrorBehavior::ContinueWhenPossible);
+    Claim::verify_actions(&claim, svi, &mut log, &settings).unwrap();
+    log
+}
+
+#[test]
+fn test_action_ingredient_reference_algorithms() {
+    for action in [
+        c2pa_action::OPENED,
+        c2pa_action::PLACED,
+        c2pa_action::TRANSCODED,
+        c2pa_action::REPACKAGED,
+        c2pa_action::REMOVED,
+    ] {
+        let relationship = if matches!(action, c2pa_action::PLACED | c2pa_action::REMOVED) {
+            Relationship::ComponentOf
+        } else {
+            Relationship::ParentOf
+        };
+
+        let mut claim = Claim::new("test", Some("test"), 2);
+        let original = claim
+            .add_assertion(&Ingredient::new_v3(relationship))
+            .unwrap();
+        let assertion = claim.ingredient_assertions()[0];
+
+        for alg in [None, Some("sha384"), Some("sha512"), Some("unsupported")] {
+            let digest = if alg == Some("unsupported") {
+                original.hash()
+            } else {
+                Claim::calc_assertion_box_hash(
+                    &assertion.label(),
+                    assertion.assertion(),
+                    assertion.salt().clone(),
+                    alg.unwrap_or(claim.alg()),
+                )
+                .unwrap()
+            };
+
+            for singular in [false, true] {
+                let reference = HashedUri::new(original.url(), alg.map(str::to_owned), &digest);
+                let action = if singular {
+                    Action::new(action).set_parameter("ingredient", reference)
+                } else {
+                    Action::new(action).set_parameter("ingredients", vec![reference])
+                }
+                .unwrap();
+
+                let log = verify_ingredient_action(
+                    claim.clone(),
+                    action,
+                    &StoreValidationInfo::default(),
+                );
+                assert_eq!(
+                    log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                    alg == Some("unsupported"),
+                    "{alg:?}, singular={singular}: {log:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_action_ingredient_references_require_every_entry_and_opened_cardinality() {
+    for action in [
+        c2pa_action::OPENED,
+        c2pa_action::PLACED,
+        c2pa_action::TRANSCODED,
+        c2pa_action::REPACKAGED,
+    ] {
+        let relationship = if action == c2pa_action::PLACED {
+            Relationship::ComponentOf
+        } else {
+            Relationship::ParentOf
+        };
+
+        let mut claim = Claim::new("test", Some("test"), 2);
+        let good = claim
+            .add_assertion(&Ingredient::new_v3(relationship))
+            .unwrap();
+        let bad = HashedUri::new(good.url(), None, &[0; 32]);
+
+        for references in [
+            vec![good.clone(), bad.clone()],
+            vec![bad.clone(), good.clone()],
+            vec![good.clone(), good.clone()],
+            Vec::new(),
+        ] {
+            let expected_mismatch = references.len() != 2
+                || references.iter().any(|r| r.hash() == bad.hash())
+                || action == c2pa_action::OPENED;
+            let action = Action::new(action)
+                .set_parameter("ingredients", references)
+                .unwrap();
+            let log =
+                verify_ingredient_action(claim.clone(), action, &StoreValidationInfo::default());
+            assert_eq!(
+                log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+                expected_mismatch,
+                "{log:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_action_ingredient_reference_destinations() {
+    let mut claim = Claim::new("test", Some("test"), 2);
+    let original = claim
+        .add_assertion(&Ingredient::new_v3(Relationship::ParentOf))
+        .unwrap();
+    let label = claim.ingredient_assertions()[0].label();
+    let absolute = to_assertion_uri(claim.label(), &label);
+
+    for (url, valid) in [
+        (original.url(), true),
+        (absolute.clone(), true),
+        (to_assertion_uri("other-manifest", &label), false),
+        (format!("{absolute}/extra"), false),
+        (format!("{absolute}__bad"), false),
+        (format!("{absolute}__1"), false),
+        (absolute.replace("c2pa.assertions", "c2pa.databoxes"), false),
+    ] {
+        let action = Action::new(c2pa_action::OPENED)
+            .set_parameter(
+                "ingredients",
+                vec![HashedUri::new(url.clone(), None, &original.hash())],
+            )
+            .unwrap();
+        let log = verify_ingredient_action(claim.clone(), action, &StoreValidationInfo::default());
+        assert_eq!(
+            log.has_status(validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH),
+            !valid,
+            "{url}: {log:?}"
+        );
+    }
+}
+
 // Builds a v2 claim whose created assertions contain a valid c2pa.created
 // action followed by the given c2pa.translated action, runs verify_actions,
 // and returns the validation log for status-code checks.
@@ -1543,6 +1701,155 @@ fn test_verify_related_assertions_valid() {
         !log.has_status(validation_status::ASSERTION_ACTION_MALFORMED),
         "relatedAssertions referencing an allowed assertion should not be malformed"
     );
+}
+
+// Construction rejects malformed actions, so patch stored bytes to model reader input.
+fn add_undecodable_actions(claim: &mut Claim, payload: &[u8]) {
+    let instance = claim.action_assertions().len();
+
+    claim
+        .add_assertion(&Actions::new().add_action(Action::new(c2pa_action::EDITED)))
+        .unwrap();
+
+    claim
+        .update_assertion(
+            Assertion::from_data_cbor(Actions::LABEL_VERSIONED, payload),
+            |assertion| assertion.instance() == instance,
+            |_, replacement| Ok(replacement),
+        )
+        .unwrap();
+}
+
+#[test]
+fn test_verify_actions_reports_undecodable_shapes_at_the_assertion() {
+    for payload in [json!({}), json!({"actions": "not an array"})] {
+        for with_valid_first in [false, true] {
+            let mut claim = Claim::new("test", Some("test"), 2);
+
+            if with_valid_first {
+                claim
+                    .add_assertion(&Actions::new().add_action(
+                        Action::new(c2pa_action::CREATED).set_source_type(DigitalSourceType::Empty),
+                    ))
+                    .unwrap();
+            }
+
+            add_undecodable_actions(&mut claim, &c2pa_cbor::to_vec(&payload).unwrap());
+
+            let mut log = StatusTracker::default();
+
+            Claim::verify_actions(
+                &claim,
+                &StoreValidationInfo::default(),
+                &mut log,
+                &Settings::default(),
+            )
+            .expect("wrong-shaped CBOR should be reported without aborting validation");
+
+            let label = if with_valid_first {
+                format!("{}__1", Actions::LABEL_VERSIONED)
+            } else {
+                Actions::LABEL_VERSIONED.to_owned()
+            };
+
+            let failures = log.logged_items();
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert_eq!(
+                failures[0].validation_status.as_deref(),
+                Some(validation_status::ASSERTION_ACTION_MALFORMED),
+            );
+            assert_eq!(failures[0].label, to_assertion_uri(claim.label(), &label));
+        }
+    }
+}
+
+#[test]
+fn test_verify_actions_continues_after_an_undecodable_assertion() {
+    let mut claim = Claim::new("test", Some("test"), 2);
+
+    add_undecodable_actions(&mut claim, &c2pa_cbor::to_vec(&json!({})).unwrap());
+
+    claim
+        .add_assertion(&Actions::new().add_action(Action::new("")))
+        .unwrap();
+
+    let mut log = StatusTracker::default();
+
+    Claim::verify_actions(
+        &claim,
+        &StoreValidationInfo::default(),
+        &mut log,
+        &Settings::default(),
+    )
+    .expect("validation should continue to the next actions assertion");
+
+    let failures = log.logged_items();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+
+    for (failure, label) in failures.iter().zip([
+        Actions::LABEL_VERSIONED.to_owned(),
+        format!("{}__1", Actions::LABEL_VERSIONED),
+    ]) {
+        assert_eq!(
+            failure.validation_status.as_deref(),
+            Some(validation_status::ASSERTION_ACTION_MALFORMED),
+        );
+        assert_eq!(failure.label, to_assertion_uri(claim.label(), &label));
+    }
+}
+
+#[test]
+fn test_update_manifest_continues_after_an_undecodable_actions_assertion() {
+    for (payload, well_formed) in [
+        (vec![0xff], false),
+        (c2pa_cbor::to_vec(&json!({})).unwrap(), true),
+    ] {
+        let mut claim = Claim::new("test", Some("test"), 2);
+        claim.set_update_manifest(true);
+        claim.add_claim_generator_info(ClaimGeneratorInfo::new("test"));
+
+        add_undecodable_actions(&mut claim, &payload);
+
+        claim
+            .add_assertion(&Actions::new().add_action(Action::new(c2pa_action::EDITED)))
+            .unwrap();
+
+        let mut log = StatusTracker::default();
+
+        Claim::verify_internal(
+            &claim,
+            &StoreValidationInfo::default(),
+            Err(Error::CoseSignature),
+            &mut log,
+            &Context::new(),
+        )
+        .expect("an undecodable actions assertion should not abort update-manifest validation");
+
+        assert!(
+            log.has_status(validation_status::MANIFEST_UPDATE_INVALID),
+            "the following decodable but disallowed action must still be checked",
+        );
+
+        let malformed: Vec<_> = log
+            .logged_items()
+            .iter()
+            .filter(|item| {
+                item.validation_status.as_deref()
+                    == Some(validation_status::ASSERTION_ACTION_MALFORMED)
+            })
+            .collect();
+
+        if well_formed {
+            assert_eq!(malformed.len(), 1, "{malformed:?}");
+            assert_eq!(
+                malformed[0].label,
+                to_assertion_uri(claim.label(), Actions::LABEL_VERSIONED),
+            );
+        } else {
+            // Store loading reports invalid CBOR before these rule checks run.
+            assert!(malformed.is_empty(), "{malformed:?}");
+        }
+    }
 }
 
 #[test]

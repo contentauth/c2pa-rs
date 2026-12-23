@@ -801,14 +801,15 @@ fn test_metadata_formats_json_manifest() -> Result<()> {
 
     for assertion in reader.active_manifest().unwrap().assertions() {
         match assertion.label() {
-            "c2pa.assertion.metadata" => {
+            "c2pa.assertion.metadata" | "org.myorg.metadata" => {
                 assert_eq!(
                     assertion.kind(),
                     &ManifestAssertionKind::Cbor,
-                    "c2pa.assertion.metadata should be CBOR"
+                    "{} should retain its stored CBOR format",
+                    assertion.label()
                 );
             }
-            "c2pa.metadata" | "cawg.metadata" | "org.myorg.metadata" => {
+            "c2pa.metadata" | "cawg.metadata" => {
                 assert_eq!(
                     assertion.kind(),
                     &ManifestAssertionKind::Json,
@@ -1223,6 +1224,46 @@ fn test_builder_unsupported_format_remote_url_rejected() -> Result<()> {
         matches!(result, Err(Error::XmpNotSupported)),
         "expected XmpNotSupported, got {result:?}"
     );
+    Ok(())
+}
+
+/// A version in an added assertion's label (`.v2`, `.v3`) is part of the label and must be kept.
+#[test]
+fn test_builder_keeps_versioned_labels() -> Result<()> {
+    let context = Context::new().with_settings(test_settings())?.into_shared();
+    let mut builder = Builder::from_shared_context(&context);
+    builder.set_intent(BuilderIntent::Edit);
+    builder.set_no_embed(true);
+    builder.add_assertion("com.example.cbor.v3", &serde_json::json!({"a": 1}))?;
+    builder.add_assertion_json("com.example.json.v2", &serde_json::json!({"b": 2}))?;
+    builder.add_assertion("com.example.unversioned", &serde_json::json!({"c": 3}))?;
+
+    let format = "application/octet-stream";
+    let mut source = Cursor::new(include_bytes!("fixtures/prompt.txt"));
+    let mut dest = Cursor::new(Vec::new());
+    let manifest_data = builder.save_to_stream(format, &mut source, &mut dest)?;
+
+    source.rewind()?;
+    let reader = Reader::from_shared_context(&context).with_manifest_data_and_stream(
+        &manifest_data,
+        format,
+        &mut source,
+    )?;
+    assert_eq!(reader.validation_state(), ValidationState::Trusted);
+    let labels: Vec<&str> = reader
+        .active_manifest()
+        .unwrap()
+        .assertions()
+        .iter()
+        .map(|a| a.label())
+        .collect();
+    for label in [
+        "com.example.cbor.v3",
+        "com.example.json.v2",
+        "com.example.unversioned",
+    ] {
+        assert!(labels.contains(&label), "{label} missing from {labels:?}");
+    }
     Ok(())
 }
 
