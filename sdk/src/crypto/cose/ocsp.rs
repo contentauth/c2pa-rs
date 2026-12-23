@@ -13,7 +13,7 @@
 
 use async_generic::async_generic;
 use contentauth_pki::{
-    ocsp::checking::{check_chain, CheckingOutcome, CheckingReply, CheckingRequest},
+    ocsp::checking::{CheckingOutcome, CheckingReply, CheckingRequest},
     sdk_compat::{cose::ocsp_response, parse_certificate},
 };
 use contentauth_sans_io_core::{Step, Workflow};
@@ -29,7 +29,7 @@ use crate::{
             TrustAnchorType,
         },
         internal,
-        ocsp::OcspResponse,
+        ocsp::{CheckingAcquisitionReply, CheckingAcquisitionRequest, OcspResponse},
     },
     log_item,
     settings::Settings,
@@ -737,8 +737,10 @@ pub(crate) fn fetch_and_check_ocsp_response(
         .map(|tst_info| tst_info.gen_time.clone().into()),
     };
 
-    let mut workflow = check_chain(&certs);
-    let mut remaining_requests = context.settings().verify.max_ocsp_requests;
+    let mut workflow = crate::crypto::ocsp::checking_acquisition(
+        certs.clone(),
+        context.settings().verify.max_ocsp_requests,
+    );
     let mut leaf_response = OcspResponse::default();
     let workflow_error =
         |error| CoseError::InternalError(format!("OCSP checking workflow: {error}"));
@@ -760,33 +762,19 @@ pub(crate) fn fetch_and_check_ocsp_response(
         let id = operation.id;
 
         let reply = match &operation.kind {
-            CheckingRequest::Fetch { subject_index } => {
-                let response = if _sync {
-                    crate::crypto::ocsp::fetch_ocsp_response_with_budget(
-                        &certs,
-                        *subject_index,
-                        context,
-                        &mut remaining_requests,
-                    )
+            CheckingAcquisitionRequest::Acquisition(request) => {
+                let reply = if _sync {
+                    crate::crypto::ocsp::resolve_ocsp_request(request, context)
                 } else {
-                    crate::crypto::ocsp::fetch_ocsp_response_with_budget_async(
-                        &certs,
-                        *subject_index,
-                        context,
-                        &mut remaining_requests,
-                    )
-                    .await
+                    crate::crypto::ocsp::resolve_ocsp_request_async(request, context).await
                 };
 
-                match response {
-                    Ok(response) => CheckingReply::Fetched(response),
-                    Err(_) => CheckingReply::RequestLimitReached,
-                }
+                CheckingAcquisitionReply::Acquisition(reply)
             }
-            CheckingRequest::Check {
+            CheckingAcquisitionRequest::Check(CheckingRequest::Check {
                 subject_index,
                 response,
-            } => {
+            }) => {
                 let checked = if *subject_index == 0 {
                     validate_fetched_ocsp(response, &certs, ctp, signing_time, validation_log)
                 } else {
@@ -806,7 +794,12 @@ pub(crate) fn fetch_and_check_ocsp_response(
                     leaf_response = checked;
                 }
 
-                CheckingReply::Checked { revoked }
+                CheckingAcquisitionReply::Checked(CheckingReply::Checked { revoked })
+            }
+            CheckingAcquisitionRequest::Check(CheckingRequest::Fetch { .. }) => {
+                return Err(CoseError::InternalError(
+                    "composed OCSP workflow exposed an uncomposed fetch".into(),
+                ));
             }
         };
 
