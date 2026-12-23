@@ -291,11 +291,9 @@ pub mod tests {
     use crate::{
         crypto::{
             cert_chain_pem_to_der,
-            cose::{
-                cose_reserve_size, sign, CertificateProfileError, RawSignerCoseSigner,
-                TimeStampStorage,
-            },
+            cose::{cose_reserve_size, sign, CertificateProfileError, TimeStampStorage},
         },
+        pki::cose::RawSignerCoseSigner,
         settings::Settings,
         status_tracker::StatusTracker,
         utils::test_signer::test_signer,

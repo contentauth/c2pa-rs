@@ -19,11 +19,12 @@ use c2pa_raw_crypto::RawSigner;
 )]
 use crate::crypto::cose::TimeStampStorage;
 use crate::{
-    crypto::cose::{cose_reserve_size, sign, RawSignerCoseSigner},
+    crypto::cose::{cose_reserve_size, sign},
     identity::{
         builder::{CredentialHolder, IdentityBuilderError},
         SignerPayload,
     },
+    pki::cose::RawSignerCoseSigner,
 };
 
 /// An implementation of [`CredentialHolder`] that generates COSE signatures

@@ -18,6 +18,11 @@
 //! builder needs. Raw cryptography remains in `c2pa-raw-crypto`; time stamping
 //! and OCSP are SDK concerns layered on here.
 
+mod raw_signer_cose_signer;
+#[cfg(test)]
+pub(crate) use raw_signer_cose_signer::tests::TestSigner;
+pub(crate) use raw_signer_cose_signer::RawSignerCoseSigner;
+
 mod signer;
 pub use signer::AsyncCoseSigner;
 pub(crate) use signer::CoseSigner;

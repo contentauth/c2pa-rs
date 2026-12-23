@@ -26,9 +26,6 @@ pub(crate) use cawg::{trusted_cawg_timestamp, trusted_cawg_timestamp_token};
 
 mod certificate_trust;
 
-mod cose_signer;
-pub(crate) use cose_signer::RawSignerCoseSigner;
-
 #[deprecated(
     since = "0.93.0",
     note = "Use c2pa::pki::cose::AsyncCoseSigner instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."

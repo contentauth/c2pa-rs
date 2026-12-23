@@ -671,7 +671,7 @@ mod tests {
 
         let chain = vec![der.clone()];
         let signature = super::super::sign(
-            &super::super::RawSignerCoseSigner::new(key.as_ref(), &chain),
+            &crate::pki::cose::RawSignerCoseSigner::new(key.as_ref(), &chain),
             data,
             None,
             TimeStampStorage::V2_sigTst2_CTT,

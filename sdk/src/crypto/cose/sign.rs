@@ -577,10 +577,12 @@ mod tests {
     use super::*;
     use crate::{
         crypto::cose::{
-            certificate_chain_from_sign1_for_sdk, cose_signer::tests::TestSigner,
-            signing_algorithm_from_sign1_for_sdk, Verifier,
+            certificate_chain_from_sign1_for_sdk, signing_algorithm_from_sign1_for_sdk, Verifier,
         },
-        pki::time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
+        pki::{
+            cose::TestSigner,
+            time_stamp::{AsyncTimeStampProvider, TimeStampError, TimeStampProvider},
+        },
         status_tracker::StatusTracker,
     };
 

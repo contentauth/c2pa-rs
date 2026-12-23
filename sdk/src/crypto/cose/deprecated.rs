@@ -986,8 +986,9 @@ mod verifier_tests {
         use crate::{
             crypto::{
                 cert_chain_pem_to_der,
-                cose::{sign, RawSignerCoseSigner, TimeStampStorage, Verifier},
+                cose::{sign, TimeStampStorage, Verifier},
             },
+            pki::cose::RawSignerCoseSigner,
             status_tracker::StatusTracker,
         };
 
@@ -1028,7 +1029,10 @@ mod verifier_tests {
         use coset::{iana::Algorithm, RegisteredLabelWithPrivate, TaggedCborSerializable};
 
         use super::*;
-        use crate::crypto::cose::{cose_signer::tests::TestSigner, sign, TimeStampStorage};
+        use crate::{
+            crypto::cose::{sign, TimeStampStorage},
+            pki::cose::TestSigner,
+        };
 
         let signer = TestSigner::new(SigningAlg::Es256);
         let bytes = sign(
@@ -1078,8 +1082,9 @@ mod verifier_tests {
         use coset::TaggedCborSerializable;
 
         use super::*;
-        use crate::crypto::cose::{
-            cose_signer::tests::TestSigner, sign, CertificateProfileError, TimeStampStorage,
+        use crate::{
+            crypto::cose::{sign, CertificateProfileError, TimeStampStorage},
+            pki::cose::TestSigner,
         };
 
         let signer = TestSigner::new(SigningAlg::Es256);
@@ -1196,7 +1201,10 @@ mod verifier_tests {
         use coset::TaggedCborSerializable;
 
         use super::*;
-        use crate::crypto::cose::{cose_signer::tests::TestSigner, sign, TimeStampStorage};
+        use crate::{
+            crypto::cose::{sign, TimeStampStorage},
+            pki::cose::TestSigner,
+        };
 
         let signer = TestSigner::new(SigningAlg::Es256);
         let signature = sign(
@@ -1300,7 +1308,10 @@ mod verifier_tests {
         use coset::{cbor::value::Value, Label, TaggedCborSerializable};
 
         use super::*;
-        use crate::crypto::cose::{cose_signer::tests::TestSigner, sign, TimeStampStorage};
+        use crate::{
+            crypto::cose::{sign, TimeStampStorage},
+            pki::cose::TestSigner,
+        };
 
         let signer = TestSigner::new(SigningAlg::Es256);
         let signature = sign(
@@ -1411,7 +1422,10 @@ mod verifier_tests {
         use coset::TaggedCborSerializable;
 
         use super::*;
-        use crate::crypto::cose::{cose_signer::tests::TestSigner, sign, TimeStampStorage};
+        use crate::{
+            crypto::cose::{sign, TimeStampStorage},
+            pki::cose::TestSigner,
+        };
 
         let signer = TestSigner::new(SigningAlg::Ed25519);
         let bytes = sign(
@@ -1694,9 +1708,12 @@ mod verifier_tests {
         use c2pa_raw_crypto::signer_from_private_key;
 
         use super::*;
-        use crate::crypto::{
-            cert_chain_pem_to_der,
-            cose::{cose_signer::RawSignerCoseSigner, sign, TimeStampStorage},
+        use crate::{
+            crypto::{
+                cert_chain_pem_to_der,
+                cose::{sign, TimeStampStorage},
+            },
+            pki::cose::RawSignerCoseSigner,
         };
 
         let certs = cert_chain_pem_to_der(include_bytes!(
@@ -1810,10 +1827,8 @@ mod verifier_tests {
 
         use super::Verifier;
         use crate::{
-            crypto::cose::{
-                cose_signer::RawSignerCoseSigner, sign, CertificateTrustPolicy, TimeStampStorage,
-                TrustAnchorType,
-            },
+            crypto::cose::{sign, CertificateTrustPolicy, TimeStampStorage, TrustAnchorType},
+            pki::cose::RawSignerCoseSigner,
             status_tracker::StatusTracker,
             utils::ephemeral_cert::generate_ephemeral_chain_with_ee_skip,
             validation_results::validation_codes::{
