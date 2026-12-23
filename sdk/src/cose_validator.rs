@@ -33,13 +33,12 @@ use crate::{
             signing_algorithm_from_sign1_for_sdk,
             signing_time_from_sign1_for_sdk as signing_time_from_sign1,
             signing_time_from_sign1_for_sdk_async as signing_time_from_sign1_async,
-            validate_cose_tst_info, validate_cose_tst_info_async, CertificateInfo,
-            CertificateTrustPolicy, Verifier,
+            validate_cose_tst_info, validate_cose_tst_info_async, CertificateTrustPolicy, Verifier,
         },
         ocsp::OcspResponse,
     },
     error::{Error, Result},
-    pki::ocsp::OcspFetchPolicy,
+    pki::{ocsp::OcspFetchPolicy, x509::CertificateInfo},
     settings::Settings,
     status_tracker::StatusTracker,
 };
@@ -292,11 +291,9 @@ pub mod tests {
     use crate::{
         crypto::{
             cert_chain_pem_to_der,
-            cose::{
-                cose_reserve_size, sign, CertificateProfileError, RawSignerCoseSigner,
-                TimeStampStorage,
-            },
+            cose::{cose_reserve_size, sign, CertificateProfileError, TimeStampStorage},
         },
+        pki::cose::RawSignerCoseSigner,
         settings::Settings,
         status_tracker::StatusTracker,
         utils::test_signer::test_signer,

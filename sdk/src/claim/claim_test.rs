@@ -1771,7 +1771,7 @@ fn test_update_manifest_with_claim_thumbnail_rejected() {
 
 #[test]
 fn test_claim_signature_not_validated_after_credential_rejected() {
-    use crate::{crypto::cose::CertificateInfo, jumbf::labels::to_signature_uri, log_item};
+    use crate::{jumbf::labels::to_signature_uri, log_item, pki::x509::CertificateInfo};
 
     let claim = create_test_claim().expect("create test claim");
     let signature_uri = to_signature_uri(claim.label());
@@ -1912,7 +1912,7 @@ fn test_verify_cloud_data_actions_in_non_update_manifest_not_allowed() {
 
 #[test]
 fn test_inside_validity_not_reported_with_outside_validity() {
-    use crate::{crypto::cose::CertificateInfo, jumbf::labels::to_signature_uri, log_item};
+    use crate::{jumbf::labels::to_signature_uri, log_item, pki::x509::CertificateInfo};
 
     let claim = create_test_claim().expect("create test claim");
     let verify = |validation_log: &mut StatusTracker| {

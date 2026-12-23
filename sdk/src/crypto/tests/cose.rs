@@ -24,9 +24,9 @@ use coset::{HeaderBuilder, ProtectedHeader};
 
 use crate::{
     crypto::cose::{
-        request_signing_timestamp, request_signing_timestamp_async, AsyncCoseSigner, CoseError,
-        CoseSigner, TimeStampStorage,
+        request_signing_timestamp, request_signing_timestamp_async, CoseError, TimeStampStorage,
     },
+    pki::cose::{AsyncCoseSigner, CoseSigner},
     Result,
 };
 

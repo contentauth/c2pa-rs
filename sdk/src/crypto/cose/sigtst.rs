@@ -21,10 +21,13 @@ use serde_bytes::ByteBuf;
 use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
-        cose::{AsyncCoseSigner, CertificateTrustPolicy, CoseError, CoseSigner, TimeStampStorage},
+        cose::{CertificateTrustPolicy, CoseError, TimeStampStorage},
     },
     log_item,
-    pki::time_stamp::{verify_time_stamp, verify_time_stamp_async, TimeStampError},
+    pki::{
+        cose::{AsyncCoseSigner, CoseSigner},
+        time_stamp::{verify_time_stamp, verify_time_stamp_async, TimeStampError},
+    },
     status_tracker::StatusTracker,
     validation_status, Result,
 };
@@ -229,9 +232,9 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
-    use crate::crypto::{
-        cose::cose_signer::tests::TestSigner,
-        tests::cose::{add_sigtst_header, add_sigtst_header_async},
+    use crate::{
+        crypto::tests::cose::{add_sigtst_header, add_sigtst_header_async},
+        pki::cose::TestSigner,
     };
 
     fn timestamp_value(tokens: &[&[u8]]) -> Value {

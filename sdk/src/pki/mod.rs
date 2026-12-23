@@ -15,5 +15,7 @@
 
 #![deny(missing_docs)]
 
+pub mod cose;
 pub mod ocsp;
 pub mod time_stamp;
+pub mod x509;

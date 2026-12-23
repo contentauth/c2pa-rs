@@ -15,17 +15,22 @@
 //!
 //! [COSE]: https://datatracker.ietf.org/doc/rfc9052/
 
-mod certificate_info;
-pub use certificate_info::CertificateInfo;
+#[deprecated(
+    since = "0.93.0",
+    note = "Use c2pa::pki::x509::CertificateInfo instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
+pub use crate::pki::x509::CertificateInfo;
 
 mod cawg;
 pub(crate) use cawg::{trusted_cawg_timestamp, trusted_cawg_timestamp_token};
 
 mod certificate_trust;
 
-mod cose_signer;
-pub use cose_signer::AsyncCoseSigner;
-pub(crate) use cose_signer::{CoseSigner, RawSignerCoseSigner};
+#[deprecated(
+    since = "0.93.0",
+    note = "Use c2pa::pki::cose::AsyncCoseSigner instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
+)]
+pub use crate::pki::cose::AsyncCoseSigner;
 
 mod certificate_trust_policy;
 pub use certificate_trust_policy::{
