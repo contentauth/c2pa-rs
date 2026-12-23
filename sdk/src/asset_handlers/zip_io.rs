@@ -34,8 +34,7 @@ impl C2paWriter for ZipIO {
         output_stream: &mut dyn ReadWriteSeek,
         mut store_bytes: &[u8],
     ) -> Result<()> {
-        let mut archive =
-            ZipArchive::new(input_stream).map_err(|err| Error::InvalidAsset(err.to_string()))?;
+        let mut archive = open_unambiguous(input_stream)?;
         match archive.index_for_name(MANIFEST_PATH) {
             Some(_) => zip_replace_entries(
                 &mut archive,
@@ -61,8 +60,7 @@ impl C2paWriter for ZipIO {
         input_stream: &mut dyn ReadSeek,
         output_stream: &mut dyn ReadWriteSeek,
     ) -> Result<()> {
-        let mut archive =
-            ZipArchive::new(input_stream).map_err(|err| Error::InvalidAsset(err.to_string()))?;
+        let mut archive = open_unambiguous(input_stream)?;
         zip_remove_entries(&mut archive, output_stream, &[MANIFEST_PATH])
             .map_err(|err| Error::InvalidAsset(err.to_string()))
     }
@@ -265,6 +263,55 @@ where
     writer.finish()?;
 
     Ok(())
+}
+
+/// every path that rewrites a ZIP (sign, remove) opens it here.
+/// Rewriting would silently drop data before the first entry or after the end
+/// record, and a credential over duplicate entry names would cover an ambiguous
+/// document (two readers can open two different files): refuse all three.
+pub(crate) fn open_unambiguous(
+    input_stream: &mut dyn ReadSeek,
+) -> Result<ZipArchive<&mut dyn ReadSeek>> {
+    zip_ends_at_its_end_record(input_stream)?;
+    let archive =
+        ZipArchive::new(input_stream).map_err(|err| Error::InvalidAsset(err.to_string()))?;
+    if archive.offset() != 0 {
+        return Err(Error::InvalidAsset(
+            "ZIP has data before its first entry; refusing to sign".to_string(),
+        ));
+    }
+    if archive.has_duplicate_names() {
+        return Err(Error::InvalidAsset(
+            "ZIP has duplicate entry names; refusing to sign".to_string(),
+        ));
+    }
+    Ok(archive)
+}
+
+/// the file must end exactly with its end-of-central-directory record
+/// (22 bytes + comment). Bytes after it are not part of the document, the rewrite
+/// would silently drop them, and they are the classic polyglot carrier: refuse.
+fn zip_ends_at_its_end_record(stream: &mut dyn ReadSeek) -> Result<()> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const EOCD_LEN: usize = 22;
+    let len = stream.seek(SeekFrom::End(0))?;
+    let tail_len = len.min((EOCD_LEN + u16::MAX as usize) as u64);
+    stream.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0u8; usize::try_from(tail_len).map_err(|_| Error::EmbeddingError)?];
+    stream.read_exact(&mut tail)?;
+    stream.rewind()?;
+    let exact = (0..tail.len().saturating_sub(EOCD_LEN - 1)).rev().any(|i| {
+        tail[i..i + 4] == EOCD_SIG
+            && i + EOCD_LEN + usize::from(u16::from_le_bytes([tail[i + 20], tail[i + 21]]))
+                == tail.len()
+    });
+    if exact {
+        Ok(())
+    } else {
+        Err(Error::InvalidAsset(
+            "ZIP has data after its end record; refusing to sign".to_string(),
+        ))
+    }
 }
 
 /// Computes the byte ranges for the ZIP central directory, skipping the manifest's checksum (if present).
@@ -1259,5 +1306,47 @@ mod tests {
                 .unwrap();
             assert_eq!(expected, actual);
         }
+    }
+
+    // a ZIP with bytes after its end record, bytes before its first
+    // entry, or duplicate entry names is refused, never silently rewritten.
+    #[test]
+    fn refuses_ambiguous_zip() {
+        let docx = std::fs::read("tests/fixtures/sample1.docx").unwrap();
+        let sign = |bytes: &[u8]| {
+            ZipIO::new("docx").write_c2pa(
+                &mut Cursor::new(bytes),
+                &mut Cursor::new(Vec::new()),
+                b"store",
+            )
+        };
+        assert!(sign(&docx).is_ok(), "a clean docx must sign");
+
+        let mut trailing = docx.clone();
+        trailing.extend(b"TRAILING-BYTES");
+        assert!(sign(&trailing).is_err(), "data after the end record");
+
+        let mut prefixed = b"PREFIX-BYTES-".to_vec();
+        prefixed.extend(&docx);
+        assert!(sign(&prefixed).is_err(), "data before the first entry");
+
+        let mut dup = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut dup);
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file("a.txt", o).unwrap();
+            w.write_all(b"one").unwrap();
+            // the zip crate refuses duplicates itself; write a second name and patch it
+            w.start_file("b.txt", o).unwrap();
+            w.write_all(b"two").unwrap();
+            w.finish().unwrap();
+        }
+        let mut dup = dup.into_inner();
+        let mut i = 0;
+        while let Some(p) = dup[i..].windows(5).position(|x| x == b"b.txt") {
+            dup[i + p] = b'a';
+            i += p + 5;
+        }
+        assert!(sign(&dup).is_err(), "duplicate entry names");
     }
 }

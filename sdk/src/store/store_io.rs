@@ -19,7 +19,6 @@ use std::{
 };
 
 use async_generic::async_generic;
-use zip::ZipArchive;
 
 #[cfg(feature = "fetch_remote_manifests")]
 use crate::settings::SettingsValidate;
@@ -846,15 +845,18 @@ impl Store {
             // declare "[Content_Types].xml" for OPC packages before hashing
             if !remove_manifests && pc.collection_hash_assertions().is_empty() {
                 let mut added = io_utils::stream_with_fs_fallback(threshold, input_len)?;
+                // open through the same guard as the ZIP handler, so an
+                // OPC package with prepended/trailing data or duplicate names is refused
+                // instead of being silently rewritten here.
                 let changed = if source_is_intermediate {
                     intermediate_stream.rewind()?;
-                    let mut archive = ZipArchive::new(&mut intermediate_stream)
-                        .map_err(|err| Error::InvalidAsset(err.to_string()))?;
+                    let mut archive =
+                        crate::asset_handlers::zip_io::open_unambiguous(&mut intermediate_stream)?;
                     opc::add_c2pa_content_type(&mut archive, &mut added, threshold)?
                 } else {
                     input_stream.rewind()?;
-                    let mut archive = ZipArchive::new(&mut *input_stream)
-                        .map_err(|err| Error::InvalidAsset(err.to_string()))?;
+                    let mut archive =
+                        crate::asset_handlers::zip_io::open_unambiguous(&mut *input_stream)?;
                     opc::add_c2pa_content_type(&mut archive, &mut added, threshold)?
                 };
                 if changed {
