@@ -14,12 +14,17 @@
 use async_generic::async_generic;
 use log::error;
 
+#[allow(
+    deprecated,
+    reason = "Select the retained SDK timestamp format internally."
+)]
+use crate::crypto::cose::TimeStampStorage;
 use crate::{
     claim::Claim,
     context::Context,
     cose_sign::{cose_sign, cose_sign_async},
     cose_validator::{check_ocsp_status, check_ocsp_status_async, verify_cose, verify_cose_async},
-    crypto::cose::{parse_cose_sign1_for_sdk as parse_cose_sign1, TimeStampStorage},
+    crypto::cose::parse_cose_sign1_for_sdk as parse_cose_sign1,
     error::{Error, Result},
     pki::ocsp::{fetch_and_check_ocsp_response, fetch_and_check_ocsp_response_async},
     settings::{builder::OcspFetchScope, Settings},
@@ -86,6 +91,7 @@ impl Store {
     }
 
     /// Sign the claim and return signature.
+    #[allow(deprecated, reason = "Preserve legacy and current timestamp signing.")]
     #[async_generic(async_signature(
         &self,
         claim: &Claim,

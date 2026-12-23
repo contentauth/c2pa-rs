@@ -19,6 +19,15 @@ As of December 2025 and until the 1.0.0 version is released, the CAI team will o
 
 ### Deprecated
 
+* `crypto::cose::CosePayload` and `crypto::cose::TimeStampStorage` are deprecated
+  in 0.93.0 for removal in 0.94.0 (scheduled for mid-March 2027). Their public
+  paths, type identity, variants, and behavior remain unchanged. These low-level
+  SDK configuration types are being retired, not moved into `c2pa::pki`.
+  Use `Builder` for C2PA signing or independent `contentauth-pki` COSE mechanics
+  with explicit host policy and reporting; there is no drop-in replacement.
+  Internal embedded/detached payload support and legacy `sigTst`/`sigTst2`
+  signing and verification remain intact. See the
+  [COSE migration guidance](contentauth-pki/README.md#cose-verification-boundary).
 * `crypto::ocsp::OcspResponse` is deprecated in 0.93.0 for removal in
   0.94.0 (scheduled for mid-March 2027). Its public path, fields, `Default`,
   and the legacy `check_ocsp_status`/`check_ocsp_status_async` return type

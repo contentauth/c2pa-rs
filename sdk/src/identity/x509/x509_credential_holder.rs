@@ -13,8 +13,13 @@
 
 use c2pa_raw_crypto::RawSigner;
 
+#[allow(
+    deprecated,
+    reason = "Retain the internal COSE timestamp configuration."
+)]
+use crate::crypto::cose::TimeStampStorage;
 use crate::{
-    crypto::cose::{cose_reserve_size, sign, RawSignerCoseSigner, TimeStampStorage},
+    crypto::cose::{cose_reserve_size, sign, RawSignerCoseSigner},
     identity::{
         builder::{CredentialHolder, IdentityBuilderError},
         SignerPayload,
@@ -67,6 +72,7 @@ impl CredentialHolder for X509CredentialHolder {
         )
     }
 
+    #[allow(deprecated, reason = "Keep the existing CAWG timestamp format.")]
     fn sign(&self, signer_payload: &SignerPayload) -> Result<Vec<u8>, IdentityBuilderError> {
         // TO DO: Check signing cert (see signing_cert_valid in c2pa-rs's cose_sign).
 

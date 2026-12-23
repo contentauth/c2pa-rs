@@ -292,6 +292,10 @@ mod tests {
 
     /// Verify that `with_ocsp_responses` staples its responses after those of the
     /// wrapped signer, in order, and reserves room for them.
+    #[allow(
+        deprecated,
+        reason = "Exercise stapling with the retained COSE signing API."
+    )]
     #[c2pa_test_async]
     async fn with_ocsp_responses_staples_in_order() {
         use coset::{cbor::value::Value, TaggedCborSerializable};

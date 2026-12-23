@@ -133,13 +133,18 @@ mod tests {
     use coset::iana::{self, EnumI64};
 
     use super::*;
+    #[allow(
+        deprecated,
+        reason = "Exercise the retained legacy timestamp signing format."
+    )]
+    use crate::crypto::cose::TimeStampStorage;
     use crate::{
         claim::Claim,
         cose_sign::{cose_sign, sign_claim},
         cose_validator::verify_cose,
         crypto::cose::{
             certificate_chain_from_sign1_for_sdk, parse_cose_sign1_for_sdk as parse_cose_sign1,
-            CertificateTrustPolicy, TimeStampStorage,
+            CertificateTrustPolicy,
         },
         settings::Settings,
         status_tracker::StatusTracker,
@@ -149,6 +154,10 @@ mod tests {
     /// Diagnostic: produce COSE bytes with EphemeralSigner (no verify), then
     /// inspect the parsed protected header to see why certificate-chain extraction
     /// fails.
+    #[allow(
+        deprecated,
+        reason = "Exercise legacy timestamp signing with ephemeral keys."
+    )]
     #[test]
     fn ephemeral_signer_protected_header_inspection() {
         let signer = EphemeralSigner::new("c2pa-archive.local").unwrap();
@@ -194,6 +203,10 @@ mod tests {
     /// Same flow as signature_from_ephemeral_signer_is_valid but split: get
     /// bytes via cose_sign, then run verify_cose on those bytes. Inspect
     /// whether the bytes parse with x5chain before calling verify_cose.
+    #[allow(
+        deprecated,
+        reason = "Exercise legacy timestamp signing with ephemeral keys."
+    )]
     #[test]
     fn ephemeral_signer_cose_sign_then_verify_cose() {
         let signer = EphemeralSigner::new("c2pa-archive.local").unwrap();
