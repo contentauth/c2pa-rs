@@ -47,17 +47,11 @@ pub use deprecated::{
     Verifier,
 };
 
-#[allow(
-    deprecated,
-    reason = "Preserve legacy COSE errors and OCSP responses in SDK OCSP processing."
+#[deprecated(
+    since = "0.93.0",
+    note = "Use c2pa::pki::ocsp::OcspFetchPolicy instead. Will be removed in 0.94.0 (scheduled for mid-March 2027)."
 )]
-mod ocsp;
-pub use ocsp::OcspFetchPolicy;
-pub(crate) use ocsp::{
-    check_ocsp_status as check_ocsp_status_for_sdk,
-    check_ocsp_status_async as check_ocsp_status_for_sdk_async, fetch_and_check_ocsp_response,
-    fetch_and_check_ocsp_response_async,
-};
+pub use crate::pki::ocsp::OcspFetchPolicy;
 
 #[allow(deprecated, reason = "Preserve legacy COSE errors in SDK signing.")]
 mod sign;

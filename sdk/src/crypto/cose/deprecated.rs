@@ -39,14 +39,16 @@ use crate::{
     crypto::{
         asn1::rfc3161::TstInfo,
         cose::{
-            ocsp, parse_cose_sign1_for_sdk, sign1, sigtst, CertificateInfo, CertificateInput,
-            CertificateRole, CertificateTrustError, CertificateTrustPolicy, OcspFetchPolicy,
-            TrustAnchorType,
+            parse_cose_sign1_for_sdk, sign1, sigtst, CertificateInfo, CertificateInput,
+            CertificateRole, CertificateTrustError, CertificateTrustPolicy, TrustAnchorType,
         },
         ocsp::OcspResponse,
     },
     log_item,
-    pki::time_stamp::TimeStampError,
+    pki::{
+        ocsp::{self, OcspFetchPolicy},
+        time_stamp::TimeStampError,
+    },
     status_tracker::StatusTracker,
     validation_results::validation_codes::{
         ALGORITHM_UNSUPPORTED, CLAIM_SIGNATURE_OUTSIDE_VALIDITY, SIGNING_CREDENTIAL_INVALID,

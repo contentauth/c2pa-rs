@@ -5,6 +5,7 @@ on:
     paths:
       - 'contentauth-pki/**'
       - 'sdk/src/crypto/**'
+      - 'sdk/src/pki/ocsp/**'
       - 'sdk/src/claim/**'
       - 'sdk/src/identity/**'
       - 'sdk/src/cose_validator.rs'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'contentauth-pki/**'
       - 'sdk/src/crypto/**'
+      - 'sdk/src/pki/ocsp/**'
       - 'sdk/src/claim/**'
       - 'sdk/src/identity/**'
       - 'sdk/src/cose_validator.rs'
@@ -63,8 +65,8 @@ jobs:
           cargo check -p c2pa --no-default-features --features rust_native_crypto --target wasm32-unknown-unknown
       - name: Test SDK compatibility
         run: |
-          cargo test -p c2pa --lib -- crypto:: cose_ identity::x509 test_from_context claim:: issuer_signed_ocsp
+          cargo test -p c2pa --lib -- crypto:: pki::ocsp cose_ identity::x509 test_from_context claim:: issuer_signed_ocsp
       - name: Test SDK crypto with Rust-native cryptography
         run: |
           cargo clippy -p c2pa --all-targets --no-default-features --features rust_native_crypto,default_http -- -D warnings
-          cargo test -p c2pa --no-default-features --features rust_native_crypto,default_http --lib -- crypto:: cose_ identity::x509 test_from_context claim:: issuer_signed_ocsp
+          cargo test -p c2pa --no-default-features --features rust_native_crypto,default_http --lib -- crypto:: pki::ocsp cose_ identity::x509 test_from_context claim:: issuer_signed_ocsp
