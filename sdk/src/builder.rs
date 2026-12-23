@@ -5275,6 +5275,99 @@ mod tests {
         assert_eq!(num_placed_actions, 2);
     }
 
+    // Per the spec's _Validation of References_ section, an action's ingredient reference must
+    // carry the hash of the ingredient assertion it names, not only its label.
+    #[test]
+    fn test_action_ingredient_references_check_hashes() {
+        let context = test_context().into_shared();
+        let signer = test_signer(SigningAlg::Ps256);
+        let format = "image/jpeg";
+
+        // Signs a manifest with one ingredient, labelled "i", and `actions`.
+        let sign = |relationship: &str, actions: Vec<Action>| {
+            let mut builder = Builder::from_shared_context(&context);
+            builder
+                .add_ingredient_from_stream(
+                    json!({ "title": "ingredient", "relationship": relationship, "label": "i" })
+                        .to_string(),
+                    format,
+                    &mut Cursor::new(TEST_IMAGE_CLEAN),
+                )
+                .unwrap();
+            for action in actions {
+                builder.add_action(action).unwrap();
+            }
+            let mut output = Cursor::new(Vec::new());
+            builder.sign(
+                signer.as_ref(),
+                format,
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut output,
+            )
+        };
+        let by_id = |action: &str| {
+            Action::new(action)
+                .set_parameter("ingredientIds", vec!["i"])
+                .unwrap()
+        };
+        // Names the ingredient assertion, with a hash that is not its own.
+        let wrong_hash = |action: &str| {
+            let reference = HashedUri::new(
+                "self#jumbf=c2pa.assertions/c2pa.ingredient.v3".to_owned(),
+                None,
+                &[0; 32],
+            );
+            Action::new(action)
+                .set_parameter("ingredients", vec![reference])
+                .unwrap()
+        };
+        let created =
+            || Action::new(c2pa_action::CREATED).set_source_type(DigitalSourceType::DigitalCapture);
+        let hash_mismatch = |result: Result<Vec<u8>>| match result {
+            Err(Error::InvalidManifest(results)) => results
+                .active_manifest()
+                .unwrap()
+                .failure()
+                .iter()
+                .any(|s| {
+                    s.code() == crate::validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH
+                        && s.explanation().is_some_and(|e| e.contains("hash mismatch"))
+                }),
+            _ => false,
+        };
+
+        sign("parentOf", vec![by_id(c2pa_action::OPENED)]).expect("opened");
+        assert!(
+            hash_mismatch(sign("parentOf", vec![wrong_hash(c2pa_action::OPENED)])),
+            "opened"
+        );
+
+        sign("componentOf", vec![created(), by_id(c2pa_action::PLACED)]).expect("placed");
+        assert!(
+            hash_mismatch(sign(
+                "componentOf",
+                vec![created(), wrong_hash(c2pa_action::PLACED)]
+            )),
+            "placed"
+        );
+
+        sign(
+            "parentOf",
+            vec![by_id(c2pa_action::OPENED), by_id(c2pa_action::TRANSCODED)],
+        )
+        .expect("transcoded");
+        assert!(
+            hash_mismatch(sign(
+                "parentOf",
+                vec![
+                    by_id(c2pa_action::OPENED),
+                    wrong_hash(c2pa_action::TRANSCODED)
+                ]
+            )),
+            "transcoded"
+        );
+    }
+
     #[test]
     fn test_created_bucket_takes_inception_regardless_of_declaration_order() {
         #[cfg(target_os = "wasi")]
@@ -8125,6 +8218,237 @@ mod tests {
             parent2.assertions().len(),
             1,
             "ingredient 2 should have CreativeWork redacted"
+        );
+    }
+
+    // Per the spec's _Validate Assertions_ section, c2pa.opened and c2pa.placed references may
+    // resolve to an ingredient assertion that a later manifest redacted.
+    #[test]
+    fn test_redacted_ingredients_satisfy_opened_and_placed() {
+        let context = test_context().into_shared();
+        let signer = test_signer(SigningAlg::Ps256);
+        let format = "image/jpeg";
+
+        let sign_created = |image: &[u8]| {
+            let mut builder = Builder::from_shared_context(&context);
+            builder
+                .add_action(
+                    Action::new(c2pa_action::CREATED)
+                        .set_source_type(DigitalSourceType::DigitalCapture),
+                )
+                .unwrap();
+            let mut output = Cursor::new(Vec::new());
+            builder
+                .sign(
+                    signer.as_ref(),
+                    format,
+                    &mut Cursor::new(image),
+                    &mut output,
+                )
+                .unwrap();
+            output.into_inner()
+        };
+        let parent = sign_created(TEST_IMAGE_CLEAN);
+        let component = sign_created(TEST_IMAGE_CLOUD);
+
+        // The middle manifest opens `parent` and places `component`.
+        let mut middle_builder = Builder::from_shared_context(&context);
+        for (data, relationship, id) in
+            [(&parent, "parentOf", "p"), (&component, "componentOf", "c")]
+        {
+            middle_builder
+                .add_ingredient_from_stream(
+                    json!({ "title": id, "relationship": relationship, "label": id }).to_string(),
+                    format,
+                    &mut Cursor::new(data),
+                )
+                .unwrap();
+        }
+        middle_builder
+            .add_action(
+                json!({ "action": "c2pa.opened", "parameters": { "ingredientIds": ["p"] } }),
+            )
+            .unwrap();
+        middle_builder
+            .add_action(
+                json!({ "action": "c2pa.placed", "parameters": { "ingredientIds": ["c"] } }),
+            )
+            .unwrap();
+        let mut middle = Cursor::new(Vec::new());
+        middle_builder
+            .sign(
+                signer.as_ref(),
+                format,
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut middle,
+            )
+            .unwrap();
+
+        middle.set_position(0);
+        let reader = Reader::from_shared_context(&context)
+            .with_stream(format, &mut middle)
+            .unwrap();
+        let middle_label = reader.active_label().unwrap().to_owned();
+        let redacted: Vec<String> = reader
+            .active_manifest()
+            .unwrap()
+            .ingredients()
+            .iter()
+            .map(|i| crate::jumbf::labels::to_assertion_uri(&middle_label, i.label().unwrap()))
+            .collect();
+        assert_eq!(redacted.len(), 2);
+
+        // The final manifest opens the middle one and redacts both of its ingredients.
+        let mut builder = Builder::from_shared_context(&context);
+        builder.set_intent(BuilderIntent::Edit);
+        builder.definition.redactions = Some(redacted.clone());
+        for uri in &redacted {
+            builder
+                .add_action(
+                    Action::new(c2pa_action::REDACTED)
+                        .set_parameter("redacted", uri.clone())
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        middle.set_position(0);
+        let mut output = Cursor::new(Vec::new());
+        builder
+            .sign(signer.as_ref(), format, &mut middle, &mut output)
+            .expect("references to redacted ingredients are valid");
+
+        output.set_position(0);
+        let reader = Reader::from_shared_context(&context)
+            .with_stream(format, &mut output)
+            .unwrap();
+        assert!(
+            matches!(
+                reader.validation_state(),
+                ValidationState::Trusted | ValidationState::Valid
+            ),
+            "{reader}"
+        );
+    }
+
+    // Per the spec's _Validate Assertions_ section, a c2pa.deleted `ingredients` reference must
+    // be a valid hashed URI to a componentOf ingredient assertion in another manifest.
+    #[test]
+    fn test_deleted_action_ingredient_references() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let context = test_context().into_shared();
+        let signer = test_signer(SigningAlg::Ps256);
+        let format = "image/jpeg";
+
+        let mut component_builder = Builder::from_shared_context(&context);
+        component_builder
+            .add_action(
+                Action::new(c2pa_action::CREATED)
+                    .set_source_type(DigitalSourceType::DigitalCapture),
+            )
+            .unwrap();
+        let mut component = Cursor::new(Vec::new());
+        component_builder
+            .sign(
+                signer.as_ref(),
+                format,
+                &mut Cursor::new(TEST_IMAGE_CLOUD),
+                &mut component,
+            )
+            .unwrap();
+
+        let mut middle_builder = Builder::from_shared_context(&context);
+        component.set_position(0);
+        middle_builder
+            .add_ingredient_from_stream(
+                json!({ "title": "component", "relationship": "componentOf", "label": "c" })
+                    .to_string(),
+                format,
+                &mut component,
+            )
+            .unwrap();
+        middle_builder
+            .add_action(
+                Action::new(c2pa_action::CREATED)
+                    .set_source_type(DigitalSourceType::DigitalCapture),
+            )
+            .unwrap();
+        middle_builder
+            .add_action(
+                json!({ "action": "c2pa.placed", "parameters": { "ingredientIds": ["c"] } }),
+            )
+            .unwrap();
+        let mut middle = Cursor::new(Vec::new());
+        middle_builder
+            .sign(
+                signer.as_ref(),
+                format,
+                &mut Cursor::new(TEST_IMAGE_CLEAN),
+                &mut middle,
+            )
+            .unwrap();
+
+        middle.set_position(0);
+        let reader = Reader::from_shared_context(&context)
+            .with_stream(format, &mut middle)
+            .unwrap();
+        let middle_label = reader.active_label().unwrap().to_owned();
+        let ingredient_label = reader.active_manifest().unwrap().ingredients()[0]
+            .label()
+            .unwrap()
+            .to_owned();
+        let detailed: serde_json::Value = serde_json::from_str(&reader.detailed_json()).unwrap();
+        let url = format!("self#jumbf=c2pa.assertions/{ingredient_label}");
+        let claim = &detailed["manifests"][&middle_label]["claim"];
+        let hash = ["created_assertions", "gathered_assertions"]
+            .iter()
+            .flat_map(|k| claim[*k].as_array().into_iter().flatten())
+            .find(|a| a["url"] == url.as_str())
+            .and_then(|a| a["hash"].as_str())
+            .map(|h| {
+                STANDARD
+                    .decode(h.trim_start_matches("b64'").trim_end_matches('\''))
+                    .unwrap()
+            })
+            .unwrap();
+        let absolute = crate::jumbf::labels::to_assertion_uri(&middle_label, &ingredient_label);
+
+        let mut delete = |reference: HashedUri| {
+            let mut builder = Builder::from_shared_context(&context);
+            builder.set_intent(BuilderIntent::Edit);
+            builder
+                .add_action(
+                    Action::new(c2pa_action::DELETED)
+                        .set_parameter("ingredients", vec![reference])
+                        .unwrap(),
+                )
+                .unwrap();
+            middle.set_position(0);
+            let mut output = Cursor::new(Vec::new());
+            builder.sign(signer.as_ref(), format, &mut middle.clone(), &mut output)
+        };
+        let mismatch = |result: Result<Vec<u8>>| match result {
+            Err(Error::InvalidManifest(results)) => results
+                .active_manifest()
+                .unwrap()
+                .failure()
+                .iter()
+                .any(|s| {
+                    s.code() == crate::validation_status::ASSERTION_ACTION_INGREDIENT_MISMATCH
+                }),
+            _ => false,
+        };
+
+        delete(HashedUri::new(absolute.clone(), None, &hash))
+            .expect("a valid reference to another manifest's componentOf ingredient");
+        assert!(mismatch(delete(HashedUri::new(
+            absolute,
+            None,
+            b"not the hash"
+        ))));
+        assert!(
+            mismatch(delete(HashedUri::new(url, None, &hash))),
+            "relative: this manifest"
         );
     }
 
