@@ -1423,7 +1423,7 @@ mod tests {
                 let mut value: c2pa_cbor::Value = c2pa_cbor::from_slice(&claim.data()?).unwrap();
 
                 let c2pa_cbor::Value::Map(ref mut map) = value else {
-                    panic!("generated claim must be a CBOR map");
+                    return Err(Error::ClaimEncoding);
                 };
 
                 map.insert(
