@@ -11,12 +11,7 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Signing abstractions for SDK-owned COSE construction.
-//!
-//! Unlike [`RawSigner`](crate::RawSigner), which produces only a raw signature,
-//! these providers supply the time stamp and OCSP information the COSE `Sign1`
-//! builder needs. Raw cryptography remains in `c2pa-raw-crypto`; time stamping
-//! and OCSP are SDK concerns layered on here.
+//! Synchronous and asynchronous COSE signing providers.
 
 use async_trait::async_trait;
 use c2pa_raw_crypto::{RawSignerError, SigningAlg};
