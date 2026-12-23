@@ -126,7 +126,7 @@ pub(crate) fn verify_cose(
     let sign1 = parse_cose_sign1(cose_bytes, data, validation_log)?;
 
     // Timestamps failures are not fatal according to C2PA spec, we just need to log the state and use
-    // the returned value unless an alternate timestamp is provided.  Timestamp certs are subject to the same
+    // the returned value unless an alternate timestamp is provided. Timestamp certs are subject to the same
     // trust list checks as the signing certificate.
     let tst_info = match tst_info {
         Some(tst_info) => Some(tst_info.clone()),

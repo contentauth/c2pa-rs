@@ -1,4 +1,4 @@
-// Copyright 2022 Adobe. All rights reserved.
+// Copyright 2026 Adobe. All rights reserved.
 // This file is licensed to you under the Apache License,
 // Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
 // or the MIT license (http://opensource.org/licenses/MIT),
@@ -42,12 +42,12 @@ pub(super) enum CheckedStatus {
 impl OcspResponse {
     /// Convert an OCSP response in DER format to `OcspResponse`.
     /// The correct usage when there is no attested signing time
-    /// to pass a signing_time of None.  The OCSP responses the
+    /// to pass a signing_time of None. The OCSP responses the
     /// follow the current time rules as outlined in the C2PA spec.
     ///
     /// `signing_cert_chain` is the certificate chain of the credential whose
     /// revocation status is being checked (`chain[0]` is the end-entity
-    /// certificate, `chain[1]` its issuer).  Per RFC 6960 §4.1.1/§4.2.1 every
+    /// certificate, `chain[1]` its issuer). Per RFC 6960 §4.1.1/§4.2.1 every
     /// single response in the OCSP response whose `certId` does not identify
     /// that certificate is ignored, so a validly-signed response issued for an
     /// unrelated certificate cannot produce a status for the signer.
@@ -561,7 +561,7 @@ pub(super) mod tests {
     ///     certs = [0] EXPLICIT SEQUENCE OF Certificate {}  ← empty
     ///   }}
     ///
-    /// This is syntactically valid DER.  The old code panicked at `ocsp_certs[0]`
+    /// This is syntactically valid DER. The old code panicked at `ocsp_certs[0]`
     /// when `basic_response.certs = Some([])` and all earlier guards passed.
     /// The fix uses `.first()` and returns early when the vec is empty.
     const OCSP_EMPTY_CERTS_DER: &[u8] = &[
@@ -594,7 +594,7 @@ pub(super) mod tests {
     #[test]
     fn from_der_checked_empty_certs_returns_default_not_panic() {
         // Regression: old code panicked at `ocsp_certs[0]` when
-        // `basic_response.certs = Some([])`.  The fix uses `.first()` and
+        // `basic_response.certs = Some([])`. The fix uses `.first()` and
         // returns Ok(output) (with ocsp_certs = None) instead of panicking.
         let mut log = StatusTracker::default();
         let result = OcspResponse::from_der_checked(OCSP_EMPTY_CERTS_DER, &[], None, &mut log);
