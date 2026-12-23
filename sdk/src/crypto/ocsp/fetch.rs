@@ -345,7 +345,7 @@ pub(crate) fn checking_acquisition(
 /// buffer. This does not bound buffering inside the HTTP resolver.
 #[cfg(test)]
 #[async_generic]
-pub(crate) fn fetch_ocsp_response_with_budget(
+fn fetch_ocsp_response_with_budget(
     certs: &[Vec<u8>],
     subject_index: usize,
     context: &Context,
