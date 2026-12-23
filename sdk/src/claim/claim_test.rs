@@ -120,7 +120,7 @@ fn assertion_hash_algorithm_override_and_fallback() {
                 reference_alg.map(str::to_owned),
                 &hash,
             ));
-            claim.assertion_store.push(ClaimAssertion::new(
+            claim.put_assertion_store(ClaimAssertion::new(
                 assertion,
                 0,
                 &hash,
