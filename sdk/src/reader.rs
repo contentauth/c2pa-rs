@@ -89,6 +89,11 @@ pub trait AsyncPostValidator {
 }
 
 /// Use a Reader to read and validate a manifest store.
+///
+/// Structural claim failures are exposed through [`Self::validation_results`]
+/// with [`ValidationState::Invalid`]. When a claim cannot be decoded, no
+/// manifest is available through [`Self::active_manifest`]. Reading errors,
+/// unsupported features, and assets without a manifest still return errors.
 #[skip_serializing_none]
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "json_schema", derive(JsonSchema), schemars(default))]
@@ -239,7 +244,8 @@ impl Reader {
             Store::from_stream(format, stream, &mut validation_log, &self.context)
         } else {
             Store::from_stream_async(format, stream, &mut validation_log, &self.context).await
-        }?;
+        };
+        let store = self.store_or_structural_report(store, &validation_log)?;
 
         if _sync {
             self.with_store(store, &mut validation_log)
@@ -291,7 +297,7 @@ impl Reader {
             Store::from_stream_async(&format, &mut file, &mut validation_log, &self.context).await
         };
 
-        match store {
+        match self.store_or_structural_report(store, &validation_log) {
             Err(Error::JumbfNotFound) => {
                 // if not embedded or cloud, check for sidecar first and load if it exists
                 let potential_sidecar_path = path.with_extension("c2pa");
@@ -315,7 +321,8 @@ impl Reader {
                             &self.context,
                         )
                         .await
-                    }?;
+                    };
+                    let store = self.store_or_structural_report(store, &validation_log)?;
                     if _sync {
                         self.with_store(store, &mut validation_log)
                     } else {
@@ -358,8 +365,9 @@ impl Reader {
     /// # Returns
     /// The updated [`Reader`] with the added manifest store.
     /// # Errors
-    /// This function returns an [`Error`] if the c2pa_data is not valid, or severe errors occur in validation.
-    /// You must check validation status for non-severe errors.
+    /// This function returns an [`Error`] for reading errors or unsupported features.
+    /// Structural claim failures are returned in validation results; check
+    /// [`Self::validation_state`] even when reading succeeds.
     #[async_generic]
     pub fn with_manifest_data_and_stream(
         mut self,
@@ -386,7 +394,8 @@ impl Reader {
                 &self.context,
             )
             .await
-        }?;
+        };
+        let store = self.store_or_structural_report(store, &validation_log)?;
         if _sync {
             self.with_store(store, &mut validation_log)
         } else {
@@ -432,7 +441,8 @@ impl Reader {
                 &self.context,
             )
             .await
-        }?;
+        };
+        let store = self.store_or_structural_report(store, &validation_log)?;
 
         if _sync {
             self.with_store(store, &mut validation_log)
@@ -494,13 +504,14 @@ impl Reader {
 
         let mut init_segment = std::fs::File::open(path.as_ref())?;
 
-        match Store::load_from_file_and_fragments(
+        let result = Store::load_from_file_and_fragments(
             &asset_type,
             &mut init_segment,
             fragments,
             &mut validation_log,
             &self.context,
-        ) {
+        );
+        match self.store_or_structural_report(result, &validation_log) {
             Ok(store) => {
                 self.with_store(store, &mut validation_log)?;
                 Ok(self)
@@ -883,6 +894,45 @@ impl Reader {
             }
         }
         Ok(())
+    }
+
+    // A malformed manifest cannot produce a usable Store, but the public
+    // reader can still expose the typed validation failure. Operational errors
+    // and unsupported features retain their existing error behavior.
+    fn store_or_structural_report(
+        &self,
+        result: Result<Store>,
+        log: &StatusTracker,
+    ) -> Result<Store> {
+        use crate::{store::InvalidClaimError, validation_status};
+        match result {
+            Err(
+                error @ (Error::ClaimDecoding(_)
+                | Error::InvalidClaim(
+                    InvalidClaimError::ClaimSuperboxNotFound
+                    | InvalidClaimError::C2paMultipleClaimBoxes
+                    | InvalidClaimError::DuplicateClaimBox { .. }
+                    | InvalidClaimError::C2paMultipleManifestBoxes
+                    | InvalidClaimError::ClaimBoxData
+                    | InvalidClaimError::ClaimDescriptionBoxInvalid,
+                )),
+            ) => {
+                if [
+                    validation_status::CLAIM_MISSING,
+                    validation_status::CLAIM_MULTIPLE,
+                    validation_status::CLAIM_CBOR_INVALID,
+                    validation_status::CLAIM_MALFORMED,
+                ]
+                .iter()
+                .any(|code| log.has_status(code))
+                {
+                    Ok(Store::from_context(&self.context))
+                } else {
+                    Err(error)
+                }
+            }
+            other => other,
+        }
     }
 
     #[async_generic()]
@@ -2057,5 +2107,304 @@ pub mod tests {
         assert_eq!(reader.validation_state(), ValidationState::Trusted);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod structural_tests {
+    #![allow(clippy::panic)]
+    #![allow(clippy::unwrap_used)]
+
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::{
+        status_tracker::ErrorBehavior, utils::test_signer::test_signer, validation_status, Builder,
+        BuilderIntent, DigitalSourceType, SigningAlg,
+    };
+
+    const CLAIM: &str = "c2pa.claim.v2";
+
+    /// Signs a blank JPEG, then breaks its claim in one way per case.
+    fn cases() -> Vec<(Vec<u8>, &'static str)> {
+        let mut source = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut source, image::ImageFormat::Jpeg)
+            .unwrap();
+        source.set_position(0);
+        let signer = test_signer(SigningAlg::Es256);
+        let mut builder = Builder::from_context(Context::new());
+        builder.set_intent(BuilderIntent::Create(DigitalSourceType::Empty));
+        let mut signed = Cursor::new(Vec::new());
+        let manifest = builder
+            .sign(signer.as_ref(), "image/jpeg", &mut source, &mut signed)
+            .unwrap();
+        let signed = signed.into_inner();
+
+        // The untouched asset must be sound, so each failure comes from its edit.
+        let reader = Reader::from_context(Context::new())
+            .with_stream("image/jpeg", Cursor::new(&signed))
+            .unwrap();
+        assert_ne!(reader.validation_state(), ValidationState::Invalid);
+
+        let without_binding = edit_claim(&manifest, |claim| {
+            let c2pa_cbor::Value::Array(references) =
+                claim.get_mut(&text("created_assertions")).unwrap()
+            else {
+                panic!("created_assertions must be an array");
+            };
+            let count = references.len();
+            references.retain(|reference| {
+                let c2pa_cbor::Value::Map(reference) = reference else {
+                    panic!("a reference must be a map");
+                };
+                !matches!(
+                    reference.get(&text("url")),
+                    Some(c2pa_cbor::Value::Text(url)) if url.contains("c2pa.hash.")
+                )
+            });
+            assert_eq!(references.len(), count - 1);
+        });
+        let without_instance_id = edit_claim(&manifest, |claim| {
+            claim.remove(&text("instanceID")).unwrap();
+        });
+
+        [
+            (
+                replace_superbox(&manifest, CLAIM, &|_| Vec::new()),
+                validation_status::CLAIM_MISSING,
+            ),
+            (
+                replace_superbox(&manifest, CLAIM, &|claim| claim.repeat(2)),
+                validation_status::CLAIM_MULTIPLE,
+            ),
+            (
+                // 0xff is a CBOR "break" with nothing to end.
+                replace_content(&manifest, CLAIM, &|_| vec![0xff]),
+                validation_status::CLAIM_CBOR_INVALID,
+            ),
+            (without_binding, validation_status::HARD_BINDINGS_MISSING),
+            (without_instance_id, validation_status::CLAIM_MALFORMED),
+        ]
+        .into_iter()
+        .map(|(manifest, code)| {
+            let asset =
+                crate::jumbf_io::save_jumbf_to_memory("image/jpeg", &signed, &manifest).unwrap();
+            (asset, code)
+        })
+        .collect()
+    }
+
+    fn text(value: &str) -> c2pa_cbor::Value {
+        c2pa_cbor::Value::Text(value.to_owned())
+    }
+
+    fn make_box(kind: &[u8], payload: &[u8]) -> Vec<u8> {
+        let size = (payload.len() + 8) as u32;
+        [&size.to_be_bytes(), kind, payload].concat()
+    }
+
+    /// Splits the first box from `boxes`.
+    fn split_box(boxes: &[u8]) -> (&[u8], &[u8]) {
+        boxes.split_at(u32::from_be_bytes(boxes[..4].try_into().unwrap()) as usize)
+    }
+
+    /// Rebuilds `boxes`, passing each superbox labeled `label` through `replace`.
+    fn replace_superbox(
+        mut boxes: &[u8],
+        label: &str,
+        replace: &dyn Fn(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let mut rebuilt = Vec::new();
+        while !boxes.is_empty() {
+            let (current, rest) = split_box(boxes);
+            boxes = rest;
+            if &current[4..8] != b"jumb" {
+                rebuilt.extend(current);
+                continue;
+            }
+            let (description, content) = split_box(&current[8..]);
+            // Description: header, 16-byte content UUID, toggles, then label.
+            if description[25..].starts_with(format!("{label}\0").as_bytes()) {
+                rebuilt.extend(replace(current));
+            } else {
+                let content = replace_superbox(content, label, replace);
+                rebuilt.extend(make_box(b"jumb", &[description, &content].concat()));
+            }
+        }
+        rebuilt
+    }
+
+    /// Replaces the CBOR in the superbox labeled `label`.
+    fn replace_content(
+        manifest: &[u8],
+        label: &str,
+        replace: &dyn Fn(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        replace_superbox(manifest, label, &|superbox| {
+            let (description, content) = split_box(&superbox[8..]);
+            assert_eq!(&content[4..8], b"cbor");
+            let content = make_box(b"cbor", &replace(&content[8..]));
+            make_box(b"jumb", &[description, &content].concat())
+        })
+    }
+
+    /// Edits the claim's fields.
+    fn edit_claim(
+        manifest: &[u8],
+        edit: impl Fn(&mut std::collections::BTreeMap<c2pa_cbor::Value, c2pa_cbor::Value>),
+    ) -> Vec<u8> {
+        replace_content(manifest, CLAIM, &|claim| {
+            let mut claim: c2pa_cbor::Value = c2pa_cbor::from_slice(claim).unwrap();
+            let c2pa_cbor::Value::Map(fields) = &mut claim else {
+                panic!("a claim must be a map");
+            };
+            edit(fields);
+            c2pa_cbor::to_vec(&claim).unwrap()
+        })
+    }
+
+    fn check(reader: &Reader, code: &str) {
+        assert_eq!(reader.validation_state(), ValidationState::Invalid);
+        assert!(reader
+            .validation_status()
+            .unwrap()
+            .iter()
+            .any(|s| s.code() == code));
+        assert!(reader
+            .validation_results()
+            .unwrap()
+            .validation_status()
+            .iter()
+            .any(|s| s.code() == code));
+        assert!(reader.json_checked().unwrap().contains(code));
+        let encoded = serde_json::to_string(reader).unwrap();
+        let decoded: Reader = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded
+            .validation_status()
+            .unwrap()
+            .iter()
+            .any(|s| s.code() == code));
+        if code == validation_status::HARD_BINDINGS_MISSING {
+            assert!(
+                reader.active_manifest().is_some(),
+                "retain the decoded manifest"
+            );
+        } else {
+            assert!(
+                reader.active_manifest().is_none(),
+                "do not invent a claim after decoding failed"
+            );
+        }
+    }
+
+    #[test]
+    fn structural_failures_are_public_validation_results() {
+        for (bytes, code) in cases() {
+            let reader = Reader::from_context(Context::new())
+                .with_stream("image/jpeg", Cursor::new(&bytes))
+                .unwrap();
+            check(&reader, code);
+            let context = Context::new();
+            let (manifest, _) =
+                Store::load_jumbf_from_stream("image/jpeg", &mut Cursor::new(&bytes), &context)
+                    .unwrap();
+            let reader = Reader::from_context(context)
+                .with_manifest_data_and_stream(&manifest, "image/jpeg", Cursor::new(&bytes))
+                .unwrap();
+            check(&reader, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn structural_failures_are_public_validation_results_async() {
+        for (bytes, code) in cases() {
+            let reader = Reader::from_context(Context::new())
+                .with_stream_async("image/jpeg", Cursor::new(&bytes))
+                .await
+                .unwrap();
+            check(&reader, code);
+            let context = Context::new();
+            let (manifest, _) =
+                Store::load_jumbf_from_stream("image/jpeg", &mut Cursor::new(&bytes), &context)
+                    .unwrap();
+            let reader = Reader::from_context(context)
+                .with_manifest_data_and_stream_async(&manifest, "image/jpeg", Cursor::new(&bytes))
+                .await
+                .unwrap();
+            check(&reader, code);
+        }
+    }
+
+    #[cfg(feature = "file_io")]
+    #[test]
+    fn structural_file_failures_are_validation_results() {
+        for (bytes, code) in cases() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("structural.jpg");
+            std::fs::write(&path, &bytes).unwrap();
+            let reader = Reader::from_context(Context::new())
+                .with_file(&path)
+                .unwrap();
+            check(&reader, code);
+        }
+    }
+
+    #[test]
+    fn structural_low_level_errors_preserve_status_codes() {
+        for (bytes, code) in cases() {
+            let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
+            assert!(Store::from_stream(
+                "image/jpeg",
+                Cursor::new(&bytes),
+                &mut report,
+                &Context::new()
+            )
+            .is_err());
+            assert!(
+                report.has_status(code),
+                "{code}: {:?}",
+                report.logged_items()
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_structural_status_does_not_mask_operational_errors() {
+        let reader = Reader::from_context(Context::new());
+        let mut report = StatusTracker::default();
+        log_item!("manifest", "missing claim", "test")
+            .validation_status(validation_status::CLAIM_MISSING)
+            .failure_no_throw(&mut report, Error::ProvenanceMissing);
+        for error in [
+            Error::IoError(std::io::Error::other("read failed")),
+            Error::OperationCancelled,
+            Error::InvalidClaim(crate::store::InvalidClaimError::ClaimVersionTooNew),
+            Error::TooManyAssertions { max: 1 },
+        ] {
+            assert!(reader
+                .store_or_structural_report(Err(error), &report)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn nonstructural_errors_remain_errors() {
+        let reader = Reader::from_context(Context::new());
+        assert!(matches!(
+            reader.with_stream(
+                "image/jpeg",
+                Cursor::new(include_bytes!("../tests/fixtures/no_manifest.jpg"))
+            ),
+            Err(Error::JumbfNotFound)
+        ));
+        let reader = Reader::from_context(Context::new());
+        assert!(reader
+            .with_stream("image/jpeg", Cursor::new(b"not a JPEG"))
+            .is_err());
+        let reader = Reader::from_context(Context::new());
+        assert!(reader
+            .with_manifest_data_and_stream(b"not JUMBF", "image/jpeg", Cursor::new(b"asset"))
+            .is_err());
     }
 }
