@@ -1395,15 +1395,119 @@ mod tests {
     }
 
     #[test]
+    fn test_claim_signature_reference_generated_signed_manifest() -> Result<()> {
+        use crate::{
+            cose_validator::verify_cose, crypto::cose::CertificateTrustPolicy,
+            status_tracker::StatusTracker, store::Store, utils::test_signer::test_signer,
+            SigningAlg,
+        };
+
+        let context = crate::Context::new();
+        let signer = test_signer(SigningAlg::Es256);
+        let trust_policy = CertificateTrustPolicy::default();
+
+        for version in [1, 2] {
+            for relative in [true, false] {
+                let mut claim = Claim::new("test", None, version);
+                claim.add_claim_generator_info(crate::ClaimGeneratorInfo::new("test"));
+                claim.add_assertion(&crate::assertions::Actions::new())?;
+                claim.build()?;
+
+                let expected = if relative {
+                    "self#jumbf=c2pa.signature".to_owned()
+                } else {
+                    claim.signature_uri()
+                };
+
+                // Set the reference in our own CBOR before signing, not in signed bytes.
+                let mut value: c2pa_cbor::Value = c2pa_cbor::from_slice(&claim.data()?).unwrap();
+
+                let c2pa_cbor::Value::Map(ref mut map) = value else {
+                    return Err(Error::ClaimEncoding);
+                };
+
+                map.insert(
+                    c2pa_cbor::Value::Text("signature".into()),
+                    c2pa_cbor::Value::Text(expected.clone()),
+                );
+
+                let data = c2pa_cbor::ser::to_vec(&value).unwrap();
+                let mut stored = Claim::from_data(claim.label(), &data)?;
+
+                // Assertion bodies live outside the claim CBOR.
+                for assertion in claim.claim_assertion_store() {
+                    stored.put_assertion_store(assertion.clone());
+                }
+
+                let mut store = Store::from_context(&context);
+                store.commit_claim(stored)?;
+
+                let claim = store.provenance_claim().unwrap();
+                assert_eq!(claim.data()?, data);
+
+                let signature =
+                    store.sign_claim(claim, signer.as_ref(), signer.reserve_size(), &context)?;
+
+                store
+                    .provenance_claim_mut()
+                    .unwrap()
+                    .set_signature_val(signature.clone());
+
+                let jumbf = store.to_jumbf_internal(0)?;
+                let mut log = StatusTracker::default();
+                let restored = Store::from_jumbf_with_context(&jumbf, &mut log, &context)?;
+                let claim = restored.provenance_claim().unwrap();
+
+                assert_eq!(claim.data()?, data);
+                assert_eq!(claim.signature_val(), &signature);
+                assert_eq!(claim.signature_ref(), Some(expected.as_str()));
+
+                verify_cose(
+                    claim.signature_val(),
+                    &claim.data()?,
+                    b"",
+                    false,
+                    &trust_policy,
+                    None,
+                    &mut log,
+                    context.settings(),
+                )?;
+
+                let mut tampered = data.clone();
+                tampered.push(0);
+
+                assert!(verify_cose(
+                    claim.signature_val(),
+                    &tampered,
+                    b"",
+                    false,
+                    &trust_policy,
+                    None,
+                    &mut StatusTracker::default(),
+                    context.settings(),
+                )
+                .is_err());
+
+                let mut reader = Reader::default();
+                reader.with_store(restored, &mut log)?;
+
+                let document = reader.to_crjson_value()?;
+                let claim_key = if version == 1 { "claim" } else { "claim.v2" };
+
+                assert_eq!(
+                    document["manifests"][0][claim_key]["signature"].as_str(),
+                    Some(expected.as_str())
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_claim_signature_reference_is_reported_as_stored() -> Result<()> {
         // (fixture, manifest label, claim key, signature reference stored in the claim)
         let cases = [
-            (
-                include_bytes!("../tests/fixtures/conformance/sig_es256.jpg").as_slice(),
-                "urn:c2pa:sig_es256",
-                "claim.v2",
-                "self#jumbf=c2pa.signature",
-            ),
             (
                 include_bytes!("../tests/fixtures/XCA.jpg").as_slice(),
                 "",
