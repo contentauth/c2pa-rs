@@ -6,22 +6,23 @@ use serde_json::json;
 mod common;
 use common::test_context;
 
+const SAMPLES: [(&str, &[u8]); 2] = [
+    ("audio/wav", include_bytes!("fixtures/sample1.wav")),
+    ("image/webp", include_bytes!("fixtures/sample1.webp")),
+];
+
+/// Excludes the `C2PA` chunk data, leaving the 8-byte chunk header hashed.
+fn payload_exclusion(offset: u64, len: u64) -> Vec<HashRange> {
+    vec![HashRange::new(offset + 8, len)]
+}
+
 #[test]
-fn riff_payload_exclusions_validate_without_data_hash_mismatch() {
-    for (format, asset) in [
-        (
-            "audio/wav",
-            include_bytes!("fixtures/conformance/wav_valid.wav").as_slice(),
-        ),
-        (
-            "image/webp",
-            include_bytes!("fixtures/conformance/webp_valid.webp").as_slice(),
-        ),
-    ] {
-        let reader = Reader::default()
-            .with_stream(format, Cursor::new(asset))
-            .unwrap();
-        let json = reader.to_crjson_value().unwrap();
+fn riff_payload_exclusions_validate_without_data_hash_mismatch() -> c2pa::Result<()> {
+    for (format, riff) in SAMPLES {
+        let asset = sign_with_exclusions(format, riff, payload_exclusion)?;
+        let reader =
+            Reader::from_context(test_context()).with_stream(format, Cursor::new(asset))?;
+        let json = reader.to_crjson_value()?;
         assert!(
             has_code(&json, "success", "assertion.dataHash.match"),
             "{format}: {json}"
@@ -31,27 +32,18 @@ fn riff_payload_exclusions_validate_without_data_hash_mismatch() {
             "{format}: {json}"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn riff_payload_exclusions_still_detect_asset_tampering() {
-    for (format, asset) in [
-        (
-            "audio/wav",
-            include_bytes!("fixtures/conformance/wav_valid.wav").as_slice(),
-        ),
-        (
-            "image/webp",
-            include_bytes!("fixtures/conformance/webp_valid.webp").as_slice(),
-        ),
-    ] {
-        let mut tampered = asset.to_vec();
+fn riff_payload_exclusions_still_detect_asset_tampering() -> c2pa::Result<()> {
+    for (format, riff) in SAMPLES {
+        let mut tampered = sign_with_exclusions(format, riff, payload_exclusion)?;
         // Change media bytes before the C2PA chunk, leaving its manifest intact.
-        tampered[128] ^= 1;
-        let reader = Reader::default()
-            .with_stream(format, Cursor::new(tampered))
-            .unwrap();
-        let json = reader.to_crjson_value().unwrap();
+        tampered[riff.len() / 2] ^= 1;
+        let reader =
+            Reader::from_context(test_context()).with_stream(format, Cursor::new(tampered))?;
+        let json = reader.to_crjson_value()?;
         assert!(
             has_code(&json, "failure", "assertion.dataHash.mismatch"),
             "{format}: {json}"
@@ -61,6 +53,7 @@ fn riff_payload_exclusions_still_detect_asset_tampering() {
             "{format}: {json}"
         );
     }
+    Ok(())
 }
 
 /// Appends `manifest` as a `C2PA` chunk at the end of the first `RIFF` chunk,
@@ -84,6 +77,7 @@ fn embed_c2pa_chunk(riff: &[u8], manifest: &[u8]) -> (Vec<u8>, u64) {
 /// `exclusions` from the `C2PA` chunk offset and manifest length. The title is
 /// padded until the manifest length is odd, so the chunk has a pad byte.
 fn sign_with_exclusions(
+    format: &str,
     riff: &[u8],
     exclusions: impl Fn(u64, u64) -> Vec<HashRange>,
 ) -> c2pa::Result<Vec<u8>> {
@@ -106,7 +100,7 @@ fn sign_with_exclusions(
         }
         let (mut asset, offset) = embed_c2pa_chunk(riff, &placeholder);
         builder.set_data_hash_exclusions(exclusions(offset, placeholder.len() as u64))?;
-        builder.update_hash_from_stream("image/webp", &mut Cursor::new(&asset))?;
+        builder.update_hash_from_stream(format, &mut Cursor::new(&asset))?;
         let manifest = builder.sign_embeddable("application/c2pa")?;
         assert_eq!(manifest.len(), placeholder.len());
         let start = offset as usize + 8;
@@ -135,7 +129,7 @@ fn riff_exclusions_may_include_c2pa_header_fields_and_pad_byte() -> c2pa::Result
         },
     ];
     for (i, exclusions) in cases.into_iter().enumerate() {
-        let asset = sign_with_exclusions(riff, exclusions)?;
+        let asset = sign_with_exclusions("image/webp", riff, exclusions)?;
         let reader =
             Reader::from_context(test_context()).with_stream("image/webp", Cursor::new(&asset))?;
         let json = reader.to_crjson_value()?;
