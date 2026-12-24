@@ -237,3 +237,25 @@ for repair tools, is likely the better default. Tracked in
   ([contentauth/asset-io#43](https://github.com/contentauth/asset-io/issues/43)).
 - asset-io's PDF writer cannot re-sign an already signed PDF: a new store must
   extend the existing one.
+- asset-io writes a manifest or XMP into an ID3v2.3 or v2.4 tag that uses
+  unsynchronisation or an extended header by rewriting the tag without them,
+  keeping every other frame. ID3v2.2 tags and tags with other unknown header
+  flags are still refused when a manifest or XMP is added (reading works).
+
+### PDF
+
+- A PDF with a populated (approval) signature field is signed as a new
+  revision, so the bytes the signature covers are unchanged; a viewer may report
+  the document as changed after signing. A certified document (catalog `/Perms`)
+  and XFA forms are still refused for writing.
+- A manifest stream may repeat the `FlateDecode` filter, up to eight layers.
+  Other filter chains and nontrivial `DecodeParms` are errors.
+- A manifest decompressed from a PDF stream is limited to 64 MiB per layer and
+  by `core.max_decompressed_manifest_size_in_mb` (32 MiB by default).
+
+### Box hash
+
+`builder.prefer_box_hash` selects a box hash for every container that names its
+boxes: JPEG, PNG, GIF, RIFF (WAV, WebP, AVI) and `.c2pa`. SVG, PDF, TIFF, MP3,
+FLAC and ISO BMFF keep their data hash or BMFF hash, which `Builder::hash_type`
+and `Builder::needs_placeholder` report as well.
