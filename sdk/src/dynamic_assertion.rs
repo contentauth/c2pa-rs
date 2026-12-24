@@ -139,9 +139,25 @@ pub struct PartialClaim {
 }
 
 impl PartialClaim {
-    /// Return an iterator over the assertions in this Claim.
+    /// Return an iterator over the assertions in this claim.
+    ///
+    /// During signing, dynamic assertions are finalized in the order returned
+    /// by the signer. Earlier assertions have their final hashes. The current
+    /// and later dynamic assertions still have placeholder hashes. To reference
+    /// another dynamic assertion, place it before the one that references it.
     pub fn assertions(&self) -> Iter<'_, HashedUri> {
         self.assertion_uris.iter()
+    }
+
+    pub(crate) fn replace_assertion(&mut self, assertion: &HashedUri) -> Result<()> {
+        let url = assertion.url();
+        let slot = self
+            .assertion_uris
+            .iter_mut()
+            .find(|uri| uri.url() == url)
+            .ok_or(crate::Error::NotFound)?;
+        slot.clone_from(assertion);
+        Ok(())
     }
 
     pub(crate) fn add_assertion(&mut self, assertion: &HashedUri) {
