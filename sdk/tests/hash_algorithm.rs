@@ -2,6 +2,8 @@ use std::io::Cursor;
 
 use c2pa::Reader;
 use c2pa_cbor::Value;
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+use wasm_bindgen_test::wasm_bindgen_test;
 
 mod common;
 use common::{
