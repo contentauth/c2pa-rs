@@ -1264,7 +1264,11 @@ pub unsafe extern "C" fn c2pa_reader_detailed_json(reader_ptr: *mut C2paReader) 
 #[no_mangle]
 pub unsafe extern "C" fn c2pa_reader_crjson(reader_ptr: *mut C2paReader) -> *mut c_char {
     let c2pa_reader = deref_or_return_null!(reader_ptr, C2paReader);
-    let crjson = ok_or_return_null!(c2pa_reader.crjson_checked());
+    crjson_result_to_c_string(c2pa_reader.crjson_checked())
+}
+
+fn crjson_result_to_c_string(result: c2pa::Result<String>) -> *mut c_char {
+    let crjson = ok_or_return_null!(result);
     to_c_string(crjson)
 }
 
@@ -5079,18 +5083,51 @@ verify_after_sign = true
 
     #[test]
     fn test_c2pa_reader_crjson_export_error() {
-        use std::io::Cursor;
-
         use crate::error::IntoCimplError;
 
-        // This CBOR ingredient decodes, but crJSON serialization rejects an
-        // activeManifest without validationResults. Disable verification so the
-        // malformed assertion reaches the real exporter.
+        // Inject an error into the shared result conversion to cover the C API
+        // contract, not an asset failure: malformed ingredients now export.
+        let export_error = || {
+            c2pa::Error::JsonError(
+                serde_json::from_str::<serde_json::Value>("injected export error").unwrap_err(),
+            )
+        };
+        let expected_error = export_error().into_cimpl_error().to_string();
+        CimplError::take_last();
+
+        let json = crjson_result_to_c_string(Err(export_error()));
+        let error = unsafe { c2pa_error() };
+        let message = if error.is_null() {
+            None
+        } else {
+            Some(
+                unsafe { CStr::from_ptr(error) }
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        unsafe {
+            c2pa_free(json as *const c_void);
+            c2pa_free(error as *const c_void);
+        }
+        assert!(
+            json.is_null(),
+            "export failure must not return a JSON string"
+        );
+        assert_eq!(message.as_deref(), Some(expected_error.as_str()));
+    }
+
+    #[test]
+    fn test_c2pa_reader_crjson_malformed_ingredient_success() {
+        use std::io::Cursor;
+
+        // Build a v3 ingredient with an activeManifest but no validationResults.
+        // Skip verification while signing so the malformed asset can be written.
         let context = Context::new()
-            .with_settings(r#"{"verify":{"verify_after_sign":false,"verify_after_reading":false}}"#)
+            .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
             .unwrap();
-        let context = Arc::new(context);
-        let mut builder = C2paBuilder::from_shared_context(&context);
+        let mut builder = C2paBuilder::from_shared_context(&Arc::new(context));
         builder
             .add_assertion(
                 "test.ingredient.xx",
@@ -5116,8 +5153,10 @@ verify_after_sign = true
         builder
             .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
             .unwrap();
+
         // The generic assertion builder normalizes versioned labels. Replace
         // this equal-length label in the signed bytes to retain ingredient v3.
+        // That also invalidates the claim signature, which this test ignores.
         let bytes = dest.get_mut();
         let offsets: Vec<_> = bytes
             .windows(b"test.ingredient.xx".len())
@@ -5130,41 +5169,45 @@ verify_after_sign = true
                 .copy_from_slice(b"c2pa.ingredient.v3");
         }
         dest.rewind().unwrap();
-        let reader = C2paReader::from_shared_context(&context)
+
+        let reader = C2paReader::default()
             .with_stream("image/jpeg", dest)
             .unwrap();
-        let export_error = reader.crjson_checked().unwrap_err();
-        assert!(matches!(export_error, c2pa::Error::JsonError(_)));
-        assert_eq!(
-            export_error.to_string(),
-            "Ingredient v3 activeManifest requires validationResults to be present"
-        );
-        let expected_error = export_error.into_cimpl_error().to_string();
         let reader = box_tracked!(reader);
         CimplError::take_last();
 
         let json = unsafe { c2pa_reader_crjson(reader) };
-        let error = unsafe { c2pa_error() };
-        let message = if error.is_null() {
+        let error = CimplError::last_message();
+        let value = if json.is_null() {
             None
         } else {
             Some(
-                unsafe { CStr::from_ptr(error) }
-                    .to_str()
-                    .unwrap()
-                    .to_owned(),
+                serde_json::from_str::<serde_json::Value>(
+                    unsafe { CStr::from_ptr(json) }.to_str().unwrap(),
+                )
+                .unwrap(),
             )
         };
+
         unsafe {
             c2pa_free(json as *const c_void);
-            c2pa_free(error as *const c_void);
             c2pa_free(reader as *const c_void);
         }
+
+        assert!(error.is_none(), "{error:?}");
+        let value = value.expect("malformed ingredient must remain exportable");
+        let manifest = &value["manifests"][0];
+        let ingredient = &manifest["assertions"]["c2pa.ingredient.v3"];
+        assert!(ingredient["activeManifest"].is_object(), "{value}");
+        assert!(ingredient.get("validationResults").is_none(), "{value}");
         assert!(
-            json.is_null(),
-            "export failure must not return a JSON string"
+            manifest["validationResults"]["failure"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|status| status["code"] == "assertion.ingredient.malformed"),
+            "{value}"
         );
-        assert_eq!(message.as_deref(), Some(expected_error.as_str()));
     }
 
     #[test]
