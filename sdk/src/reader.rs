@@ -2112,35 +2112,157 @@ pub mod tests {
 
 #[cfg(test)]
 mod structural_tests {
+    #![allow(clippy::panic)]
     #![allow(clippy::unwrap_used)]
 
     use std::io::Cursor;
 
     use super::*;
-    use crate::{status_tracker::ErrorBehavior, validation_status};
+    use crate::{
+        status_tracker::ErrorBehavior, utils::test_signer::test_signer, validation_status, Builder,
+        BuilderIntent, DigitalSourceType, SigningAlg,
+    };
 
-    const CASES: &[(&[u8], &str)] = &[
-        (
-            include_bytes!("../tests/fixtures/conformance/claim_missing.jpg"),
-            validation_status::CLAIM_MISSING,
-        ),
-        (
-            include_bytes!("../tests/fixtures/conformance/claim_multiple.jpg"),
-            validation_status::CLAIM_MULTIPLE,
-        ),
-        (
-            include_bytes!("../tests/fixtures/conformance/claim_cbor_invalid.jpg"),
-            validation_status::CLAIM_CBOR_INVALID,
-        ),
-        (
-            include_bytes!("../tests/fixtures/conformance/hard_bindings_missing.jpg"),
-            validation_status::HARD_BINDINGS_MISSING,
-        ),
-        (
-            include_bytes!("../tests/fixtures/conformance/missing_instance_id.jpg"),
-            validation_status::CLAIM_MALFORMED,
-        ),
-    ];
+    const CLAIM: &str = "c2pa.claim.v2";
+
+    /// Signs a blank JPEG, then breaks its claim in one way per case.
+    fn cases() -> Vec<(Vec<u8>, &'static str)> {
+        let mut source = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut source, image::ImageFormat::Jpeg)
+            .unwrap();
+        source.set_position(0);
+        let signer = test_signer(SigningAlg::Es256);
+        let mut builder = Builder::from_context(Context::new());
+        builder.set_intent(BuilderIntent::Create(DigitalSourceType::Empty));
+        let mut signed = Cursor::new(Vec::new());
+        let manifest = builder
+            .sign(signer.as_ref(), "image/jpeg", &mut source, &mut signed)
+            .unwrap();
+        let signed = signed.into_inner();
+
+        // The untouched asset must be sound, so each failure comes from its edit.
+        let reader = Reader::from_context(Context::new())
+            .with_stream("image/jpeg", Cursor::new(&signed))
+            .unwrap();
+        assert_ne!(reader.validation_state(), ValidationState::Invalid);
+
+        let without_binding = edit_claim(&manifest, |claim| {
+            let c2pa_cbor::Value::Array(references) =
+                claim.get_mut(&text("created_assertions")).unwrap()
+            else {
+                panic!("created_assertions must be an array");
+            };
+            let count = references.len();
+            references.retain(|reference| {
+                let c2pa_cbor::Value::Map(reference) = reference else {
+                    panic!("a reference must be a map");
+                };
+                !matches!(
+                    reference.get(&text("url")),
+                    Some(c2pa_cbor::Value::Text(url)) if url.contains("c2pa.hash.")
+                )
+            });
+            assert_eq!(references.len(), count - 1);
+        });
+        let without_instance_id = edit_claim(&manifest, |claim| {
+            claim.remove(&text("instanceID")).unwrap();
+        });
+
+        [
+            (
+                replace_superbox(&manifest, CLAIM, &|_| Vec::new()),
+                validation_status::CLAIM_MISSING,
+            ),
+            (
+                replace_superbox(&manifest, CLAIM, &|claim| claim.repeat(2)),
+                validation_status::CLAIM_MULTIPLE,
+            ),
+            (
+                // 0xff is a CBOR "break" with nothing to end.
+                replace_content(&manifest, CLAIM, &|_| vec![0xff]),
+                validation_status::CLAIM_CBOR_INVALID,
+            ),
+            (without_binding, validation_status::HARD_BINDINGS_MISSING),
+            (without_instance_id, validation_status::CLAIM_MALFORMED),
+        ]
+        .into_iter()
+        .map(|(manifest, code)| {
+            let asset =
+                crate::jumbf_io::save_jumbf_to_memory("image/jpeg", &signed, &manifest).unwrap();
+            (asset, code)
+        })
+        .collect()
+    }
+
+    fn text(value: &str) -> c2pa_cbor::Value {
+        c2pa_cbor::Value::Text(value.to_owned())
+    }
+
+    fn make_box(kind: &[u8], payload: &[u8]) -> Vec<u8> {
+        let size = (payload.len() + 8) as u32;
+        [&size.to_be_bytes(), kind, payload].concat()
+    }
+
+    /// Splits the first box from `boxes`.
+    fn split_box(boxes: &[u8]) -> (&[u8], &[u8]) {
+        boxes.split_at(u32::from_be_bytes(boxes[..4].try_into().unwrap()) as usize)
+    }
+
+    /// Rebuilds `boxes`, passing each superbox labeled `label` through `replace`.
+    fn replace_superbox(
+        mut boxes: &[u8],
+        label: &str,
+        replace: &dyn Fn(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let mut rebuilt = Vec::new();
+        while !boxes.is_empty() {
+            let (current, rest) = split_box(boxes);
+            boxes = rest;
+            if &current[4..8] != b"jumb" {
+                rebuilt.extend(current);
+                continue;
+            }
+            let (description, content) = split_box(&current[8..]);
+            // Description: header, 16-byte content UUID, toggles, then label.
+            if description[25..].starts_with(format!("{label}\0").as_bytes()) {
+                rebuilt.extend(replace(current));
+            } else {
+                let content = replace_superbox(content, label, replace);
+                rebuilt.extend(make_box(b"jumb", &[description, &content].concat()));
+            }
+        }
+        rebuilt
+    }
+
+    /// Replaces the CBOR in the superbox labeled `label`.
+    fn replace_content(
+        manifest: &[u8],
+        label: &str,
+        replace: &dyn Fn(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        replace_superbox(manifest, label, &|superbox| {
+            let (description, content) = split_box(&superbox[8..]);
+            assert_eq!(&content[4..8], b"cbor");
+            let content = make_box(b"cbor", &replace(&content[8..]));
+            make_box(b"jumb", &[description, &content].concat())
+        })
+    }
+
+    /// Edits the claim's fields.
+    fn edit_claim(
+        manifest: &[u8],
+        edit: impl Fn(&mut std::collections::BTreeMap<c2pa_cbor::Value, c2pa_cbor::Value>),
+    ) -> Vec<u8> {
+        replace_content(manifest, CLAIM, &|claim| {
+            let mut claim: c2pa_cbor::Value = c2pa_cbor::from_slice(claim).unwrap();
+            let c2pa_cbor::Value::Map(fields) = &mut claim else {
+                panic!("a claim must be a map");
+            };
+            edit(fields);
+            c2pa_cbor::to_vec(&claim).unwrap()
+        })
+    }
 
     fn check(reader: &Reader, code: &str) {
         assert_eq!(reader.validation_state(), ValidationState::Invalid);
@@ -2178,17 +2300,17 @@ mod structural_tests {
 
     #[test]
     fn structural_failures_are_public_validation_results() {
-        for &(bytes, code) in CASES {
+        for (bytes, code) in cases() {
             let reader = Reader::from_context(Context::new())
-                .with_stream("image/jpeg", Cursor::new(bytes))
+                .with_stream("image/jpeg", Cursor::new(&bytes))
                 .unwrap();
             check(&reader, code);
             let context = Context::new();
             let (manifest, _) =
-                Store::load_jumbf_from_stream("image/jpeg", &mut Cursor::new(bytes), &context)
+                Store::load_jumbf_from_stream("image/jpeg", &mut Cursor::new(&bytes), &context)
                     .unwrap();
             let reader = Reader::from_context(context)
-                .with_manifest_data_and_stream(&manifest, "image/jpeg", Cursor::new(bytes))
+                .with_manifest_data_and_stream(&manifest, "image/jpeg", Cursor::new(&bytes))
                 .unwrap();
             check(&reader, code);
         }
@@ -2196,18 +2318,18 @@ mod structural_tests {
 
     #[tokio::test]
     async fn structural_failures_are_public_validation_results_async() {
-        for &(bytes, code) in CASES {
+        for (bytes, code) in cases() {
             let reader = Reader::from_context(Context::new())
-                .with_stream_async("image/jpeg", Cursor::new(bytes))
+                .with_stream_async("image/jpeg", Cursor::new(&bytes))
                 .await
                 .unwrap();
             check(&reader, code);
             let context = Context::new();
             let (manifest, _) =
-                Store::load_jumbf_from_stream("image/jpeg", &mut Cursor::new(bytes), &context)
+                Store::load_jumbf_from_stream("image/jpeg", &mut Cursor::new(&bytes), &context)
                     .unwrap();
             let reader = Reader::from_context(context)
-                .with_manifest_data_and_stream_async(&manifest, "image/jpeg", Cursor::new(bytes))
+                .with_manifest_data_and_stream_async(&manifest, "image/jpeg", Cursor::new(&bytes))
                 .await
                 .unwrap();
             check(&reader, code);
@@ -2217,10 +2339,10 @@ mod structural_tests {
     #[cfg(feature = "file_io")]
     #[test]
     fn structural_file_failures_are_validation_results() {
-        for &(bytes, code) in CASES {
+        for (bytes, code) in cases() {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("structural.jpg");
-            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
             let reader = Reader::from_context(Context::new())
                 .with_file(&path)
                 .unwrap();
@@ -2230,11 +2352,11 @@ mod structural_tests {
 
     #[test]
     fn structural_low_level_errors_preserve_status_codes() {
-        for &(bytes, code) in CASES {
+        for (bytes, code) in cases() {
             let mut report = StatusTracker::with_error_behavior(ErrorBehavior::StopOnFirstError);
             assert!(Store::from_stream(
                 "image/jpeg",
-                Cursor::new(bytes),
+                Cursor::new(&bytes),
                 &mut report,
                 &Context::new()
             )
