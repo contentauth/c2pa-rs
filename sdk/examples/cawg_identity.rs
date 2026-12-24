@@ -17,7 +17,7 @@
 //! This example is not supported on WASI targets.
 //!
 //! ```bash
-//! cargo run --example cawg -- /path/to/source/file /path/to/destination/file
+//! cargo run -p c2pa --features file_io --example cawg_identity -- /path/to/source/file /path/to/destination/file
 //! ```
 
 #[cfg(any(target_os = "wasi", not(target_arch = "wasm32")))]
