@@ -5120,13 +5120,58 @@ verify_after_sign = true
 
     #[test]
     fn test_c2pa_reader_crjson_malformed_ingredient_success() {
-        let reader = C2paReader::default()
-            .with_stream(
-                "image/jpeg",
-                std::io::Cursor::new(include_bytes!(
-                    "../../sdk/tests/fixtures/conformance/ingredient_with_missing_validation_results.jpg"
-                )),
+        use std::io::Cursor;
+
+        // Build a v3 ingredient with an activeManifest but no validationResults.
+        // Skip verification while signing so the malformed asset can be written.
+        let context = Context::new()
+            .with_settings(r#"{"verify":{"verify_after_sign":false}}"#)
+            .unwrap();
+        let mut builder = C2paBuilder::from_shared_context(&Arc::new(context));
+        builder
+            .add_assertion(
+                "test.ingredient.xx",
+                &serde_json::json!({
+                    "relationship": "componentOf",
+                    "activeManifest": {
+                        "url": "self#jumbf=/c2pa/urn:uuid:00000000-0000-0000-0000-000000000000",
+                        "alg": "sha256",
+                        "hash": vec![0; 32]
+                    }
+                }),
             )
+            .unwrap();
+        let signer = create_signer::from_keys(
+            include_bytes!(fixture_path!("certs/ed25519.pub")),
+            include_bytes!(fixture_path!("certs/ed25519.pem")),
+            SigningAlg::Ed25519,
+            None,
+        )
+        .unwrap();
+        let mut source = Cursor::new(include_bytes!(fixture_path!("IMG_0003.jpg")));
+        let mut dest = Cursor::new(Vec::new());
+        builder
+            .sign(signer.as_ref(), "image/jpeg", &mut source, &mut dest)
+            .unwrap();
+
+        // The generic assertion builder normalizes versioned labels. Replace
+        // this equal-length label in the signed bytes to retain ingredient v3.
+        // That also invalidates the claim signature, which this test ignores.
+        let bytes = dest.get_mut();
+        let offsets: Vec<_> = bytes
+            .windows(b"test.ingredient.xx".len())
+            .enumerate()
+            .filter_map(|(i, value)| (value == b"test.ingredient.xx").then_some(i))
+            .collect();
+        assert!(!offsets.is_empty());
+        for offset in offsets {
+            bytes[offset..offset + b"c2pa.ingredient.v3".len()]
+                .copy_from_slice(b"c2pa.ingredient.v3");
+        }
+        dest.rewind().unwrap();
+
+        let reader = C2paReader::default()
+            .with_stream("image/jpeg", dest)
             .unwrap();
         let reader = box_tracked!(reader);
         CimplError::take_last();

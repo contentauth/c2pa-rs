@@ -52,7 +52,7 @@ use crate::{
     },
 };
 use crate::{
-    assertion::{Assertion, AssertionData},
+    assertion::{Assertion, AssertionBase, AssertionData},
     assertions::{
         labels, Action, Actions, CollectionHash, DataHash, Ingredient, Relationship, Uuid,
     },
@@ -6693,6 +6693,43 @@ fn test_remote_manifest_redirects_disabled() {
 ///
 /// Returns the asset mime format and the signed M2 bytes.
 fn build_asset_with_input_to_ingredient(corrupt_hash: bool) -> (&'static str, Vec<u8>) {
+    build_asset_with_input_to_assertion(corrupt_hash, |ingredient| {
+        ingredient.to_assertion().unwrap()
+    })
+}
+
+/// Adds an already encoded assertion to a claim unchanged.
+struct EncodedAssertion(Assertion);
+
+impl AssertionBase for EncodedAssertion {
+    fn to_assertion(&self) -> Result<Assertion> {
+        Ok(self.0.clone())
+    }
+
+    fn from_assertion(assertion: &Assertion) -> Result<Self> {
+        Ok(Self(assertion.clone()))
+    }
+}
+
+/// Encodes `ingredient` without its `validationResults`, which the strict
+/// writer serializer refuses to do.
+fn ingredient_assertion_without_validation_results(ingredient: &Ingredient) -> Assertion {
+    let valid = ingredient.to_assertion().unwrap();
+    let mut value: c2pa_cbor::Value = c2pa_cbor::from_slice(valid.data()).unwrap();
+    let c2pa_cbor::Value::Map(map) = &mut value else {
+        panic!("ingredient assertion must be a CBOR map");
+    };
+    map.remove(&c2pa_cbor::Value::Text("validationResults".into()))
+        .expect("ingredient must have validation results to remove");
+    Assertion::from_data_cbor(&valid.label(), &c2pa_cbor::to_vec(&value).unwrap())
+}
+
+/// As [`build_asset_with_input_to_ingredient`], with `encode` producing the
+/// ingredient assertion that M2 hashes and signs.
+fn build_asset_with_input_to_assertion(
+    corrupt_hash: bool,
+    encode: impl FnOnce(&Ingredient) -> Assertion,
+) -> (&'static str, Vec<u8>) {
     use crate::{
         hashed_uri::HashedUri, jumbf::labels::to_signature_uri, utils::test::create_test_store,
         ClaimGeneratorInfo, ValidationResults,
@@ -6762,7 +6799,9 @@ fn build_asset_with_input_to_ingredient(corrupt_hash: bool) -> (&'static str, Ve
     let input_to_ingredient = Ingredient::new_v3(Relationship::InputTo)
         .set_active_manifests_and_signature_from_hashed_uri(Some(parent_uri), Some(sig_uri))
         .set_validation_results(Some(m1_validation));
-    m2_claim.add_assertion(&input_to_ingredient).unwrap();
+    m2_claim
+        .add_assertion(&EncodedAssertion(encode(&input_to_ingredient)))
+        .unwrap();
 
     // A created action plus an edit that consumes the inputTo ingredient.
     let ia = m2_claim.ingredient_assertions()[0];
@@ -6798,7 +6837,7 @@ fn build_asset_with_input_to_ingredient(corrupt_hash: bool) -> (&'static str, Ve
 
 #[test]
 fn test_missing_v3_results_are_enclosing_manifest_failures() {
-    use crate::{assertion::AssertionBase, HashedUri};
+    use crate::HashedUri;
 
     for relationship in [
         Relationship::ParentOf,
@@ -6815,13 +6854,8 @@ fn test_missing_v3_results_are_enclosing_manifest_failures() {
             &[1; 32],
         ));
         ingredient.validation_results = Some(crate::ValidationResults::default());
-        let valid = ingredient.to_assertion().unwrap();
-        let mut value: c2pa_cbor::Value = c2pa_cbor::from_slice(valid.data()).unwrap();
-        if let c2pa_cbor::Value::Map(map) = &mut value {
-            map.remove(&c2pa_cbor::Value::Text("validationResults".into()));
-        }
-        let malformed =
-            Assertion::from_data_cbor(&valid.label(), &c2pa_cbor::to_vec(&value).unwrap());
+        let malformed = ingredient_assertion_without_validation_results(&ingredient);
+        let label = malformed.label();
         let assertion = crate::claim::ClaimAssertion::new(
             malformed,
             0,
@@ -6851,8 +6885,63 @@ fn test_missing_v3_results_are_enclosing_manifest_failures() {
             })
             .expect("missing structural failure");
         assert!(failure.ingredient_uri.is_none());
-        assert_eq!(failure.label.as_ref(), claim.assertion_uri(&valid.label()));
+        assert_eq!(failure.label.as_ref(), claim.assertion_uri(&label));
     }
+}
+
+/// Checks that a malformed v3 ingredient stays visible in crJSON and is
+/// reported on the manifest that contains it.
+fn assert_missing_v3_results_exported(reader: &crate::Reader) {
+    let failures: Vec<_> = reader
+        .validation_results()
+        .unwrap()
+        .active_manifest()
+        .unwrap()
+        .failure()
+        .iter()
+        .map(|status| status.code())
+        .collect();
+    // The asset is hashed and signed with the malformed ingredient in place, so
+    // this is its only failure.
+    assert_eq!(
+        failures,
+        [validation_status::ASSERTION_INGREDIENT_MALFORMED]
+    );
+
+    let json = reader.to_crjson_value().unwrap();
+    let manifest = &json["manifests"][0];
+    let ingredient = &manifest["assertions"]["c2pa.ingredient.v3"];
+    assert!(ingredient["activeManifest"].is_object(), "{json}");
+    assert!(ingredient.get("validationResults").is_none(), "{json}");
+    assert!(
+        manifest["validationResults"]["failure"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|status| status["code"] == validation_status::ASSERTION_INGREDIENT_MALFORMED),
+        "{json}"
+    );
+}
+
+#[test]
+fn test_missing_v3_results_export() {
+    let (format, asset) =
+        build_asset_with_input_to_assertion(false, ingredient_assertion_without_validation_results);
+    let reader = crate::Reader::default()
+        .with_stream(format, Cursor::new(asset))
+        .unwrap();
+    assert_missing_v3_results_exported(&reader);
+}
+
+#[c2pa_test_async]
+async fn test_missing_v3_results_export_async() {
+    let (format, asset) =
+        build_asset_with_input_to_assertion(false, ingredient_assertion_without_validation_results);
+    let reader = crate::Reader::default()
+        .with_stream_async(format, Cursor::new(asset))
+        .await
+        .unwrap();
+    assert_missing_v3_results_exported(&reader);
 }
 
 // A well-formed `inputTo` ingredient must actually be hash-validated, not
