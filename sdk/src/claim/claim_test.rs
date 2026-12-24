@@ -72,6 +72,116 @@ fn test_build_claim() {
     println!("Claim: {json_str}");
 }
 
+/// `C2PA` chunk at offset 100 holding a JUMBF superbox of `jumbf_len` bytes in
+/// `data_len` bytes of chunk data, at the end of the top-level `RIFF` chunk.
+#[cfg(test)]
+fn riff_chunk(data_len: u64, jumbf_len: u64) -> crate::utils::riff_c2pa::RiffC2paChunk {
+    let pad = (data_len % 2 == 1).then_some(0);
+    crate::utils::riff_c2pa::RiffC2paChunk {
+        offset: 100,
+        data_len,
+        pad,
+        jumbf_len,
+        last_data_byte: 0,
+        riff_end: 108 + data_len + u64::from(pad.is_some()),
+    }
+}
+
+#[test]
+fn data_hash_exclusions_accept_riff_chunk_boundaries() {
+    use super::claim_verify::data_hash_exclusions_match_manifest;
+    use crate::utils::hash_utils::HashRange;
+
+    fn matches(exclusions: &[HashRange], chunk: &crate::utils::riff_c2pa::RiffC2paChunk) -> bool {
+        data_hash_exclusions_match_manifest(
+            exclusions,
+            Some(&HashRange::new(100, 117)),
+            Some(chunk),
+        )
+    }
+
+    // Odd-length data: 9 bytes of manifest store at 108..117, pad byte at 117.
+    let chunk = riff_chunk(9, 9);
+    for (start, end) in [
+        (100, 117),
+        (100, 118),
+        (104, 117),
+        (104, 118),
+        (108, 117),
+        (108, 118),
+    ] {
+        assert!(
+            matches(&[HashRange::new(start, end - start)], &chunk),
+            "{start}..{end}"
+        );
+    }
+    for (start, end) in [(99, 117), (100, 119), (101, 117), (108, 116), (112, 117)] {
+        assert!(
+            !matches(&[HashRange::new(start, end - start)], &chunk),
+            "{start}..{end}"
+        );
+    }
+
+    // An excluded pad byte must be zero.
+    let mut bad_pad = chunk.clone();
+    bad_pad.pad = Some(1);
+    assert!(!matches(&[HashRange::new(100, 18)], &bad_pad));
+    assert!(matches(&[HashRange::new(100, 17)], &bad_pad));
+
+    // An excluded RIFF size field must end the RIFF chunk at the end of the C2PA chunk.
+    let exclusions = [HashRange::new(4, 4), HashRange::new(100, 18)];
+    assert!(matches(&exclusions, &chunk));
+    let mut bad_riff_size = chunk.clone();
+    bad_riff_size.riff_end += 2;
+    assert!(!matches(&exclusions, &bad_riff_size));
+    assert!(matches(&exclusions[1..], &bad_riff_size));
+
+    // Older writers counted the pad byte in the size field and left it hashed.
+    let legacy = riff_chunk(10, 9);
+    assert!(matches(&[HashRange::new(108, 9)], &legacy));
+    assert!(matches(&[HashRange::new(108, 10)], &legacy));
+    let mut legacy_nonzero = legacy.clone();
+    legacy_nonzero.last_data_byte = 1;
+    assert!(!matches(&[HashRange::new(108, 9)], &legacy_nonzero));
+    assert!(matches(&[HashRange::new(108, 10)], &legacy_nonzero));
+
+    // Non-RIFF assets must exclude exactly the manifest store range.
+    let range = HashRange::new(100, 108);
+    assert!(data_hash_exclusions_match_manifest(
+        std::slice::from_ref(&range),
+        Some(&range),
+        None
+    ));
+    assert!(!data_hash_exclusions_match_manifest(
+        &[HashRange::new(108, 100)],
+        Some(&range),
+        None
+    ));
+}
+
+#[test]
+fn riff_update_manifest_exclusion_tracks_pad_byte() {
+    use super::claim_verify::riff_update_manifest_exclusion;
+    use crate::utils::hash_utils::HashRange;
+
+    // The current chunk has 11 bytes of data followed by a pad byte (ends at 119/120).
+    let chunk = riff_chunk(11, 11);
+    // An even recorded length included the pad byte, so the adjusted range does too.
+    assert_eq!(
+        riff_update_manifest_exclusion(&HashRange::new(100, 18), &chunk),
+        HashRange::new(100, 20)
+    );
+    assert_eq!(
+        riff_update_manifest_exclusion(&HashRange::new(104, 14), &chunk),
+        HashRange::new(104, 16)
+    );
+    // An odd recorded length left the pad byte hashed, so the adjusted range stops before it.
+    assert_eq!(
+        riff_update_manifest_exclusion(&HashRange::new(100, 17), &chunk),
+        HashRange::new(100, 19)
+    );
+}
+
 #[test]
 fn test_build_claim_generator_hints() {
     // Create a new claim.
