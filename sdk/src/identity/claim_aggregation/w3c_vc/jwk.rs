@@ -116,8 +116,9 @@ impl From<Params> for Jwk {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Hash, Eq, Zeroize)]
 #[serde(tag = "kty")]
 pub enum Params {
-    // TEMPORARY: Only supporting Ed25519 for now
-    // EC(ECParams),
+    // TEMPORARY: Only supporting Ed25519 and P-256 for now
+    #[serde(rename = "EC")]
+    Ec(EcParams),
     // RSA(RSAParams),
     // #[serde(rename = "oct")]
     // Symmetric(SymmetricParams),
@@ -130,13 +131,99 @@ impl Params {
     #[cfg(test)] // So far, only used in test code
     pub fn to_public(&self) -> Self {
         match self {
-            // Self::EC(params) => Self::EC(params.to_public()),
+            Self::Ec(params) => Self::Ec(params.to_public()),
             // Self::RSA(params) => Self::RSA(params.to_public()),
             // Self::Symmetric(params) => Self::Symmetric(params.to_public()),
             Self::Okp(params) => Self::Okp(params.to_public()),
         }
     }
 }
+
+impl Drop for EcParams {
+    fn drop(&mut self) {
+        // Zeroize private key
+        if let Some(ref mut d) = self.ecc_private_key {
+            d.zeroize();
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Hash, Eq, Zeroize)]
+pub struct EcParams {
+    // Parameters for Elliptic Curve Public Keys
+    #[serde(rename = "crv")]
+    pub curve: String,
+
+    #[serde(rename = "x")]
+    pub x_coordinate: Base64urlUInt,
+
+    #[serde(rename = "y")]
+    pub y_coordinate: Base64urlUInt,
+
+    // Parameters for Elliptic Curve Private Keys
+    #[serde(rename = "d")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecc_private_key: Option<Base64urlUInt>,
+}
+
+impl EcParams {
+    pub fn to_public(&self) -> Self {
+        Self {
+            curve: self.curve.clone(),
+            x_coordinate: self.x_coordinate.clone(),
+            y_coordinate: self.y_coordinate.clone(),
+            ecc_private_key: None,
+        }
+    }
+
+    /// Returns the DER-encoded `SubjectPublicKeyInfo` ([RFC 5480]) for a
+    /// P-256 public key, which is the form signature validators accept.
+    ///
+    /// The coordinates must be exactly 32 bytes each, as [RFC 7518 §6.2.1.2]
+    /// requires. This does not check that the point is on the curve; the
+    /// signature validator rejects a key whose point is not.
+    ///
+    /// [RFC 5480]: https://www.rfc-editor.org/rfc/rfc5480
+    /// [RFC 7518 §6.2.1.2]: https://www.rfc-editor.org/rfc/rfc7518#section-6.2.1.2
+    pub fn to_p256_public_key_der(&self) -> Result<Vec<u8>, JwkError> {
+        if self.curve != "P-256" {
+            return Err(JwkError::CurveNotImplemented(self.curve.to_string()));
+        }
+
+        let x = &self.x_coordinate.0;
+        let y = &self.y_coordinate.0;
+        if x.len() != P256_COORDINATE_LEN || y.len() != P256_COORDINATE_LEN {
+            return Err(JwkError::InvalidCoordinates);
+        }
+
+        let mut der = Vec::with_capacity(P256_SPKI_DER_PREFIX.len() + 2 * P256_COORDINATE_LEN);
+        der.extend_from_slice(&P256_SPKI_DER_PREFIX);
+        der.extend_from_slice(x);
+        der.extend_from_slice(y);
+        Ok(der)
+    }
+}
+
+/// Length in bytes of each P-256 point coordinate.
+const P256_COORDINATE_LEN: usize = 32;
+
+/// DER prefix of a `SubjectPublicKeyInfo` that holds an uncompressed P-256
+/// point. The 64 bytes `x || y` follow it.
+#[rustfmt::skip]
+const P256_SPKI_DER_PREFIX: [u8; 27] = [
+    // SEQUENCE (89 bytes)
+    0x30, 0x59,
+    // SEQUENCE (19 bytes): AlgorithmIdentifier
+    0x30, 0x13,
+    // OBJECT IDENTIFIER 1.2.840.10045.2.1 (id-ecPublicKey)
+    0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+    // OBJECT IDENTIFIER 1.2.840.10045.3.1.7 (P-256)
+    0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    // BIT STRING (66 bytes, no unused bits)
+    0x03, 0x42, 0x00,
+    // Uncompressed point
+    0x04,
+];
 
 impl Drop for OctetParams {
     fn drop(&mut self) {
@@ -196,6 +283,9 @@ impl Jwk {
             return Some(algorithm);
         }
         match &self.params {
+            Params::Ec(ec_params) if ec_params.curve == "P-256" => {
+                return Some(Algorithm::Es256);
+            }
             Params::Okp(okp_params) if okp_params.curve == "Ed25519" => {
                 return Some(Algorithm::EdDsa);
             }
@@ -251,7 +341,8 @@ impl From<ed25519_dalek::VerifyingKey> for Jwk {
     }
 }
 
-const BASE64_URL_SAFE_INDIFFERENT_PAD: base64::engine::GeneralPurpose =
+/// URL-safe base64 that decodes input with or without `=` padding.
+pub(crate) const BASE64_URL_SAFE_INDIFFERENT_PAD: base64::engine::GeneralPurpose =
     base64::engine::GeneralPurpose::new(
         &base64::alphabet::URL_SAFE,
         base64::engine::GeneralPurposeConfig::new()
@@ -281,9 +372,12 @@ impl From<Base64urlUInt> for Base64urlUIntString {
 /// Signature algorithm.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Hash, Eq)]
 pub enum Algorithm {
-    // TEMPORARY: Only supporting Ed25519 for now.
+    // TEMPORARY: Only supporting Ed25519 and ES256 for now.
     #[serde(rename = "EdDSA")]
     EdDsa,
+
+    #[serde(rename = "ES256")]
+    Es256,
 
     #[serde(alias = "None")]
     None,
@@ -388,5 +482,149 @@ mod tests {
     )]
     fn generate_ed25519() {
         let _key = Jwk::generate_ed25519().unwrap();
+    }
+
+    mod p256 {
+        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+        use wasm_bindgen_test::wasm_bindgen_test;
+        use x509_parser::prelude::{FromDer, X509Certificate};
+
+        use crate::identity::claim_aggregation::w3c_vc::jwk::*;
+
+        /// The DER `SubjectPublicKeyInfo` of the P-256 test signing certificate.
+        fn test_cert_public_key_der() -> Vec<u8> {
+            let chain = include_bytes!("../../../../tests/fixtures/certs/es256.pub");
+            let chain = crate::crypto::cert_chain_pem_to_der(chain).unwrap();
+            let (_, cert) = X509Certificate::from_der(&chain[0]).unwrap();
+            cert.public_key().raw.to_vec()
+        }
+
+        /// An EC JWK for the P-256 test signing certificate's public key.
+        fn test_cert_jwk_params() -> EcParams {
+            let spki = test_cert_public_key_der();
+            let (_, cert_spki) = x509_parser::x509::SubjectPublicKeyInfo::from_der(&spki).unwrap();
+            let point = &cert_spki.subject_public_key.data;
+            assert_eq!(point.len(), 65);
+            assert_eq!(point[0], 0x04);
+
+            EcParams {
+                curve: "P-256".to_string(),
+                x_coordinate: Base64urlUInt(point[1..33].to_vec()),
+                y_coordinate: Base64urlUInt(point[33..65].to_vec()),
+                ecc_private_key: None,
+            }
+        }
+
+        #[test]
+        #[cfg_attr(
+            all(target_arch = "wasm32", not(target_os = "wasi")),
+            wasm_bindgen_test
+        )]
+        fn from_str() {
+            let params = test_cert_jwk_params();
+            let json = format!(
+                r#"{{"kty":"EC","crv":"P-256","x":"{}","y":"{}"}}"#,
+                String::from(&params.x_coordinate),
+                String::from(&params.y_coordinate)
+            );
+
+            let jwk: Jwk = serde_json::from_str(&json).unwrap();
+            assert_eq!(jwk.params, Params::Ec(params));
+            assert_eq!(jwk.get_algorithm(), Some(Algorithm::Es256));
+        }
+
+        #[test]
+        #[cfg_attr(
+            all(target_arch = "wasm32", not(target_os = "wasi")),
+            wasm_bindgen_test
+        )]
+        fn missing_y_coordinate() {
+            let params = test_cert_jwk_params();
+            let json = format!(
+                r#"{{"kty":"EC","crv":"P-256","x":"{}"}}"#,
+                String::from(&params.x_coordinate)
+            );
+
+            assert!(serde_json::from_str::<Jwk>(&json).is_err());
+        }
+
+        #[test]
+        #[cfg_attr(
+            all(target_arch = "wasm32", not(target_os = "wasi")),
+            wasm_bindgen_test
+        )]
+        fn malformed_coordinate() {
+            let params = test_cert_jwk_params();
+            let json = format!(
+                r#"{{"kty":"EC","crv":"P-256","x":"{}","y":"not base64url!"}}"#,
+                String::from(&params.x_coordinate)
+            );
+
+            assert!(serde_json::from_str::<Jwk>(&json).is_err());
+        }
+
+        #[test]
+        #[cfg_attr(
+            all(target_arch = "wasm32", not(target_os = "wasi")),
+            wasm_bindgen_test
+        )]
+        fn public_key_der_matches_certificate() {
+            let params = test_cert_jwk_params();
+
+            assert_eq!(
+                params.to_p256_public_key_der().unwrap(),
+                test_cert_public_key_der()
+            );
+        }
+
+        #[test]
+        #[cfg_attr(
+            all(target_arch = "wasm32", not(target_os = "wasi")),
+            wasm_bindgen_test
+        )]
+        fn public_key_der_rejects_other_curves() {
+            let mut params = test_cert_jwk_params();
+            params.curve = "P-384".to_string();
+
+            assert!(matches!(
+                params.to_p256_public_key_der(),
+                Err(JwkError::CurveNotImplemented(crv)) if crv == "P-384"
+            ));
+        }
+
+        #[test]
+        #[cfg_attr(
+            all(target_arch = "wasm32", not(target_os = "wasi")),
+            wasm_bindgen_test
+        )]
+        fn public_key_der_rejects_wrong_coordinate_length() {
+            let mut short_x = test_cert_jwk_params();
+            short_x.x_coordinate = Base64urlUInt(vec![1; 31]);
+
+            assert!(matches!(
+                short_x.to_p256_public_key_der(),
+                Err(JwkError::InvalidCoordinates)
+            ));
+
+            let mut long_y = test_cert_jwk_params();
+            long_y.y_coordinate = Base64urlUInt(vec![1; 33]);
+
+            assert!(matches!(
+                long_y.to_p256_public_key_der(),
+                Err(JwkError::InvalidCoordinates)
+            ));
+        }
+
+        #[test]
+        #[cfg_attr(
+            all(target_arch = "wasm32", not(target_os = "wasi")),
+            wasm_bindgen_test
+        )]
+        fn to_public_strips_private_key() {
+            let mut params = test_cert_jwk_params();
+            params.ecc_private_key = Some(Base64urlUInt(vec![1; 32]));
+
+            assert_eq!(params.to_public(), test_cert_jwk_params());
+        }
     }
 }

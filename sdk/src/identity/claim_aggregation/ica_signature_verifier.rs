@@ -13,7 +13,8 @@
 
 use async_generic::async_generic;
 use async_trait::async_trait;
-use base64::{prelude::BASE64_URL_SAFE, Engine};
+use base64::Engine;
+use c2pa_raw_crypto::{validator_for_signing_alg, RawSignatureValidationError, SigningAlg};
 use coset::{CoseSign1, RegisteredLabelWithPrivate, TaggedCborSerializable};
 
 use crate::{
@@ -28,7 +29,7 @@ use crate::{
             w3c_vc::{
                 did::Did,
                 did_web,
-                jwk::{Algorithm, Jwk, JwkError, Params},
+                jwk::{Algorithm, Jwk, JwkError, Params, BASE64_URL_SAFE_INDIFFERENT_PAD},
             },
             IcaCredential, IcaValidationError,
         },
@@ -42,6 +43,9 @@ use crate::{
     },
     HashedUri,
 };
+
+/// Length in bytes of an ES256 signature, `r || s` (RFC 9053 §2.1).
+const P256_SIGNATURE_LEN: usize = 64;
 
 /// An implementation of [`SignatureVerifier`] that supports Identity Claims
 /// Aggregation Credentials (a specific grammar of W3C Verifiable Credentials)
@@ -80,7 +84,7 @@ impl SignatureVerifier for IcaSignatureVerifier<'_> {
         self.check_sig_type(signer_payload, status_tracker)?;
 
         let sign1 = self.decode_cose_sign1(signature, status_tracker)?;
-        let _ssi_alg = self.decode_signing_alg(&sign1, status_tracker)?;
+        let alg = self.decode_signing_alg(&sign1, status_tracker)?;
 
         let mut ok = true;
 
@@ -90,7 +94,7 @@ impl SignatureVerifier for IcaSignatureVerifier<'_> {
 
         let mut ica_credential = self.parse_ica_vc_v2(payload_bytes, status_tracker)?;
 
-        let signature_ok = match self.check_issuer_signature(&sign1, &ica_credential) {
+        let signature_ok = match self.check_issuer_signature(&sign1, alg, &ica_credential) {
             Ok(()) => true,
             Err(err) => {
                 ok = false;
@@ -160,7 +164,7 @@ impl SignatureVerifier for IcaSignatureVerifier<'_> {
         self.check_sig_type(signer_payload, status_tracker)?;
 
         let sign1 = self.decode_cose_sign1(signature, status_tracker)?;
-        let _ssi_alg = self.decode_signing_alg(&sign1, status_tracker)?;
+        let alg = self.decode_signing_alg(&sign1, status_tracker)?;
 
         // From this point forward, most errors are recoverable. We can only issue a
         // "credential valid" status if no errors are detected, so we use the `ok`
@@ -176,7 +180,7 @@ impl SignatureVerifier for IcaSignatureVerifier<'_> {
         let mut ica_credential = self.parse_ica_vc_v2(payload_bytes, status_tracker)?;
 
         let signature_ok = match self
-            .check_issuer_signature_async(&sign1, &ica_credential)
+            .check_issuer_signature_async(&sign1, alg, &ica_credential)
             .await
         {
             Ok(()) => true,
@@ -311,10 +315,16 @@ impl<'a> IcaSignatureVerifier<'a> {
     ) -> Result<Algorithm, ValidationError<IcaValidationError>> {
         if let Some(ref alg) = sign1.protected.header.alg {
             match alg {
-                // TO DO (CAI-7965): Support algorithms other than EdDSA.
+                // TO DO (CAI-7965): Support the other algorithms that CAWG
+                // identity §8.1.4.1 allows (ES384, ES512, PS256, PS384, PS512).
                 RegisteredLabelWithPrivate::Assigned(coset::iana::Algorithm::EdDSA) => {
                     Ok(Algorithm::EdDsa)
                 }
+
+                RegisteredLabelWithPrivate::Assigned(coset::iana::Algorithm::ES256) => {
+                    Ok(Algorithm::Es256)
+                }
+
                 _ => {
                     let err = ValidationError::SignatureError(
                         IcaValidationError::UnsupportedSignatureType(format!("{alg:?}")),
@@ -464,7 +474,8 @@ impl<'a> IcaSignatureVerifier<'a> {
         Ok(ica_credential)
     }
 
-    // Discover public key for issuer DID and validate signature.
+    // Discover public key for issuer DID and validate signature made with
+    // `alg`.
     // TEMPORARY version supports did:jwk and did:web only.
     //
     // TO DO (CAI-7976): Accept issuer DID in either `issuer` or `issuer.id` field.
@@ -473,6 +484,7 @@ impl<'a> IcaSignatureVerifier<'a> {
     fn check_issuer_signature(
         &self,
         sign1: &CoseSign1,
+        alg: Algorithm,
         ica_credential: &IcaCredential,
     ) -> Result<(), ValidationError<IcaValidationError>> {
         let issuer_id = Did::new(&ica_credential.issuer)?;
@@ -482,7 +494,9 @@ impl<'a> IcaSignatureVerifier<'a> {
             "jwk" => {
                 let jwk = primary_did.method_specific_id();
 
-                let jwk = BASE64_URL_SAFE.decode(jwk).map_err(|e| {
+                // did:jwk encodes the JWK as base64url without padding, as DID
+                // syntax doesn't allow `=`. Accept padded identifiers too.
+                let jwk = BASE64_URL_SAFE_INDIFFERENT_PAD.decode(jwk).map_err(|e| {
                     ValidationError::SignatureError(IcaValidationError::InvalidDidDocument(
                         e.to_string(),
                     ))
@@ -552,25 +566,66 @@ impl<'a> IcaSignatureVerifier<'a> {
             }
         };
 
-        // TEMPORARY: only support ED25519.
-        let Params::Okp(ref okp) = jwk.params;
-        if okp.curve != "Ed25519" {
-            return Err(ValidationError::SignatureError(
-                IcaValidationError::InvalidDidDocument(format!(
-                    "unsupported OKP curve {}",
-                    okp.curve
-                )),
-            ));
+        // A key that names its algorithm (RFC 7517 §4.4) may only be used with
+        // that algorithm.
+        if jwk.algorithm.is_some_and(|key_alg| key_alg != alg) {
+            return Err(ValidationError::SignatureMismatch);
         }
 
-        sign1
-            .verify_signature(b"", |sig, data| {
-                use ed25519_dalek::Verifier;
-                let public_key = ed25519_dalek::VerifyingKey::try_from(okp)?;
-                let signature: ed25519_dalek::Signature = sig.try_into().map_err(JwkError::from)?;
-                public_key.verify(data, &signature).map_err(JwkError::from)
-            })
-            .map_err(|_e| ValidationError::SignatureMismatch)?;
+        // TEMPORARY: only support Ed25519 and ES256 (P-256).
+        match (alg, &jwk.params) {
+            (Algorithm::EdDsa, Params::Okp(okp)) => {
+                if okp.curve != "Ed25519" {
+                    return Err(ValidationError::SignatureError(
+                        IcaValidationError::InvalidDidDocument(format!(
+                            "unsupported OKP curve {}",
+                            okp.curve
+                        )),
+                    ));
+                }
+
+                sign1
+                    .verify_signature(b"", |sig, data| {
+                        use ed25519_dalek::Verifier;
+                        let public_key = ed25519_dalek::VerifyingKey::try_from(okp)?;
+                        let signature: ed25519_dalek::Signature =
+                            sig.try_into().map_err(JwkError::from)?;
+                        public_key.verify(data, &signature).map_err(JwkError::from)
+                    })
+                    .map_err(|_e| ValidationError::SignatureMismatch)?;
+            }
+
+            (Algorithm::Es256, Params::Ec(ec)) => {
+                let public_key = ec.to_p256_public_key_der().map_err(|e| {
+                    ValidationError::SignatureError(IcaValidationError::InvalidDidDocument(
+                        e.to_string(),
+                    ))
+                })?;
+
+                let Some(validator) = validator_for_signing_alg(SigningAlg::Es256) else {
+                    return Err(ValidationError::InternalError(
+                        "no ES256 signature validator is available".to_string(),
+                    ));
+                };
+
+                sign1
+                    .verify_signature(b"", |sig, data| {
+                        // A COSE ECDSA signature is the fixed-length `r || s`
+                        // (RFC 9053 §2.1), never DER.
+                        if sig.len() != P256_SIGNATURE_LEN {
+                            return Err(RawSignatureValidationError::InvalidSignature);
+                        }
+
+                        validator.validate(sig, data, &public_key)
+                    })
+                    .map_err(|_e| ValidationError::SignatureMismatch)?;
+            }
+
+            // The issuer's key isn't one that the signature algorithm uses (for
+            // example, an Ed25519 key under ES256). Never verify a signature
+            // under an algorithm that its key wasn't made for.
+            _ => return Err(ValidationError::SignatureMismatch),
+        }
 
         Ok(())
     }
