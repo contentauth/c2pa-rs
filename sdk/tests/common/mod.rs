@@ -12,6 +12,8 @@
 // each license.
 
 mod compare_readers;
+#[allow(unused)]
+pub mod signed_asset;
 mod test_signer;
 
 use std::{
