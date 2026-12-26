@@ -245,6 +245,21 @@ mod tests {
     }
 
     #[test]
+    fn remaps_spec_signer_validity_code() {
+        let mut st = StatusTracker::default();
+        log_item!("l", "d", "f")
+            .validation_status(validation_status::CLAIM_SIGNATURE_OUTSIDE_VALIDITY)
+            .informational(&mut st);
+
+        remap_x509_cose_status_codes(&mut st, 0);
+
+        assert_eq!(
+            status_of(&st, 0),
+            validation_status::CAWG_X509_SIGNATURE_OUTSIDE_VALIDITY
+        );
+    }
+
+    #[test]
     fn leaves_unrelated_and_missing_codes_untouched() {
         let mut st = StatusTracker::default();
 
