@@ -313,6 +313,9 @@ pub struct C2paHttpRequest {
 /// when the response body is dropped, without an intermediate body copy.
 /// The callback must not access the allocation after returning. A null body
 /// is treated as empty; a non-null body is freed even when `body_len` is zero.
+///
+/// The callback should also set `headers`. Time-stamp requests fail unless the
+/// response carries the server's `Content-Type`.
 #[repr(C)]
 pub struct C2paHttpResponse {
     /// HTTP status code (e.g. 200, 404)
@@ -322,6 +325,10 @@ pub struct C2paHttpResponse {
     pub body: *mut c_uchar,
     /// Length of `body` in bytes
     pub body_len: usize,
+    /// Newline-delimited "Name: Value\n" pairs as NULL-terminated UTF-8, allocated
+    /// by the callback with `malloc()`, or NULL if none. Lines that are not valid
+    /// headers are ignored. Rust takes ownership and will call `free()`.
+    pub headers: *mut c_char,
 }
 
 /// Owns the backing storage for a [`C2paHttpRequest`].
@@ -441,19 +448,45 @@ impl Drop for MallocBody {
     }
 }
 
+/// Parses newline-delimited "Name: Value" pairs, ignoring lines that are not
+/// valid headers.
+fn parse_headers(headers: &[u8]) -> c2pa::http::http::HeaderMap {
+    use c2pa::http::http::{HeaderMap, HeaderName, HeaderValue};
+
+    let mut parsed = HeaderMap::new();
+
+    for line in headers.split(|byte| *byte == b'\n') {
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let name = HeaderName::from_bytes(line[..colon].trim_ascii());
+        let value = HeaderValue::from_bytes(line[colon + 1..].trim_ascii());
+
+        if let (Ok(name), Ok(value)) = (name, value) {
+            // `append` panics when the map is full, which a server could cause.
+            if parsed.try_append(name, value).is_err() {
+                break;
+            }
+        }
+    }
+
+    parsed
+}
+
 impl C2paHttpResponse {
     /// Converts this raw response into an `http::Response`.
     ///
     /// Retains the C allocation as a reader, calling `free()` when it is dropped,
     /// including when response construction fails. A null body is treated as
-    /// empty regardless of `body_len`.
+    /// empty regardless of `body_len`. The headers are copied and freed.
     ///
     /// # Safety
     /// A non-null `body` must be a live allocation compatible with `libc::free`,
     /// containing at least `body_len` initialized, readable bytes. Ownership of
     /// the allocation must be exclusive and is transferred by this call, even
     /// if it returns an error. The previous owner must not access or free the
-    /// allocation after calling this method.
+    /// allocation after calling this method. The same applies to a non-null
+    /// `headers`, which must be NULL-terminated.
     ///
     /// # Examples
     /// Adopting a raw body requires an explicit unsafe call:
@@ -481,12 +514,25 @@ impl C2paHttpResponse {
     ) -> Result<c2pa::http::http::Response<Box<dyn std::io::Read>>, c2pa::http::HttpResolverError>
     {
         let status = self.status;
+        let headers = if self.headers.is_null() {
+            Default::default()
+        } else {
+            // SAFETY: the caller transferred a NULL-terminated malloc allocation,
+            // which is not used after it is freed here.
+            unsafe {
+                let headers = parse_headers(std::ffi::CStr::from_ptr(self.headers).to_bytes());
+                libc::free(self.headers.cast());
+                headers
+            }
+        };
         // SAFETY: the caller upholds this method's body ownership requirements.
         let body = unsafe { MallocBody::from_raw(self) };
-        c2pa::http::http::Response::builder()
+        let mut response = c2pa::http::http::Response::builder()
             .status(status as u16)
             .body(Box::new(body) as Box<dyn std::io::Read>)
-            .map_err(c2pa::http::HttpResolverError::Http)
+            .map_err(c2pa::http::HttpResolverError::Http)?;
+        *response.headers_mut() = headers;
+        Ok(response)
     }
 }
 
@@ -533,22 +579,25 @@ impl c2pa::http::SyncHttpResolver for C2paHttpResolver {
             status: 0,
             body: std::ptr::null_mut(),
             body_len: 0,
+            headers: std::ptr::null_mut(),
         };
 
         let rc =
             unsafe { (self.callback)(self.context as *mut c_void, &c_request, &mut c_response) };
 
         if rc != 0 {
-            // Free any body the callback may have allocated before the error.
-            if !c_response.body.is_null() {
-                unsafe { libc::free(c_response.body as *mut c_void) };
+            // Free anything the callback may have allocated before the error.
+            // `free` accepts null.
+            unsafe {
+                libc::free(c_response.body.cast());
+                libc::free(c_response.headers.cast());
             }
             let msg = CimplError::last_message()
                 .unwrap_or_else(|| "HTTP callback returned error".to_string());
             return Err(HttpResolverError::Other(msg.into()));
         }
 
-        // SAFETY: a successful callback transfers its malloc-owned body to Rust.
+        // SAFETY: a successful callback transfers its malloc-owned allocations to Rust.
         unsafe { c_response.into_http_response() }
     }
 }
@@ -2928,6 +2977,7 @@ mod tests {
             status,
             body,
             body_len: bytes.len(),
+            headers: std::ptr::null_mut(),
         }
     }
 
@@ -2955,11 +3005,13 @@ mod tests {
                 status: 200,
                 body: std::ptr::null_mut(),
                 body_len: 0,
+                headers: std::ptr::null_mut(),
             },
             C2paHttpResponse {
                 status: 200,
                 body: std::ptr::null_mut(),
                 body_len: 10,
+                headers: std::ptr::null_mut(),
             },
         ];
         for response in responses {
@@ -2982,6 +3034,7 @@ mod tests {
                 status: source.status,
                 body: std::mem::replace(&mut source.body, std::ptr::null_mut()),
                 body_len: source.body_len,
+                headers: std::mem::replace(&mut source.headers, std::ptr::null_mut()),
             });
             if *rc != 0 {
                 CimplError::other("test HTTP callback failure").set_last();
@@ -3019,6 +3072,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_http_response_headers() {
+        unsafe extern "C" fn callback(
+            context: *mut c_void,
+            _request: *const C2paHttpRequest,
+            response: *mut C2paHttpResponse,
+        ) -> c_int {
+            unsafe {
+                (*response).status = 200;
+                (*response).headers = libc::strdup((*context.cast::<CString>()).as_ptr());
+            }
+            0
+        }
+
+        let mut raw = CString::new(
+            "Content-Type: application/timestamp-reply\r\n\
+             X-Url: https://example.com\n\
+             not a header\n\
+             bad name: ignored\n\
+             x-repeated: 1\n\
+             X-Repeated: 2",
+        )
+        .unwrap();
+        let resolver = C2paHttpResolver {
+            context: (&mut raw as *mut CString).cast(),
+            callback,
+        };
+        let request = c2pa::http::http::Request::post("https://example.com/tsa")
+            .body(Vec::new())
+            .unwrap();
+        let response = c2pa::http::SyncHttpResolver::http_resolve(&resolver, request).unwrap();
+
+        let headers = response.headers();
+        assert_eq!(headers.len(), 4);
+        assert_eq!(headers["content-type"], "application/timestamp-reply");
+        assert_eq!(headers["x-url"], "https://example.com");
+        assert!(headers.get_all("x-repeated").iter().eq(["1", "2"]));
     }
 
     unsafe extern "C" fn capture_timeout(
