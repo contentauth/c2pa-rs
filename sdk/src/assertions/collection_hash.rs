@@ -1,9 +1,11 @@
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Seek},
     path::{Component, Path, PathBuf},
 };
 
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -339,14 +341,10 @@ impl CollectionHash {
 
         let uri_ranges = zip_uri_ranges(stream)?;
         for uri_map in &self.uris {
-            let path = PathBuf::from(Self::path_to_uri(Path::new(&uri_map.uri))?);
-            Self::validate_uri(&path)?;
+            let (path, hash_range) = Self::resolve_zip_uri(&uri_ranges, &uri_map.uri)?;
 
             let hash = uri_map.hash.as_ref().ok_or_else(|| {
                 Error::C2PAValidation(ASSERTION_COLLECTIONHASH_MALFORMED.to_string())
-            })?;
-            let hash_range = uri_ranges.get(&path).cloned().ok_or_else(|| {
-                Error::C2PAValidation(ASSERTION_COLLECTIONHASH_INCORRECT_FILE_COUNT.to_string())
             })?;
 
             if !verify_stream_by_alg(alg, hash, stream, Some(vec![hash_range]), false) {
@@ -358,6 +356,37 @@ impl CollectionHash {
         }
 
         Ok(())
+    }
+
+    /// Finds the ZIP entry that a collection URI refers to.
+    ///
+    /// The URI is matched literally first. If no entry has that exact name, it is matched again
+    /// after percent-decoding: `uri` is a relative URI reference, so a signer may percent-encode
+    /// characters that are not allowed in a URI path. OOXML packages always contain
+    /// `[Content_Types].xml`, which such a signer lists as `%5BContent_Types%5D.xml`.
+    ///
+    /// Both forms are checked with [`validate_uri`](Self::validate_uri), so an encoded `..` or
+    /// leading `/` is still rejected.
+    fn resolve_zip_uri(
+        uri_ranges: &HashMap<PathBuf, HashRange>,
+        uri: &str,
+    ) -> Result<(PathBuf, HashRange)> {
+        let literal = PathBuf::from(Self::path_to_uri(Path::new(uri))?);
+        Self::validate_uri(&literal)?;
+        if let Some(hash_range) = uri_ranges.get(&literal) {
+            return Ok((literal, hash_range.clone()));
+        }
+
+        let decoded = percent_decode_str(uri)
+            .decode_utf8()
+            .map_err(|_| Error::C2PAValidation(ASSERTION_COLLECTIONHASH_INVALID_URI.to_string()))?;
+        let decoded = PathBuf::from(Self::path_to_uri(Path::new(decoded.as_ref()))?);
+        Self::validate_uri(&decoded)?;
+        let hash_range = uri_ranges.get(&decoded).cloned().ok_or_else(|| {
+            Error::C2PAValidation(ASSERTION_COLLECTIONHASH_INCORRECT_FILE_COUNT.to_string())
+        })?;
+
+        Ok((decoded, hash_range))
     }
 
     /// Converts a path to a URI.
@@ -754,6 +783,86 @@ mod tests {
             collection.verify_zip_stream_hash(&mut stream, None),
             Err(Error::C2PAValidation(code)) if code == ASSERTION_COLLECTIONHASH_INCORRECT_FILE_COUNT
         ));
+
+        Ok(())
+    }
+
+    /// A minimal OOXML-shaped package: every OOXML file has `[Content_Types].xml` at its root.
+    fn ooxml_like_zip() -> Vec<u8> {
+        use std::io::Write as _;
+
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, body) in [
+            ("[Content_Types].xml", b"<Types/>".as_slice()),
+            ("word/document.xml", b"<w:document/>".as_slice()),
+        ] {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn test_verify_zip_percent_encoded_uri() -> Result<()> {
+        let zip = ooxml_like_zip();
+        let mut collection = CollectionHash::new("sha256".to_owned());
+        collection.gen_hash_from_zip_stream(&mut Cursor::new(&zip))?;
+
+        // A signer that writes `uri` as a URI reference percent-encodes the brackets.
+        let entry = collection
+            .uris
+            .iter_mut()
+            .find(|entry| entry.uri == "[Content_Types].xml")
+            .ok_or_else(|| Error::BadParam("`[Content_Types].xml` must be hashed".to_owned()))?;
+        entry.uri = "%5BContent_Types%5D.xml".to_owned();
+        collection.verify_zip_stream_hash(&mut Cursor::new(&zip), None)?;
+
+        // The decoded entry is really hashed: a wrong hash is still a mismatch.
+        let entry = collection
+            .uris
+            .iter_mut()
+            .find(|entry| entry.uri == "%5BContent_Types%5D.xml")
+            .ok_or_else(|| Error::BadParam("encoded entry must be present".to_owned()))?;
+        entry.hash = Some(vec![0; 32]);
+        assert!(matches!(
+            collection.verify_zip_stream_hash(&mut Cursor::new(&zip), None),
+            Err(Error::HashMismatch(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_zip_percent_encoded_uri_still_validated() -> Result<()> {
+        for (uri, expected) in [
+            ("%2E%2E/evil.txt", ASSERTION_COLLECTIONHASH_INVALID_URI),
+            ("%2Fetc%2Fpasswd", ASSERTION_COLLECTIONHASH_INVALID_URI),
+            ("%FF.txt", ASSERTION_COLLECTIONHASH_INVALID_URI),
+            (
+                "sample1/not%20in%20zip.txt",
+                ASSERTION_COLLECTIONHASH_INCORRECT_FILE_COUNT,
+            ),
+        ] {
+            let mut collection = gen_zip_collection_hash()?;
+            collection.uris.push(UriHashedDataMap {
+                uri: uri.into(),
+                hash: Some(vec![0; 32]),
+                size: Some(0),
+                dc_format: None,
+                data_types: None,
+            });
+
+            let mut stream = Cursor::new(ZIP_SAMPLE1);
+            let result = collection.verify_zip_stream_hash(&mut stream, None);
+            assert!(
+                matches!(&result, Err(Error::C2PAValidation(code)) if code == expected),
+                "{uri}: {result:?}"
+            );
+        }
 
         Ok(())
     }
