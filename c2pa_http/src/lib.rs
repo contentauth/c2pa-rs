@@ -42,7 +42,11 @@ mod reqwest;
 #[cfg(not(target_arch = "wasm32"))]
 mod scheduler;
 mod ureq;
-mod wasi;
+#[cfg(all(target_os = "wasi", feature = "http_wasi"))]
+mod wasi_p3;
+
+#[cfg(all(target_os = "wasi", not(target_env = "p3")))]
+compile_error!("Only wasm32-wasip3 is supported for WASI builds.");
 
 pub mod restricted;
 
@@ -55,7 +59,7 @@ pub use scheduler::{RequestHandle, RequestScheduler, ScheduledResolver};
 /// A total time limit for one request, set as a request extension.
 ///
 /// The SDK sets it on requests that must not wait for the client's default timeout, such as
-/// time-stamp requests. Built-in `ureq` and native `reqwest` resolvers apply it, including
+/// time-stamp requests. Built-in `ureq`, native `reqwest`, and WASIp3 resolvers apply it, including
 /// receiving the response body. SDK-managed redirects share this budget across all hops.
 /// The browser-based `reqwest` resolver on WASM cannot apply a per-request timeout.
 /// Other/custom resolvers must implement the limit themselves, reading it with
@@ -190,12 +194,11 @@ impl<T: AsyncHttpResolver + ?Sized> AsyncHttpResolver for Arc<T> {
 /// enabled features:
 /// * `ureq` - use `ureq::Agent`.
 /// * `reqwest_blocking` - use `reqwest::blocking::Client`.
-/// * `wasi` (WASI-only) - use `wasi::http::outgoing_handler::handle`.
 ///
 /// This resolver is a pure HTTP client wrapper with no domain-specific logic.
 /// For host filtering or other access control, wrap this with [`RestrictedResolver`].
 ///
-/// Note that WASM (non-WASI) does not have a built-in [`SyncHttpResolver`].
+/// WASIp3 and non-WASI Wasm targets do not have a built-in [`SyncHttpResolver`].
 ///
 /// [`RestrictedResolver`]: restricted::RestrictedResolver
 pub struct SyncGenericResolver {
@@ -207,9 +210,8 @@ impl SyncGenericResolver {
     ///
     /// This function will create a [`SyncHttpResolver`] that returns [`HttpResolverError::SyncHttpResolverNotImplemented`]
     /// under any of the following conditions:
-    /// * If both `http_reqwest_blocking` and `http_ureq` aren't enabled.
-    /// * If the platform is WASM.
-    /// * If the platform is WASI and `http_wasi` isn't enabled.
+    /// * If the platform is native and neither `http_reqwest_blocking` nor `http_ureq` is enabled.
+    /// * If the platform is Wasm.
     pub fn new() -> Self {
         Self {
             inner: sync_resolver::new(),
@@ -245,7 +247,7 @@ impl SyncHttpResolver for SyncGenericResolver {
 /// This implementation will automatically choose a [`AsyncHttpResolver`] based on the
 /// enabled features:
 /// * `reqwest` - use `reqwest::Client`.
-/// * `wstd` (WASI-only) - use `wstd::http::Client`.
+/// * `http_wasi` (WASIp3) - use `wasi:http/client@0.3`.
 ///
 /// This resolver is a pure HTTP client wrapper with no domain-specific logic.
 /// For host filtering or other access control, wrap this with [`RestrictedResolver`].
@@ -261,8 +263,8 @@ impl AsyncGenericResolver {
     ///
     /// This function will create a [`AsyncHttpResolver`] that returns [`HttpResolverError::AsyncHttpResolverNotImplemented`]
     /// under any of the following conditions:
-    /// * If `http_reqwest` isn't enabled.
-    /// * If the platform is WASI and `http_wstd` isn't enabled.
+    /// * If the platform is not WASI and `http_reqwest` isn't enabled.
+    /// * If the platform is WASIp3 and `http_wasi` isn't enabled.
     pub fn new() -> Self {
         Self {
             inner: async_resolver::new(),
@@ -309,6 +311,9 @@ impl AsyncHttpResolver for AsyncGenericResolver {
         &self,
         request: Request<Vec<u8>>,
     ) -> Result<Response<Box<dyn Read>>, HttpResolverError> {
+        // The WASI client buffers the host stream before returning a synchronous reader.
+        #[cfg(all(target_os = "wasi", feature = "http_wasi"))]
+        let request = wasi_p3::with_body_limit(request, self.max_response_body_size);
         let response = self.inner.http_resolve_async(request).await?;
 
         if let Some(limit) = self.max_response_body_size {
@@ -337,16 +342,7 @@ pub(crate) fn read_body(
     };
 
     // Fast-fail if Content-Length exceeds the limit before reading body bytes.
-    let reported_len = response
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-    if let Some(len) = reported_len {
-        if len > limit {
-            return Err(HttpResolverError::ResponseTooLarge);
-        }
-    }
+    check_content_length(response.headers(), limit)?;
 
     // Read the body with a hard cap so servers that omit or lie about
     // Content-Length are also bounded.
@@ -357,6 +353,17 @@ pub(crate) fn read_body(
         return Err(HttpResolverError::ResponseTooLarge);
     }
     Ok(Response::from_parts(parts, buf))
+}
+
+fn check_content_length(headers: &http::HeaderMap, limit: u64) -> Result<(), HttpResolverError> {
+    let reported_len = headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    if reported_len.is_some_and(|len| len > limit) {
+        return Err(HttpResolverError::ResponseTooLarge);
+    }
+    Ok(())
 }
 
 /// Sanitizes a URI or other attacker-influenced string before it is embedded in an error message.
@@ -518,17 +525,9 @@ mod sync_resolver {
     pub use crate::ureq::sync_impl::{new, with_redirects, Impl};
 }
 
-#[cfg(all(target_os = "wasi", feature = "http_wasi"))]
-mod sync_resolver {
-    pub use crate::wasi::sync_impl::{new, with_redirects, Impl};
-}
-
-#[cfg(not(any(
-    all(target_os = "wasi", feature = "http_wasi"),
-    all(
-        not(target_arch = "wasm32"),
-        any(feature = "http_ureq", feature = "http_reqwest_blocking")
-    )
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    any(feature = "http_ureq", feature = "http_reqwest_blocking")
 )))]
 mod sync_resolver {
     use super::*;
@@ -558,14 +557,14 @@ mod async_resolver {
     pub use crate::reqwest::async_impl::{new, with_redirects, Impl};
 }
 
-#[cfg(all(target_os = "wasi", feature = "http_wstd"))]
+#[cfg(all(target_os = "wasi", feature = "http_wasi"))]
 mod async_resolver {
-    pub use crate::wasi::async_impl::{new, with_redirects, Impl};
+    pub(super) use crate::wasi_p3::{new, with_redirects, Impl};
 }
 
 #[cfg(not(any(
-    feature = "http_reqwest",
-    all(target_os = "wasi", feature = "http_wstd")
+    all(not(target_os = "wasi"), feature = "http_reqwest"),
+    all(target_os = "wasi", feature = "http_wasi")
 )))]
 mod async_resolver {
     use super::*;
@@ -593,7 +592,6 @@ mod async_resolver {
 }
 
 // TODO: Use `httpmock` when it's supported for WASM https://github.com/contentauth/c2pa-rs/issues/1378
-//       And then also implement `wasi`/`wstd` networking tests.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 pub mod tests {

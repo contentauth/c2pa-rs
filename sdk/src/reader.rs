@@ -1323,7 +1323,7 @@ pub mod tests {
 
     const IMAGE_COMPLEX_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CACAE-uri-CA.jpg");
     const IMAGE_WITH_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CA.jpg");
-    #[cfg(feature = "fetch_remote_manifests")]
+    #[cfg(all(feature = "fetch_remote_manifests", not(target_arch = "wasm32")))]
     const IMAGE_WITH_REMOTE_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/cloud.jpg");
     const IMAGE_WITH_INGREDIENT_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CACA.jpg");
     const SAMPLE1_HEIC: &[u8] = include_bytes!("../tests/fixtures/sample1.heic");
@@ -1495,7 +1495,7 @@ pub mod tests {
     }
 
     #[test]
-    #[cfg(feature = "fetch_remote_manifests")]
+    #[cfg(all(feature = "fetch_remote_manifests", not(target_arch = "wasm32")))]
     fn test_reader_remote_url() -> Result<()> {
         let reader =
             Reader::default().with_stream("image/jpeg", Cursor::new(IMAGE_WITH_REMOTE_MANIFEST))?;

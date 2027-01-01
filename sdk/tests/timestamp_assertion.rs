@@ -33,6 +33,31 @@ use common::test_settings;
 const TEST_IMAGE: &[u8] = include_bytes!("fixtures/no_manifest.jpg");
 const FORMAT: &str = "image/jpeg";
 
+fn timestamp_test_context(settings: c2pa::Settings) -> Context {
+    let context = Context::new().with_settings(settings).unwrap();
+
+    // Keep the blocking API tests exercising a live TSA on Wasmtime. The SDK's
+    // WASIp3 transport stays async; only this test harness drives it to completion.
+    #[cfg(target_os = "wasi")]
+    let context = context.with_resolver(BlockingTestResolver);
+
+    context
+}
+
+#[cfg(target_os = "wasi")]
+struct BlockingTestResolver;
+
+#[cfg(target_os = "wasi")]
+impl SyncHttpResolver for BlockingTestResolver {
+    fn http_resolve(
+        &self,
+        request: Request<Vec<u8>>,
+    ) -> std::result::Result<Response<Box<dyn Read>>, HttpResolverError> {
+        let resolver = Context::new().resolver_async();
+        wasip3::wit_bindgen::block_on(resolver.http_resolve_async(request))
+    }
+}
+
 // Basic wrapper around a Signer to include a time authority URL.
 struct WrappedTsaSigner(Box<dyn Signer + Send + Sync>);
 
@@ -162,7 +187,7 @@ impl AsyncSigner for AsyncAuthenticatedTsaSigner {
 #[test]
 fn timestamp_assertion_parent_scope() {
     let base_settings = test_settings();
-    let child_context = Context::new().with_settings(base_settings).unwrap();
+    let child_context = timestamp_test_context(base_settings);
 
     let mut child_image = Cursor::new(Vec::new());
 
@@ -194,7 +219,7 @@ fn timestamp_assertion_parent_scope() {
 
     let mut parent_image = Cursor::new(Vec::new());
 
-    let parent_context = Context::new().with_settings(parent_settings).unwrap();
+    let parent_context = timestamp_test_context(parent_settings);
     let mut builder = Builder::from_context(parent_context);
     builder.set_intent(BuilderIntent::Update);
     builder
@@ -228,7 +253,7 @@ fn timestamp_assertion_parent_scope() {
 #[test]
 fn timestamp_assertion_all_scope() {
     let base_settings = test_settings();
-    let child_context = Context::new().with_settings(base_settings).unwrap();
+    let child_context = timestamp_test_context(base_settings);
 
     let mut child_image = Cursor::new(Vec::new());
 
@@ -260,7 +285,7 @@ fn timestamp_assertion_all_scope() {
 
     let mut parent_image = Cursor::new(Vec::new());
 
-    let parent_context = Context::new().with_settings(parent_settings).unwrap();
+    let parent_context = timestamp_test_context(parent_settings);
     let mut builder = Builder::from_context(parent_context);
     builder.set_intent(BuilderIntent::Update);
     builder
@@ -298,7 +323,7 @@ fn timestamp_assertion_all_scope() {
 #[test]
 fn timestamp_assertion_explicit_builder() {
     let settings = test_settings();
-    let context = Context::new().with_settings(settings).unwrap();
+    let context = timestamp_test_context(settings);
 
     let mut child_image = Cursor::new(Vec::new());
 
@@ -314,7 +339,7 @@ fn timestamp_assertion_explicit_builder() {
 
     let mut parent_image = Cursor::new(Vec::new());
 
-    let mut builder = Builder::default();
+    let mut builder = Builder::from_context(timestamp_test_context(c2pa::Settings::default()));
     builder.set_intent(BuilderIntent::Update);
 
     child_image.rewind().unwrap();
@@ -356,7 +381,7 @@ fn timestamp_assertion_explicit_builder() {
 #[test]
 fn timestamp_assertion_save_to_stream() {
     let settings = test_settings();
-    let context = Context::new().with_settings(settings).unwrap();
+    let context = timestamp_test_context(settings);
 
     let mut child_image = Cursor::new(Vec::new());
 
@@ -377,9 +402,7 @@ fn timestamp_assertion_save_to_stream() {
     let child_manifest_label = reader.active_label().unwrap().to_owned();
     child_image.rewind().unwrap();
 
-    let parent_context = Context::new()
-        .with_settings(test_settings())
-        .unwrap()
+    let parent_context = timestamp_test_context(test_settings())
         .with_signer(WrappedTsaSigner(Box::new(common::test_signer())));
 
     let mut builder = Builder::from_context(parent_context);
@@ -413,8 +436,7 @@ fn timestamp_assertion_skip_existing() {
 
     let mut child_image = Cursor::new(Vec::new());
 
-    let mut builder =
-        Builder::from_context(Context::new().with_settings(settings.clone()).unwrap());
+    let mut builder = Builder::from_context(timestamp_test_context(settings.clone()));
     builder
         .sign(
             &WrappedTsaSigner(Box::new(common::test_signer())),
@@ -458,7 +480,7 @@ fn timestamp_assertion_skip_existing() {
     let mut parent_parent_image = Cursor::new(Vec::new());
 
     // Sign it one last time to ensure the original child manifest isn't timestamped again.
-    let mut builder = Builder::from_context(Context::new().with_settings(skip_settings).unwrap());
+    let mut builder = Builder::from_context(timestamp_test_context(skip_settings));
     builder.set_intent(BuilderIntent::Update);
     builder
         .sign(

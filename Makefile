@@ -53,8 +53,8 @@ test-wasi:
 ifeq ($(PLATFORM),mac)
 	$(eval CC := /opt/homebrew/opt/llvm/bin/clang)
 endif
-	CC=$(CC) CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime -S cli -S http -S p3 --dir ." cargo +stable test --target wasm32-wasip3 -p c2pa --no-default-features --features="rust_native_crypto, file_io, fetch_remote_manifests, add_thumbnails, http_wasi, http_wstd"
-	rm -r sdk/Users
+	CC=$(CC) CARGO_TARGET_WASM32_WASIP3_RUNNER="wasmtime -S cli -S http -S p3 --dir ." cargo +stable test --target wasm32-wasip3 -p c2pa --no-default-features --features="rust_native_crypto, file_io, fetch_remote_manifests, add_thumbnails, http_wasi" --lib --bins --tests
+	@if [ -d sdk/Users ]; then rm -r sdk/Users; fi
 
 # Full local validation, build and test all features including wasm
 # Run this before pushing a PR to pre-validate

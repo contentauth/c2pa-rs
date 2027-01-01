@@ -410,7 +410,8 @@ jobs:
           RUST_MIN_STACK: 16777216
           FEATURES: ${{needs.get-features.outputs.rust-native-features}}
         run: |
-          cargo test --target wasm32-wasip3 -p c2pa --features "$FEATURES" --no-default-features -- --no-capture
+          # The native doc-test job covers examples that use synchronous HTTP.
+          cargo test --target wasm32-wasip3 -p c2pa --features "$FEATURES" --no-default-features --lib --bins --tests -- --no-capture
 
   clippy_check:
     name: Clippy

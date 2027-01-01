@@ -32,9 +32,18 @@ pub use test_signer::test_signer;
 /// Use this instead of `Settings::new().with_toml(include_str!(...))` in test code.
 #[allow(unused, clippy::expect_used)]
 pub fn test_settings() -> Settings {
-    Settings::new()
+    let settings = Settings::new()
         .with_toml(include_str!("../fixtures/test_settings.toml"))
-        .expect("built-in test_settings.toml should be valid")
+        .expect("built-in test_settings.toml should be valid");
+
+    // The shared signer is used by synchronous tests. WASIp3 timestamp coverage
+    // uses asynchronous signing with an explicit TSA instead.
+    #[cfg(target_os = "wasi")]
+    let settings = settings
+        .with_value("signer.local.tsa_url", serde_json::Value::Null)
+        .expect("the fixture's local signer accepts an absent timestamp URL");
+
+    settings
 }
 
 /// Returns a [`Context`] configured with the standard test settings.

@@ -30,8 +30,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 http_reqwest_blocking = ["dep:reqwest", "reqwest/blocking", "dep:rustls", "dep:webpki", "dep:webpki-roots"]
 http_ureq = ["dep:ureq", "dep:rustls", "dep:webpki", "dep:webpki-roots"]
-http_wasi = ["dep:wasi"]
-http_wstd = ["dep:wstd"]
+http_wasi = ["dep:bytes", "dep:http-body-util", "dep:wasip3"]
 http_reqwest = ["dep:reqwest", "dep:rustls", "dep:webpki", "dep:webpki-roots"]
 json_schema = ["dep:schemars"]
 
@@ -64,8 +63,9 @@ ureq = { version = "3.3.0", default-features = false, features = [
 ], optional = true }
 
 [target.'cfg(target_os = "wasi")'.dependencies]
-wasi = { version = "0.14.7", optional = true }
-wstd = { version = "0.5.6", optional = true }
+bytes = { version = "1.10.1", optional = true }
+http-body-util = { version = "0.1.3", optional = true }
+wasip3 = { version = "0.9.0", features = ["http-compat"], optional = true }
 
 [dev-dependencies]
 async-generic = "1.1"

@@ -156,7 +156,7 @@
 //! The crate provides the following features:
 //!
 //! These features are enabled by default:
-//! - **default_http**: Enables default HTTP features for sync and async HTTP resolvers (`http_req`, `http_reqwest`, `http_wasi`, and `http_std`).
+//! - **default_http**: Enables `http_ureq`, `http_reqwest`, and `http_wasi` for their supported targets.
 //! - **openssl**: Use the vendored `openssl` implementation for cryptography.
 //!
 //! One of `openssl` or `rust_native_crypto` must be enabled.
@@ -179,16 +179,14 @@
 //! - **http_ureq**: Enables `ureq` for sync HTTP requests.
 //! - **http_reqwest**: Enables `reqwest` for async HTTP requests.
 //! - **http_reqwest_blocking**: Enables the `blocking` feature of `reqwest` for sync HTTP requests.
-//! - **http_wasi**: Enables `wasi` for sync HTTP requests on WASI.
-//! - **http_wstd**: Enables `wstd` for async HTTP requests on WASI.
+//! - **http_wasi**: Enables async HTTP requests through `wasi:http/client@0.3` on `wasm32-wasip3`.
 //!
 //! ## WASM and WASI
 //!
 //! For WASM the only supported HTTP feature is `http_reqwest`. This means WASM
 //! only supports the async API for network requests.
 //!
-//! For WASI the only supported HTTP features are `http_wasi`, which enables sync network requests,
-//! and `http_wstd` which enables async network requests.
+//! `wasm32-wasip3` is the only supported WASI target. Its built-in `http_wasi` resolver is async-only.
 
 /// The internal name of the C2PA SDK.
 pub const NAME: &str = "c2pa-rs";

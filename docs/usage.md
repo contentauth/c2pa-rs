@@ -41,7 +41,7 @@ The crate provides numerous features that you can enable.
 
 These features are enabled by default:
 
-- `default_http`: Enables default HTTP features for sync and async HTTP resolvers (`http_req`, `http_reqwest`, `http_wasi`, and `http_std`).
+- `default_http`: Enables `http_ureq`, `http_reqwest`, and `http_wasi` for their supported targets.
 - `openssl`: Uses the vendored `openssl` implementation for cryptography.
 
 > [!NOTE]
@@ -67,8 +67,7 @@ These features toggle compilation with different HTTP libraries, depending on th
 - `http_ureq`: Enables `ureq` for sync HTTP requests.
 - `http_reqwest`: Enables `reqwest` for async HTTP requests.
 - `http_reqwest_blocking`: Enables the `blocking` feature of `reqwest` for sync HTTP requests.
-- `http_wasi`: Enables `wasi` for sync HTTP requests on WASI.
-- `http_wstd`: Enables `wstd` for async HTTP requests on WASI.
+- `http_wasi`: Enables async HTTP requests through `wasi:http/client@0.3` on `wasm32-wasip3`, the only supported WASI target.
 
 Native `ureq` and `reqwest` HTTPS clients require `webpki-roots` 1.0.11 or
 newer and `rustls-webpki` 0.103.16 or newer. These minimums remove eMudhra
