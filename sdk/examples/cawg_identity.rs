@@ -93,10 +93,19 @@ mod cawg {
 fn main() {
     println!("This example is not supported on non-WASI Wasm targets.");
 }
-#[cfg(any(target_os = "wasi", not(target_arch = "wasm32")))]
-#[cfg_attr(target_os = "wasi", wstd::main)]
-#[cfg_attr(not(target_arch = "wasm32"), tokio::main)]
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    run().await
+}
+
+#[cfg(target_os = "wasi")]
+fn main() -> anyhow::Result<()> {
+    wasip3::wit_bindgen::block_on(run())
+}
+
+#[cfg(any(target_os = "wasi", not(target_arch = "wasm32")))]
+async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("Creates a CAWG manifest (requires source and destination file paths)");

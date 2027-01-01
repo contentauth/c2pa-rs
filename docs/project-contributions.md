@@ -16,7 +16,7 @@ On macOS, follow these steps:
 2. Set the `CC` environment variable to the Clang binary in the Cargo configuration file `.cargo/config.toml` in the project root; see the [example configuration file](#example-cargo-configuration) below.
 
 > [!NOTE]
-> Only Wasm targets `wasm32-wasip2` and later can use the `file_io` feature.
+> Of the supported Wasm targets, only `wasm32-wasip3` can use the `file_io` feature.
 
 WASI builds and tests use `wasm32-wasip3`, available as a Tier 2 target on stable Rust 1.100.0 and later. Install the target with `rustup target add --toolchain stable wasm32-wasip3`.
 

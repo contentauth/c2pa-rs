@@ -216,7 +216,8 @@ pub(crate) fn fetch_ocsp_response(
         let req_url = request_data.url.join(&request_data.request_str).ok()?;
 
         let mut request = http::Request::get(req_url.to_string());
-        if let Some(host) = req_url.host() {
+        // The WASIp3 client takes Host from the URI authority, including its port.
+        if let Some(host) = req_url.host().filter(|_| !cfg!(target_os = "wasi")) {
             // for responders that don't support http 1.0
             request = request.header(header::HOST, host.to_string());
         }
@@ -654,7 +655,10 @@ mod tests {
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].method(), http::Method::GET);
+            #[cfg(not(target_os = "wasi"))]
             assert_eq!(requests[0].headers()[header::HOST], "leaf-ocsp.test");
+            #[cfg(target_os = "wasi")]
+            assert!(!requests[0].headers().contains_key(header::HOST));
             assert_eq!(
                 requests[0]
                     .extensions()

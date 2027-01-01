@@ -270,6 +270,10 @@ mod integration_1 {
         let settings = Settings::new().with_toml(include_str!(
             "../tests/fixtures/test_settings_with_cawg_signing.toml"
         ))?;
+        #[cfg(target_os = "wasi")]
+        let settings = settings
+            .with_value("signer.local.tsa_url", serde_json::Value::Null)?
+            .with_value("cawg_x509_signer.local.tsa_url", serde_json::Value::Null)?;
         let context = Context::new().with_settings(settings)?.into_shared();
 
         // Set up parent and destination paths.

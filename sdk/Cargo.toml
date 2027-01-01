@@ -47,7 +47,7 @@ unstable_plain_text = ["dep:unicode-normalization"]
 unstable_asset_io = ["dep:asset-io"]
 
 file_io = ["dep:glob"]
-fetch_remote_manifests = ["dep:wasi"]
+fetch_remote_manifests = []
 json_schema = ["dep:schemars", "c2pa_http/json_schema"]
 openssl = [
     "dep:openssl",
@@ -61,11 +61,10 @@ rust_native_crypto = ["c2pa_raw_crypto/rust_native_crypto"]
 unstable_structured_text = []
 # TODO: make our async tests always use the async API so we don't need ureq + reqwest
 #       see https://github.com/contentauth/c2pa-rs/issues/1364
-default_http = ["http_reqwest", "http_ureq", "http_wasi", "http_wstd"]
+default_http = ["http_reqwest", "http_ureq", "http_wasi"]
 http_reqwest_blocking = ["c2pa_http/http_reqwest_blocking"]
 http_ureq = ["c2pa_http/http_ureq"]
 http_wasi = ["c2pa_http/http_wasi"]
-http_wstd = ["c2pa_http/http_wstd"]
 http_reqwest = ["c2pa_http/http_reqwest"]
 
 # The diagnostics feature is unsupported and might be removed.
@@ -196,12 +195,8 @@ lopdf = { version = "0.45.0", optional = true, default-features = false, feature
 openssl = { version = "0.10.80", features = ["vendored"], optional = true }
 tokio = { version = "1.52.3", default-features = false, features = ["rt"], optional = true }
 
-[target.'cfg(target_os = "wasi")'.dependencies]
-wasi = { version = "0.14.7", optional = true }
-
-# `wstd` is required for testing, but optional as a normal dependency.
 [target.'cfg(target_os = "wasi")'.dev-dependencies]
-wstd = "0.5.6"
+wasip3 = "0.9.0"
 
 [target.'cfg(any(target_os = "wasi", not(target_arch = "wasm32")))'.dependencies]
 image = { version = "0.25.10", default-features = false, features = [

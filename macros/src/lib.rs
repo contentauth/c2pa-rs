@@ -23,13 +23,23 @@ pub fn c2pa_test_async(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let vis = &input.vis;
     let sig = &input.sig;
     let block = &input.block;
+    let name = &sig.ident;
+    let output = &sig.output;
 
     let result = quote! {
+        #[cfg(not(target_os = "wasi"))]
         #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
         #[cfg_attr(all(target_arch = "wasm32", not(target_os = "wasi")), wasm_bindgen_test)]
-        #[cfg_attr(target_os = "wasi", wstd::test)]
         #(#attrs)*
         #vis #sig #block
+
+        #[cfg(target_os = "wasi")]
+        #[test]
+        #(#attrs)*
+        #vis fn #name() #output {
+            #sig #block
+            wasip3::wit_bindgen::block_on(#name())
+        }
     };
     result.into()
 }
